@@ -1628,7 +1628,7 @@ class _drop_Operator(_Protocol):
 drop: _drop_Operator
 
 class _eq__Operator(_Protocol):
-    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections. Fixed lists and bundles compare element by element once an element has a value on both sides. An element without a value, on one side or on both, then makes them unequal. A dictionary that has never ticked compares as an empty one.
+    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections. Fixed lists and bundles compare element by element once an element has a value on both sides. An element without a value, on one side or on both, then makes them unequal. Two dictionaries are equal when they have the same keys and the elements under each key compare equal by these rules; elements with nothing to compare are unequal. A dictionary that has never ticked compares as an empty one.
 
     Parameters
     ~~~~~~~~~~

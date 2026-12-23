@@ -535,10 +535,14 @@ Standing residue is limited to recorded deviations:
   sides. An element without a value, on one side or on both, then makes them
   unequal, so ``[1, -]`` does not equal ``[1, -]``. A dictionary that has never
   ticked compares as an empty one, so a pair of dictionary elements always has
-  a result. Upstream cannot compare a bundle with a
-  field that has no ``eq_``, such as a window or a fixed list of windows; the
-  native library compares its whole value, where a field missing on both sides
-  is equal (hgraph#2473, hgraph#2549). One node compares two bundles, bound
+  a result. The elements under a key of two dictionaries compare by the same
+  rules, floats within the tolerance of ``eq_`` and dictionaries under keys
+  included, and a key whose elements have no result makes the dictionaries
+  unequal (hgraph#2489). Two dictionaries with different keys are never equal;
+  upstream calls ``{7: {}}`` and ``{8: {}}`` equal. Upstream cannot compare a
+  bundle with a field that has no ``eq_``, such as a window or a fixed list of
+  windows; the native library compares its whole value, also under a key, where
+  a field missing on both sides is equal (hgraph#2473, hgraph#2549). One node compares two bundles, bound
   whole (``tsb_equality_impl.h``), not one ``eq_`` per field: binding gives each
   field its declared type whatever port it was assembled from (an unnamed or
   reordered bundle, ``TS[T]`` for ``TS[Optional[T]]``, a ``REF``), and a

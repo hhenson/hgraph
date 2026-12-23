@@ -325,20 +325,6 @@ namespace hgraph::stdlib
             return true;
         }
 
-        [[nodiscard]] inline bool tsd_equal(const TSDInputView &lhs, const TSDInputView &rhs)
-        {
-            if (lhs.size() != rhs.size()) { return false; }
-            for (const auto [key, lhs_child] : lhs.items())
-            {
-                TSInputView rhs_child = rhs.at(key);
-                if (!lhs_child.valid() || !rhs_child.valid() || !lhs_child.value().equals(rhs_child.value()))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         struct not_tss
         {
             static constexpr auto name = "not_tss";
@@ -430,24 +416,6 @@ namespace hgraph::stdlib
                     }
                 }
                 out.set(equal);
-            }
-        };
-
-        struct eq_tsd
-        {
-            static constexpr auto name = "eq_tsd";
-            static constexpr bool schedule_on_start = true;
-
-            static void eval(In<"lhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> lhs,
-                             In<"rhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> rhs,
-                             Out<TS<Bool>> out)
-            {
-                // Upstream eq_tsds is a validity-gated compute node: until a
-                // side has VALIDATED (ticked, possibly to empty) there is
-                // nothing to compare. Without this gate the start-time
-                // evaluation compared two empty views and emitted true.
-                if (!lhs.valid() && !rhs.valid()) { return; }
-                out.set(tsd_equal(lhs, rhs));
             }
         };
 

@@ -2259,6 +2259,48 @@ TEST_CASE("TimeSeriesReference: with_fields_paired_by_name puts bundle fields in
         REQUIRE(paired == peer.with_fields_paired_by_name(declared, time));
         REQUIRE(paired == paired.with_fields_paired_by_name(declared, time));
     }
+    SECTION("the adapter expires with its peer, also when a new peer takes the storage (hgraph#2563)")
+    {
+        const auto                paired = peer.with_fields_paired_by_name(declared, time);
+        const TimeSeriesReference adapter{target.view(time).binding_for(*declared)};
+        REQUIRE(adapter == paired);
+
+        detail::invalidate_owned_ts_data_tree(target.data_view().borrowed_ref());
+        CHECK_FALSE(paired.has_output());
+        CHECK_FALSE(adapter.has_output());
+
+        const auto next = TimeSeriesReference{target.view(time)}.with_fields_paired_by_name(declared, time);
+        CHECK(fields_of(next) == std::pair{1, 2});
+        CHECK_FALSE(paired.has_output());
+        CHECK_FALSE(adapter.has_output());
+    }
+    SECTION("a dictionary's adapter follows the next dictionary in the storage (hgraph#2576)")
+    {
+        const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+        TSOutput    dict{*registry.tsd(int_meta, reordered)};
+        const Value key{std::int32_t{7}};
+        const auto  set = [&](DateTime at, int a) {
+            auto view     = dict.view(at);
+            auto entries  = view.as_dict();
+            auto mutation = entries.begin_mutation(at);
+            auto item     = mutation.at(key.view());
+            REQUIRE(item.indexed_child_at(0).begin_mutation(at).copy_value_from(Value{a + 1}.view()));
+            REQUIRE(item.indexed_child_at(1).begin_mutation(at).copy_value_from(Value{a}.view()));
+        };
+        const auto read = [&](DateTime at) {
+            const auto view    = dict.view(at).binding_for(*registry.tsd(int_meta, declared)).view(at);
+            const auto entries = view.as_dict();
+            const auto item    = entries.at(key.view());
+            return std::pair{item.indexed_child_at(0).value().checked_as<int>(),
+                             item.indexed_child_at(1).value().checked_as<int>()};
+        };
+        set(time, 1);
+        REQUIRE(read(time) == std::pair{1, 2});
+
+        detail::invalidate_owned_ts_data_tree(dict.data_view().borrowed_ref());
+        set(time + MIN_TD, 3);
+        CHECK(read(time + MIN_TD) == std::pair{3, 4});
+    }
     SECTION("a reference in the declared order is kept, and takes no registry lock")
     {
         const auto locks = type_system_lock_count();
