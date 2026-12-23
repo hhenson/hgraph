@@ -1,3 +1,5 @@
+#include "time_zone_closing_rule.h"
+
 #include <hgraph/types/temporal.h>
 #include <hgraph/util/scope.h>
 
@@ -14,10 +16,12 @@
 #error "No hgraph time-zone backend was configured"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -91,6 +95,33 @@ namespace hgraph
             }
             return {};
         }
+
+#if USE_OS_TZDB
+        // date/tz reads the changes a compiled zone file lists and stops there:
+        // it holds the last listed offset for ever.  Read the rule the file
+        // ends with, which governs the time after them (hgraph#2541).
+        [[nodiscard]] std::optional<detail::ZoneFileClosing> load_zone_closing(
+            std::string_view name)
+        {
+            // The directories date/tz itself chooses from, in its order.
+            constexpr std::array directories{
+#if defined(__APPLE__)
+                std::string_view{"/var/db/timezone/zoneinfo/"},
+#else
+                std::string_view{"/usr/share/zoneinfo/uclibc/"},
+#endif
+                std::string_view{"/usr/share/zoneinfo/"},
+            };
+            for (const auto directory : directories)
+            {
+                std::ifstream input{std::string{directory}.append(name),
+                                    std::ios::binary};
+                if (input) { return detail::read_zone_file_closing(input); }
+            }
+            throw std::runtime_error("cannot open the time-zone file of '" +
+                                     std::string{name} + "'");
+        }
+#endif
 #endif
 
         template <typename TimePoint>
@@ -195,6 +226,8 @@ namespace hgraph
         {
             std::uint64_t key{0};
             const NativeTimeZone *record{nullptr};
+            /** Set where ``record`` itself stops at the last listed change. */
+            std::optional<detail::ZoneFileClosing> closing{};
         };
 
         [[nodiscard]] constexpr std::uint64_t zone_cache_key(
@@ -210,7 +243,7 @@ namespace hgraph
         {
           public:
             template <typename Resolve>
-            [[nodiscard]] const NativeTimeZone *locate(
+            [[nodiscard]] const BoundNativeTimeZone &locate(
                 ZoneId zone, Resolve &&resolve)
             {
                 const std::uint64_t key = zone_cache_key(zone);
@@ -219,18 +252,19 @@ namespace hgraph
                         front_[index].load(std::memory_order_acquire);
                     cached != nullptr && cached->key == key)
                 {
-                    return cached->record;
+                    return *cached;
                 }
 
                 const BoundNativeTimeZone &bound = records_.intern(
                     key,
                     [&] {
-                        return BoundNativeTimeZone{
-                            key, resolve(zone.name())};
+                        BoundNativeTimeZone result = resolve(zone.name());
+                        result.key = key;
+                        return result;
                     });
                 front_[index].store(
                     &bound, std::memory_order_release);
-                return bound.record;
+                return bound;
             }
 
             void clear() noexcept
@@ -293,13 +327,13 @@ namespace hgraph
 
             [[nodiscard]] bool contains(ZoneId zone) const noexcept override
             {
-                return fallback_on_exception(false, [&] { return locate(zone) != nullptr; });
+                return fallback_on_exception(false, [&] { return locate(zone).record != nullptr; });
             }
 
             [[nodiscard]] OffsetInfo at(
                 Instant instant, ZoneId zone) const override
             {
-                const auto *record = locate(zone);
+                const auto *record = locate(zone).record;
                 const auto info = record->get_info(
                     std::chrono::sys_time<std::chrono::microseconds>{
                         instant.time_since_epoch()});
@@ -311,7 +345,7 @@ namespace hgraph
             [[nodiscard]] LocalResolution resolve(
                 CivilDateTime local, ZoneId zone) const override
             {
-                const auto *record = locate(zone);
+                const auto *record = locate(zone).record;
                 const auto info = record->get_info(
                     std::chrono::local_time<std::chrono::microseconds>{
                         Duration{local.epoch_microseconds()}});
@@ -347,7 +381,7 @@ namespace hgraph
             }
 
           private:
-            [[nodiscard]] const std::chrono::time_zone *locate(
+            [[nodiscard]] const BoundNativeTimeZone &locate(
                 ZoneId zone) const
             {
                 if (!catalog_.contains(zone.name())) {
@@ -357,8 +391,9 @@ namespace hgraph
                     zone, [](std::string_view name) {
                         try
                         {
-                            return std::chrono::get_tzdb().locate_zone(
-                                std::string{name});
+                            return BoundNativeTimeZone{
+                                .record = std::chrono::get_tzdb().locate_zone(
+                                    std::string{name})};
                         }
                         catch (const std::exception &error)
                         {
@@ -399,25 +434,27 @@ namespace hgraph
 
             [[nodiscard]] bool contains(ZoneId zone) const noexcept override
             {
-                return fallback_on_exception(false, [&] { return locate(zone) != nullptr; });
+                return fallback_on_exception(false, [&] { return locate(zone).record != nullptr; });
             }
 
             [[nodiscard]] OffsetInfo at(
                 Instant instant, ZoneId zone) const override
             {
-                const auto *record = locate(zone);
-                const auto info = record->get_info(
-                    date::sys_time<std::chrono::microseconds>{
-                        instant.time_since_epoch()});
-                return OffsetInfo{offset_seconds(info.offset),
-                                  to_instant(info.begin),
-                                  to_instant(info.end)};
+                return offset_at(locate(zone), instant);
             }
 
             [[nodiscard]] LocalResolution resolve(
                 CivilDateTime local, ZoneId zone) const override
             {
-                const auto *record = locate(zone);
+                const BoundNativeTimeZone &bound = locate(zone);
+                if (bound.closing &&
+                    local.epoch_microseconds() / microseconds_per_second +
+                            local_margin_seconds >=
+                        bound.closing->from)
+                {
+                    return resolve_by_offsets(bound, local);
+                }
+                const auto *record = bound.record;
                 const auto info = record->get_info(
                     date::local_time<std::chrono::microseconds>{
                         Duration{local.epoch_microseconds()}});
@@ -453,7 +490,113 @@ namespace hgraph
             }
 
           private:
-            [[nodiscard]] const date::time_zone *locate(ZoneId zone) const
+            // More than any offset a zone file may hold (RFC 9636: under 26h).
+            static constexpr std::int64_t local_margin_seconds = 26 * 3600;
+
+            [[nodiscard]] static OffsetInfo offset_at(
+                const BoundNativeTimeZone &bound, Instant instant)
+            {
+                const auto info = bound.record->get_info(
+                    date::sys_time<std::chrono::microseconds>{
+                        instant.time_since_epoch()});
+                OffsetInfo result{offset_seconds(info.offset),
+                                  to_instant(info.begin),
+                                  to_instant(info.end)};
+                if (!bound.closing) { return result; }
+
+                const auto &[rule, from] = *bound.closing;
+                const auto at_seconds = [](std::int64_t value) {
+                    return to_instant(
+                        std::chrono::sys_seconds{std::chrono::seconds{value}});
+                };
+                const std::int64_t seconds =
+                    std::chrono::floor<std::chrono::seconds>(
+                        instant.time_since_epoch())
+                        .count();
+                const Instant start = at_seconds(from);
+                if (seconds < from && result.end <= start) { return result; }
+
+                const auto period = rule.at(std::max(seconds, from));
+                if (seconds >= from)
+                {
+                    // The listed stretch runs on into the rule's first one
+                    // when they share an offset.
+                    if (period.begin > from)
+                    {
+                        result.begin = at_seconds(period.begin);
+                    }
+                    else if (result.offset_seconds != period.offset_seconds)
+                    {
+                        result.begin = start;
+                    }
+                    result.offset_seconds = period.offset_seconds;
+                    result.end = at_seconds(period.end);
+                }
+                else
+                {
+                    // date/tz merged away a last change that alters nothing.
+                    result.end = result.offset_seconds == period.offset_seconds
+                                     ? at_seconds(period.end)
+                                     : start;
+                }
+                return result;
+            }
+
+            /** Resolve a civil time from the offsets in force around it. */
+            [[nodiscard]] static LocalResolution resolve_by_offsets(
+                const BoundNativeTimeZone &bound, CivilDateTime local)
+            {
+                const Duration margin{local_margin_seconds *
+                                      microseconds_per_second};
+                const Instant coordinate{Duration{local.epoch_microseconds()}};
+                const Instant latest = checked_add(coordinate, margin);
+
+                OffsetInfo info =
+                    offset_at(bound, checked_subtract(coordinate, margin));
+                std::optional<ResolvedInstant> found;
+                std::optional<LocalResolution> gap;
+                while (true)
+                {
+                    const auto candidate =
+                        local_candidate(local, info.offset_seconds);
+                    const bool before_end = candidate.instant < info.end;
+                    if (before_end && candidate.instant >= info.begin)
+                    {
+                        if (found)
+                        {
+                            return LocalResolution{
+                                LocalResolutionKind::Ambiguous, *found,
+                                candidate};
+                        }
+                        found = candidate;
+                    }
+                    if (info.end > latest) { break; }
+
+                    const OffsetInfo next = offset_at(bound, info.end);
+                    if (!before_end &&
+                        local_candidate(local, next.offset_seconds).instant <
+                            info.end)
+                    {
+                        gap = LocalResolution{
+                            LocalResolutionKind::Nonexistent,
+                            ResolvedInstant{
+                                checked_subtract(info.end, Duration{1}),
+                                info.offset_seconds},
+                            ResolvedInstant{info.end, next.offset_seconds}};
+                    }
+                    info = next;
+                }
+                if (found)
+                {
+                    return LocalResolution{
+                        LocalResolutionKind::Unique, *found, {}};
+                }
+                if (gap) { return *gap; }
+                throw std::runtime_error(
+                    "time-zone provider returned inconsistent offsets");
+            }
+
+            [[nodiscard]] const BoundNativeTimeZone &locate(ZoneId zone) const
             {
                 if (!catalog_.contains(zone.name())) {
                     throw std::invalid_argument("unknown time-zone '" + std::string{zone.name()} + "'");
@@ -462,14 +605,16 @@ namespace hgraph
                     zone, [this](std::string_view name) {
                         std::string candidate{name};
                         std::string direct_error;
+                        const date::time_zone *record = nullptr;
                         constexpr std::size_t max_alias_depth = 16;
                         for (std::size_t depth = 0;
                              depth <= max_alias_depth; ++depth)
                         {
                             try
                             {
-                                return date::get_tzdb().locate_zone(
+                                record = date::get_tzdb().locate_zone(
                                     candidate);
+                                break;
                             }
                             catch (const std::exception &error)
                             {
@@ -483,9 +628,17 @@ namespace hgraph
                             if (alias == aliases_.end()) { break; }
                             candidate = alias->second;
                         }
-                        throw std::invalid_argument(
-                            "unknown time-zone '" + std::string{name} +
-                            "': " + direct_error);
+                        if (!record)
+                        {
+                            throw std::invalid_argument(
+                                "unknown time-zone '" + std::string{name} +
+                                "': " + direct_error);
+                        }
+                        BoundNativeTimeZone bound{.record = record};
+#if USE_OS_TZDB
+                        bound.closing = load_zone_closing(record->name());
+#endif
+                        return bound;
                     });
             }
 

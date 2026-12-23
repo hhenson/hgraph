@@ -3,6 +3,7 @@
 
 #include <fmt/format.h>
 
+#include <hgraph/lib/std/operators/impl/format_string.h>
 #include <hgraph/lib/std/operators/impl/higher_order_impl.h>
 #include <hgraph/lib/std/operators/impl/text_index.h>
 #include <hgraph/lib/std/operators/string.h>
@@ -52,116 +53,17 @@ namespace hgraph::stdlib
             return parts;
         }
 
-        [[nodiscard]] inline const std::string *find_named_format_value(
-            std::string_view name,
-            const std::vector<std::pair<std::string, std::string>> &named_values)
+        /** The bundle's children as format arguments: the leading ones are
+            positional. A child with no value is passed on without one. */
+        [[nodiscard]] inline std::vector<FormatArgument> collect_format_arguments(TSBInputView &bundle)
         {
-            for (const auto &[key, value] : named_values)
-            {
-                if (key == name) { return &value; }
-            }
-            return nullptr;
-        }
-
-        [[nodiscard]] inline std::string placeholder_name(std::string_view placeholder)
-        {
-            const std::size_t end = placeholder.find_first_of(":!");
-            return std::string{placeholder.substr(0, end)};
-        }
-
-        [[nodiscard]] inline Str render_format_string(
-            std::string_view fmt,
-            const std::vector<std::string> &positional_values,
-            const std::vector<std::pair<std::string, std::string>> &named_values)
-        {
-            Str         rendered;
-            std::size_t next_positional = 0;
-            for (std::size_t i = 0; i < fmt.size();)
-            {
-                const char c = fmt[i];
-                if (c == '{')
-                {
-                    if (i + 1 < fmt.size() && fmt[i + 1] == '{')
-                    {
-                        rendered.push_back('{');
-                        i += 2;
-                        continue;
-                    }
-
-                    const std::size_t close = fmt.find('}', i + 1);
-                    if (close == std::string_view::npos)
-                    {
-                        throw std::invalid_argument("format_: unmatched '{' in format string");
-                    }
-
-                    const std::string name = placeholder_name(fmt.substr(i + 1, close - i - 1));
-                    if (name.empty())
-                    {
-                        if (next_positional >= positional_values.size())
-                        {
-                            throw std::invalid_argument("format_: not enough positional arguments");
-                        }
-                        rendered += positional_values[next_positional++];
-                    }
-                    else
-                    {
-                        const std::string *value = find_named_format_value(name, named_values);
-                        if (value == nullptr)
-                        {
-                            throw std::invalid_argument("format_: missing keyword argument '" + name + "'");
-                        }
-                        rendered += *value;
-                    }
-                    i = close + 1;
-                    continue;
-                }
-
-                if (c == '}')
-                {
-                    if (i + 1 < fmt.size() && fmt[i + 1] == '}')
-                    {
-                        rendered.push_back('}');
-                        i += 2;
-                        continue;
-                    }
-                    throw std::invalid_argument("format_: unmatched '}' in format string");
-                }
-
-                rendered.push_back(c);
-                ++i;
-            }
-            return rendered;
-        }
-
-        struct FormatValues
-        {
-            std::vector<std::string>                         positional;
-            std::vector<std::pair<std::string, std::string>> named;
-        };
-
-        [[nodiscard]] inline FormatValues collect_format_values(TSBInputView &bundle, std::size_t positional_count,
-                                                                bool strict)
-        {
-            FormatValues values;
-            values.positional.reserve(std::min(positional_count, bundle.size()));
-            values.named.reserve(bundle.size() > positional_count ? bundle.size() - positional_count : 0);
-
-            std::size_t index = 0;
+            std::vector<FormatArgument> arguments;
+            arguments.reserve(bundle.size());
             for (auto [name, child] : bundle.items())
             {
-                if (!strict && !child.valid())
-                {
-                    if (index < positional_count) { values.positional.emplace_back("None"); }
-                    else { values.named.emplace_back(std::string{name}, "None"); }
-                    ++index;
-                    continue;
-                }
-
-                if (index < positional_count) { values.positional.push_back(python_str(child.value())); }
-                else { values.named.emplace_back(std::string{name}, python_str(child.value())); }
-                ++index;
+                arguments.push_back(FormatArgument{name, child.valid() ? child.value() : ValueView{}});
             }
-            return values;
+            return arguments;
         }
 
         [[nodiscard]] inline WiringNamedStructuralSourceArg format_bundle_arg(
@@ -869,8 +771,7 @@ namespace hgraph::stdlib
                          Scalar<"__pos_count__", Int> pos_count, Scalar<"__sample__", Int> sample,
                          Scalar<"__strict__", Bool> strict, State<Int> count, Out<TS<Str>> out)
         {
-            const bool require_all = strict.value();
-            if (require_all && !args.all_valid()) { return; }
+            if (strict.value() && !args.all_valid()) { return; }
 
             if (sample.value() > 1)
             {
@@ -879,9 +780,8 @@ namespace hgraph::stdlib
                 if (next % sample.value() != 0) { return; }
             }
 
-            const string_impl_detail::FormatValues values =
-                string_impl_detail::collect_format_values(args, static_cast<std::size_t>(pos_count.value()), require_all);
-            out.set(string_impl_detail::render_format_string(fmt.value(), values.positional, values.named));
+            out.set(render_format_string(fmt.value(), string_impl_detail::collect_format_arguments(args),
+                                         static_cast<std::size_t>(pos_count.value())));
         }
     };
 
@@ -899,7 +799,7 @@ namespace hgraph::stdlib
                 count.set(next);
                 if (next % sample.value() != 0) { return; }
             }
-            out.set(string_impl_detail::render_format_string(fmt.value(), {}, {}));
+            out.set(render_format_string(fmt.value(), {}, 0));
         }
     };
 
@@ -926,6 +826,14 @@ namespace hgraph::stdlib
             {
                 fields.emplace_back(field_name, field_port);
             }
+
+            std::vector<FormatArgumentType> types;
+            types.reserve(fields.size());
+            for (const auto &[field_name, field_port] : fields)
+            {
+                types.push_back(FormatArgumentType{field_name, field_port.schema});
+            }
+            check_constant_format_string(fmt.erased(), types, args.size());
 
             if (fields.empty())
             {

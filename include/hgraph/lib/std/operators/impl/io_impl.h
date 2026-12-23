@@ -104,7 +104,7 @@ namespace hgraph::stdlib
 
     namespace io_impl_detail
     {
-        /** python-style ``{}`` / ``{name}`` formatting over a packed
+        /** Python-style formatting (``impl/format_string.h``) over a packed
             structural bundle of arguments (positional entries are the
             leading unnamed fields in call order; kwargs carry names). */
         [[nodiscard]] std::string format_bundle(std::string_view format, const TSInputView &packed);
@@ -274,6 +274,12 @@ namespace hgraph::stdlib
             and kwargs (named fields) into one structural bundle. */
         [[nodiscard]] WiringPortRef pack_format_args(std::vector<WiringPortRef> positional,
                                                      std::vector<std::pair<std::string, WiringPortRef>> named);
+
+        /** Refuse, at wiring, a format that cannot render the packed
+            arguments: a wiring-time string, or a port when it is a constant
+            lifted from one. */
+        void check_format(std::string_view format, const WiringPortRef &packed);
+        void check_format(const WiringPortRef &format, const WiringPortRef &packed);
     }  // namespace io_impl_detail
 
     /** Signature-only graph used to reflect the public variadic ``apply``
@@ -320,6 +326,7 @@ namespace hgraph::stdlib
             WiringPortRef packed = io_impl_detail::pack_format_args(
                 std::vector<WiringPortRef>{positional.begin(), positional.end()},
                 std::vector<std::pair<std::string, WiringPortRef>>{kwargs.begin(), kwargs.end()});
+            io_impl_detail::check_format(fmt.erased(), packed);
             return wire<print_sink_op>(w, fmt, Port<void>{w, std::move(packed)}, to_stdout.value());
         }
 
@@ -345,6 +352,7 @@ namespace hgraph::stdlib
             WiringPortRef packed = io_impl_detail::pack_format_args(
                 std::vector<WiringPortRef>{positional.begin(), positional.end()},
                 std::vector<std::pair<std::string, WiringPortRef>>{kwargs.begin(), kwargs.end()});
+            io_impl_detail::check_format(fmt.erased(), packed);
             return wire<log_sink_op>(w, fmt, Port<void>{w, std::move(packed)},
                                      level.value(), sample_count.value());
         }
@@ -379,6 +387,7 @@ namespace hgraph::stdlib
             WiringPortRef packed = io_impl_detail::pack_format_args(
                 std::vector<WiringPortRef>{positional.begin(), positional.end()},
                 std::vector<std::pair<std::string, WiringPortRef>>{kwargs.begin(), kwargs.end()});
+            io_impl_detail::check_format(message.value(), packed);
             return wire<assert_fmt_op>(w, condition, message.value(), Port<void>{w, std::move(packed)});
         }
     };

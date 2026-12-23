@@ -265,7 +265,9 @@ have changed since the last evaluation, as the binary set operators over sets
 and dictionaries, a set plus or minus a scalar, ``rekey``, ``partition`` and
 strict ``combine`` do. They keep the time of that evaluation as derived node
 state, so a passive input that stood still costs nothing and a restored node
-compares its output with the input in full once. The motivating idiom is the feedback read —
+compares its output with the input in full once. (A union of dictionaries also
+records in its checkpoint when each operand was last re-pointed; see
+``operators.rst``.) The motivating idiom is the feedback read —
 ``add_(ts, passive(fb()))`` — which lets a bound feedback loop quiesce
 instead of re-ticking forever.
 

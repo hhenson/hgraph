@@ -148,6 +148,28 @@ template<bool Bundle> struct ForwardingSwitchBody {
         return wire<CopyValue>(w, wire<TakeFirst<Refs>>(w, Port<void>{w, selected.erased()}));
     }
 };
+// A union of a re-pointed dictionary with a fixed one that holds the same key.
+using KeyedValues = TSD<Int, TS<Int>>;
+struct KeyedValue {
+    // One later value goes under its own key, so that key 1 stands still.
+    static void eval(In<"ts", TS<Int>> ts, Out<KeyedValues> out) { out[ts.value() == 7 ? Int{2} : Int{1}].set(ts.value()); }
+};
+struct SumOfValues {
+    static void eval(In<"values", KeyedValues> values, Out<TS<Int>> out) {
+        Int total = 0;
+        for (auto &&[key, child] : values.valid_items()) { total += key.checked_as<Int>() * 1000 + child.value(); }
+        out.set(total);
+    }
+};
+struct UnionBody {
+    static Port<TS<Int>> compose(Wiring &w, NamedPort<"pick", TS<Int>> pick,
+                                NamedPort<"left", TS<Int>> left, NamedPort<"right", TS<Int>> right) {
+        auto a = wire<KeyedValue>(w, left);
+        auto b = wire<KeyedValue>(w, right);
+        auto moving = wire<SelectAggregate<KeyedValues>>(w, pick, a, b);
+        return wire<SumOfValues>(w, wire<stdlib::bit_or>(w, moving, b).as<KeyedValues>());
+    }
+};
 template<typename Body> struct ReferenceComponent {
     static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> left, Port<TS<Int>> right) {
         return stdlib::component<Body>(w, "references", pick, left, right);
@@ -238,6 +260,13 @@ TEST_CASE("component reference recovery follows a forwarding switch through refe
     SECTION("bundle") {
         compare_restarts<ForwardingSwitchBody<true>>(values<Int>(1, none, 0, none, 1, none, 0, none));
     }
+}
+
+TEST_CASE("component reference recovery keeps the operand a union took from a move", "[checkpoint][reference]") {
+    stdlib::register_standard_operators();
+    // At index 5 the union moves to ``left``, whose key 1 is older than that of
+    // ``right``, and takes it. At index 6 only key 2 changes (hgraph#2544).
+    compare_restarts<UnionBody>(values<Int>(1, none, none, none, none, 0, none, none));
 }
 
 TEST_CASE("component reference recovery rejects a missing node before starting", "[checkpoint][reference]") {

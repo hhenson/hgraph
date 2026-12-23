@@ -967,8 +967,11 @@ under ``include/hgraph/lib/std/operators/``, grouped by family and pulled togeth
   (``union_`` / ``intersection_`` / ``difference_`` / ``symmetric_difference_``) and ``TSD``
   re-shaping (``keys_`` / ``values_`` / ``rekey`` / ``flip`` / ``partition`` / … ). In a union of
   dictionaries each output child mirrors one operand, the one whose child ticked
-  last (lhs on a tie). A collection child that changes operand takes the new
-  operand's whole current state, so it never holds a mix of the two;
+  last (lhs on a tie). An operand that is re-pointed ticks in all its children
+  then. A checkpoint of the union records when each operand was last re-pointed,
+  because a restored input does not report it. A collection child that changes
+  operand takes the new operand's whole current state, so it never holds a mix
+  of the two;
 - ``conversion.h`` — ``const_`` / ``convert`` / ``combine`` / ``collect`` / ``emit`` /
   ``cast_`` / ``downcast_`` / ``downcast_ref`` / ``str_`` / ``type_`` / ``zero_`` /
   ``nothing`` / ``default_``;
@@ -1080,6 +1083,12 @@ higher-order subset (``reduce``, ``switch_`` and ``map_`` in
 ``impl/<family>_impl.h`` (and a registration call) as they land. The
 ``<hgraph/lib/std/std_operators.h>`` umbrella pulls in both the definitions and the
 implementations, plus opt-in expression sugar in ``operators/syntax.h``.
+
+``format_``, ``print_``, ``log_`` and the formatting ``assert_`` share one reader of
+Python-style format strings, ``impl/format_string.h``. It renders from the typed values,
+so a spec such as ``{:.2f}`` applies to the number and not to its text. Their composes
+call the same reader with the argument types, so a constant format that cannot render
+those types is refused at wiring; a format that ticks is checked when it is rendered.
 
 Registration translation units
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

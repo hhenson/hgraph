@@ -319,7 +319,7 @@ are fixed when the graph is built.
    Boolean stream to enforce.
 
 ``error_msg`` : scalar; ``str``
-   Wiring-time error message or format string.
+   Wiring-time error message, or a format string, as ``format_`` reads it, when there are arguments.
 
 ``*args`` : time-series; ``TIME_SERIES_TYPE``
    Values used to format the message.
@@ -2325,7 +2325,7 @@ Accepted native overloads
 ``format_``
 -----------
 
-Format positional and named time-series values with a Python-style format string. ``__sample__`` can reduce output frequency, while ``__strict__`` controls whether every referenced input must be valid before formatting.
+Format positional and named time-series values with a Python-style format string. ``__sample__`` can reduce output frequency, while ``__strict__`` controls whether every referenced input must be valid before formatting. Fields take the conversions ``!s``, ``!r`` and ``!a`` and Python's format specs, for ``bool``, ``int``, ``float``, ``str`` and enum values, and ``strftime`` patterns for dates and times. Attribute and index access, nested fields, and a spec on another type are refused: at wiring when ``fmt`` is a constant, otherwise when it ticks.
 
 Python exposure: lazy native operator proxy.
 
@@ -3973,7 +3973,7 @@ Time-series inputs are live graph edges. Wiring-time scalar choices
 are fixed when the graph is built.
 
 ``fmt`` : time-series; ``TS[str]``
-   Python-style format string.
+   Python-style format string, as ``format_`` reads it. With no arguments it is logged as it is.
 
 ``level`` : scalar; ``int``
    Wiring-time logging severity. Optional in overloads that show ``= ...``.
@@ -5323,7 +5323,7 @@ Time-series inputs are live graph edges. Wiring-time scalar choices
 are fixed when the graph is built.
 
 ``fmt`` : time-series; ``TS[str]``
-   Python-style format string, supplied as a port or liftable value.
+   Python-style format string, as ``format_`` reads it, supplied as a port or liftable value. With no arguments it is written as it is.
 
 ``__std_out__`` : scalar; ``bool``
    The std out value used by the selected overload. Optional in overloads that show ``= ...``.
