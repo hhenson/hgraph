@@ -26,7 +26,8 @@ namespace hgraph
      * ``Frame[Row, Meta]`` and ``Series[T]``; ``TS``, ``TSS``, ``TSD``, ``TSL``, ``TSB``, ``TSW``
      * and ``REF`` endpoints. A reader rebuilds each schema through the type
      * registry and refuses one whose descriptor no longer matches, so a
-     * changed type is detected once per schema rather than once per value.
+     * changed type is detected once per schema rather than once per value. A
+     * bundle that was renamed since is found by its released name.
      *
      * Recipes are schema-kind knowledge, which is why the table lives in the
      * type layer and not with the runtime codecs that use it.
@@ -85,6 +86,9 @@ namespace hgraph
         // being it: a class used as a type, read where that class was never
         // registered, and anything built over one.
         ankerl::unordered_dense::set<std::size_t> substituted_{};
+        // Value entries whose schema has another name now than the writer gave
+        // it (``TypeRegistry::declare_released_name``), and those built over one.
+        ankerl::unordered_dense::set<std::size_t> renamed_values_{};
     };
 }
 

@@ -1,6 +1,7 @@
 #include <hgraph/manifest/schema_descriptor.h>
 
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
+#include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_type_meta_data.h>
 #include <hgraph/types/static_schema.h>
 #include <hgraph/types/temporal.h>
@@ -269,8 +270,22 @@ namespace hgraph::manifest
             {
                 const auto &nominal = *meta->bundle_hierarchy;
                 CanonicalWriter nominal_scope;
-                append_string(nominal_scope, k_tag_namespace, nominal.namespace_name);
-                append_string(nominal_scope, k_tag_local_name, nominal.local_name);
+                const std::string released = TypeRegistry::instance().released_name(meta->name());
+                if (released == meta->name())
+                {
+                    append_string(nominal_scope, k_tag_namespace, nominal.namespace_name);
+                    append_string(nominal_scope, k_tag_local_name, nominal.local_name);
+                }
+                else
+                {
+                    // Split as ``TypeRegistry::bundle(name, fields)`` split it.
+                    const auto separator = released.rfind("::");
+                    const bool qualified = separator != std::string::npos;
+                    append_string(nominal_scope, k_tag_namespace,
+                                  qualified ? released.substr(0, separator).c_str() : nullptr);
+                    append_string(nominal_scope, k_tag_local_name,
+                                  qualified ? released.c_str() + separator + 2 : released.c_str());
+                }
                 if (!nominal.generic_arguments.empty())
                 {
                     nominal_scope.tag(k_tag_generic_arguments);
@@ -368,7 +383,9 @@ namespace hgraph::manifest
             const auto &bundle = meta->data.tsb;
             if (bundle.bundle_name != nullptr)
             {
-                append_string(scope, k_ts_tag_bundle_name, bundle.bundle_name);
+                // The name earlier releases signed, where it has changed since.
+                append_string(scope, k_ts_tag_bundle_name,
+                              TypeRegistry::instance().released_name(bundle.bundle_name).c_str());
             }
             scope.tag(k_ts_tag_fields);
             scope.varint(bundle.field_count);

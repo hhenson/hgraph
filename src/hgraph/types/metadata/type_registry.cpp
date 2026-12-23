@@ -749,6 +749,34 @@ namespace hgraph
         return (meta != nullptr && meta->is_named_tsb()) ? meta : nullptr;
     }
 
+    void TypeRegistry::declare_released_name(std::string_view name, std::string_view released)
+    {
+        if (name.empty() || released.empty()) { throw std::invalid_argument("a released name must not be empty"); }
+        const std::lock_guard lock(mutex_);
+        const auto [entry, added] = released_names_.try_emplace(std::string{name}, released);
+        if (!added)
+        {
+            if (entry->second == released) { return; }
+            throw std::invalid_argument("bundle '" + std::string{name} + "' already has the released name '" +
+                                        entry->second + "'");
+        }
+        names_by_released_[std::string{released}].emplace_back(name);
+    }
+
+    std::string TypeRegistry::released_name(std::string_view name) const
+    {
+        const std::lock_guard lock(mutex_);
+        const auto found = released_names_.find(std::string{name});
+        return found == released_names_.end() ? std::string{name} : found->second;
+    }
+
+    std::vector<std::string> TypeRegistry::names_released_as(std::string_view released) const
+    {
+        const std::lock_guard lock(mutex_);
+        const auto found = names_by_released_.find(std::string{released});
+        return found == names_by_released_.end() ? std::vector<std::string>{} : found->second;
+    }
+
     void TypeRegistry::reset() noexcept
     {
         const std::lock_guard lock(mutex_);
@@ -797,6 +825,8 @@ namespace hgraph
         // Drop the alias maps and the dereference cache.
         value_name_cache_.clear();
         ts_name_cache_.clear();
+        released_names_.clear();
+        names_by_released_.clear();
         probe_value_names_.clear();
         probe_ts_names_.clear();
         probe_deref_cache_.clear();
@@ -2936,6 +2966,11 @@ namespace hgraph
                 {
                     std::string deref_name = std::string(meta->bundle_name()) + "_deref";
                     result = tsb(deref_name, deref_fields);
+                    if (const auto released = released_names_.find(meta->bundle_name());
+                        released != released_names_.end())
+                    {
+                        declare_released_name(deref_name, std::string{released->second} + "_deref");
+                    }
                 }
                 break;
             }

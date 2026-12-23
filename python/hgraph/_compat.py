@@ -208,6 +208,8 @@ def _result_schema(name, arguments, fields):
     schema = type(name, (), {})
     tokens = ",".join(map(_compound_specialization_token, arguments))
     schema.__time_series_namespace__ = f"python::tsb::{__name__}::[{tokens}]"
+    # Up to 0.9.41 the name had no arguments; checkpoints still use that one.
+    schema.__released_time_series_name__ = f"python::tsb::{__name__}::{name}"
     schema.__annotations__ = fields
     return schema
 

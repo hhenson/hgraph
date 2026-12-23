@@ -57,6 +57,43 @@ add_pair.__module__ = MODULE
 add_pair = hg.compute_node(add_pair)
 
 
+INT = hg.TS[int]
+RESULT, MAP_RESULT = hg.TSB[hg.TryExceptResult[INT]], hg.TSB[hg.TryExceptTsdMapResult[int, DICT]]
+CHOICE = hg.TSB[hg.BoolResult[INT]]
+DAYS[INT] = ([1, 2], [3, 4])
+
+
+def result(ts: INT) -> RESULT:
+    return {"out": ts.value * 2}
+
+
+def results(ts: INT) -> hg.TSD[int, RESULT]:
+    return {ts.value: {"out": ts.value}}
+
+
+def total(ts: hg.TSD[int, RESULT]) -> INT:
+    return sum(value.out.value for value in ts.values())
+
+
+def map_result(ts: DICT) -> MAP_RESULT:
+    return {"out": ts.delta_value}
+
+
+def choice(ts: hg.REF[INT], odd: hg.TS[bool]) -> CHOICE:
+    nothing = hg.TimeSeriesReference.make()
+    return {"true": ts.value, "false": nothing} if odd.value else {"true": nothing, "false": ts.value}
+
+
+def is_odd(ts: INT) -> hg.TS[bool]:
+    return ts.value % 2 == 1
+
+
+for _function in (result, results, total, map_result, choice, is_odd):
+    _function.__module__ = MODULE
+result, results, total, map_result, choice, is_odd = map(
+    hg.compute_node, (result, results, total, map_result, choice, is_odd))
+
+
 def _zero():
     return PAIR.from_ts(a=hg.const(0), b=hg.const(0))
 
@@ -80,6 +117,14 @@ CASES = {
     "mapped-take": (SETS, SETS, lambda x: hg.map_(lambda v: hg.take(v, 5), x)),
     # A zero made of parts goes through the native pass_through_node.
     "native-pass-through": (PAIRS, PAIR, lambda x: hg.reduce(add_pair, x, _zero())),
+    # The names of these results have their type arguments since hgraph#2605.
+    "try-except-result": (INT, RESULT, lambda x: result(x)),
+    "try-except-results-by-key": (INT, INT, lambda x: total(results(x))),
+    "try-except-map-result": (DICT, DICT, lambda x: map_result(x).out),
+    "bool-result": (INT, INT, lambda x: hg.merge(choice(x, is_odd(x))["true"], x)),
+    # pass_through_node reads the values that the references name, so its bundle
+    # has a name derived from that of the result.
+    "bool-result-values": (INT, INT, lambda x: hg.merge(pass_through_node(choice(x, is_odd(x)))["true"], x)),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),
@@ -121,6 +166,22 @@ def test_an_image_of_0_9_41_loads(tmp_path, name):
     resumed = _run(name, second, len(first), store, "day-2", "day-1")
 
     assert resumed == _run(name, first + second, 0)[len(first):]
+
+
+def test_a_released_name_does_not_stand_for_another_specialization(tmp_path, monkeypatch):
+    """Both were called ``TryExceptResult``, and only the fields tell them apart."""
+    other = hg.TSB[hg.TryExceptResult[hg.TS[str]]]
+
+    def result(ts: INT) -> other:
+        return {"out": str(ts.value)}
+
+    result.__module__ = MODULE
+    node = hg.compute_node(result)
+    monkeypatch.setitem(CASES, "try-except-result", (INT, other, lambda x: node(x)))
+    (tmp_path / "day-1").write_bytes(base64.b64decode(json.loads(IMAGES.read_text())["try-except-result"]))
+
+    with pytest.raises(Exception, match="component checkpoint"):
+        _run("try-except-result", [3, 4], 2, persistence.ComponentCheckpointStore(tmp_path), "day-2", "day-1")
 
 
 def write_images(path, directory):

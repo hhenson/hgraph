@@ -128,6 +128,14 @@ keeps the signature it had (hgraph#2608):
   markers that earlier releases signed. It must cover every marker change that
   keeps the state's meaning, such as an added `_output`.
 
+A signature and the schema table of an image also name every bundle. A bundle
+whose registered name changes declares the name earlier releases used
+(`TypeRegistry::declare_released_name`, in Python
+`__released_time_series_name__`). Descriptors write that name, and
+`SchemaTableReader` finds the bundle by it and by its descriptor. The generic
+results `TryExceptResult`, `TryExceptTsdMapResult` and `BoolResult` do so: their
+type arguments became part of the name with hgraph#2605.
+
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 wrote and loads them.
 

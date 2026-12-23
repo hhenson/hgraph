@@ -75,7 +75,24 @@ namespace hgraph
         {
             const ankerl::unordered_dense::set<std::size_t> *entries{nullptr};
             bool                                             named{false};
+            // The same for the entries whose schema has another name now.
+            const ankerl::unordered_dense::set<std::size_t> *renamed_entries{nullptr};
+            bool                                             renamed{false};
         };
+
+        /** The schema that earlier releases called ``name`` and described so,
+            or null. ``find`` looks one up by the name it has now. */
+        template <typename Find, typename Describe>
+        [[nodiscard]] auto find_renamed(std::string_view name, std::string_view description, Find &&find,
+                                        Describe &&describe) -> decltype(find(name))
+        {
+            for (const std::string &candidate : TypeRegistry::instance().names_released_as(name))
+            {
+                const auto *schema = find(candidate);
+                if (schema != nullptr && as_text(describe(schema)) == description) { return schema; }
+            }
+            return nullptr;
+        }
 
         template <typename T>
         [[nodiscard]] T earlier(BinaryReader &reader, const std::vector<T> &table, const char *what,
@@ -83,6 +100,11 @@ namespace hgraph
         {
             const auto index = read_varint(reader);
             if (index >= table.size()) { malformed(std::string{"unknown "} + what + " index"); }
+            if (substitutes != nullptr && substitutes->renamed_entries != nullptr &&
+                substitutes->renamed_entries->contains(static_cast<std::size_t>(index)))
+            {
+                substitutes->renamed = true;
+            }
             if (substitutes != nullptr && substitutes->entries != nullptr &&
                 substitutes->entries->contains(static_cast<std::size_t>(index)))
             {
@@ -340,10 +362,19 @@ namespace hgraph
             // that is built over one that does. Its identity is not checked
             // below, because it is known not to be the writer's.
             bool        substituted = false;
-            Substitutes substitutes{.entries = &substituted_};
+            Substitutes substitutes{.entries = &substituted_, .renamed_entries = &renamed_values_};
             switch (static_cast<ValueRecipe>(read_varint(reader)))
             {
-                case ValueRecipe::Named: schema = registry.value_type(name); break;
+                case ValueRecipe::Named:
+                    schema = registry.value_type(name);
+                    if (schema == nullptr)
+                    {
+                        schema = find_renamed(name, description,
+                                              [&](std::string_view now) { return registry.value_type(now); },
+                                              [](const auto *found) { return manifest::value_descriptor(found); });
+                        substitutes.renamed = schema != nullptr;
+                    }
+                    break;
                 case ValueRecipe::Frame: {
                     const auto *row = earlier(reader, values_, "value schema", &substitutes);
                     const auto *metadata =
@@ -379,9 +410,12 @@ namespace hgraph
             // after what the writer had, so it cannot be checked against the
             // writer's name either. Its shape came from the recipe itself.
             substituted = substituted || substitutes.named;
-            if (!substituted &&
-                (schema->name() != name || as_text(manifest::value_descriptor(schema)) != description))
+            // The name of a renamed schema, or of one built over it, differs
+            // from the writer's. Its descriptor still has to match.
+            if (!substituted && ((!substitutes.renamed && schema->name() != name) ||
+                                 as_text(manifest::value_descriptor(schema)) != description))
                 malformed("value schema changed");
+            if (substitutes.renamed) { renamed_values_.insert(values_.size()); }
             if (substituted) { substituted_.insert(values_.size()); }
             value_positions_.try_emplace(schema, values_.size());
             values_.push_back(schema);
@@ -389,14 +423,28 @@ namespace hgraph
 
         const auto ts_entries = read_count(reader);
         ts_.reserve(ts_entries);
-        const auto value = [&] { return earlier(reader, values_, "value schema"); };
-        const auto endpoint = [&] { return earlier(reader, ts_, "endpoint schema"); };
+        ankerl::unordered_dense::set<std::size_t> renamed_ts;
+        Substitutes renamed_value{.renamed_entries = &renamed_values_};
+        Substitutes renamed_endpoint{.renamed_entries = &renamed_ts};
+        const auto value = [&] { return earlier(reader, values_, "value schema", &renamed_value); };
+        const auto endpoint = [&] { return earlier(reader, ts_, "endpoint schema", &renamed_endpoint); };
         for (std::size_t entry = 0; entry < ts_entries; ++entry)
         {
             const auto name = read_text(reader);
             const auto description = read_text(reader);
             const TSValueTypeMetaData *schema{nullptr};
-            if (read_boolean(reader)) { schema = registry.time_series_type(name); }
+            renamed_value.renamed = renamed_endpoint.renamed = false;
+            if (read_boolean(reader))
+            {
+                schema = registry.time_series_type(name);
+                if (schema == nullptr)
+                {
+                    schema = find_renamed(name, description,
+                                          [&](std::string_view now) { return registry.time_series_type(now); },
+                                          [](const auto *found) { return manifest::ts_descriptor(found); });
+                    renamed_endpoint.renamed = schema != nullptr;
+                }
+            }
             else
             {
                 const auto kind = read_varint(reader);
@@ -454,8 +502,10 @@ namespace hgraph
                 }
             }
             if (schema == nullptr) { malformed("unknown endpoint schema " + std::string{name}); }
-            if (schema->name() != name || as_text(manifest::ts_descriptor(schema)) != description)
+            const bool renamed = renamed_value.renamed || renamed_endpoint.renamed;
+            if ((!renamed && schema->name() != name) || as_text(manifest::ts_descriptor(schema)) != description)
                 malformed("endpoint schema changed");
+            if (renamed) { renamed_ts.insert(ts_.size()); }
             ts_.push_back(schema);
         }
     }
