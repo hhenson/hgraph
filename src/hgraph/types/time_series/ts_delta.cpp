@@ -2620,13 +2620,297 @@ namespace hgraph
         return ops.delta_is_observable_impl(in, delta);
     }
 
+    namespace
+    {
+        /** What a bundle or list input that lost its source showed before the
+            cycle: the producer its link left, or the same producer when that
+            lost its value in place. Neither for an input assembled from links
+            of its own children. */
+        [[nodiscard]] detail::SampledMove lost_structure(const TSInputView &in)
+        {
+            auto move = in.sampled_move();
+            if (!move.prior.valid() && move.current.valid() && !detail::has_input_children(move.current) &&
+                move.current.tracking().cleared_at(in.evaluation_time()))
+            {
+                move.prior = move.current.borrowed_ref();
+            }
+            move.current = TSDataView{};
+            return move;
+        }
+
+        /** The removals of every member ``move`` showed, or none. */
+        [[nodiscard]] std::optional<Value> capture_withdrawal(const detail::SampledMove &move, ValueTypeRef binding)
+        {
+            constexpr auto fn = "capture_change_to_forward";
+            const auto &prior = move.prior;
+            if (!prior.valid() || !detail::contains_keyed(prior.schema())) { return std::nullopt; }
+            switch (prior.ops().kind)
+            {
+                case TSTypeKind::TSS:
+                {
+                    const auto removed = detail::moved_out(move);
+                    if (removed.begin() == removed.end()) { return std::nullopt; }
+                    return build_set_delta_from_ranges(binding, {}, removed, fn);
+                }
+                case TSTypeKind::TSD:
+                {
+                    BundleBuilder bundle{binding};
+                    const auto removed_type = bundle.field_binding(tsd_delta_removed);
+                    const auto key_binding  = compact_element_binding(removed_type);
+                    SetBuilder removed{key_binding};
+                    for (const auto &key : detail::moved_out(move))
+                    {
+                        const BorrowedOperand borrowed{key_binding, key, fn};
+                        static_cast<void>(removed.insert_copy(borrowed.data()));
+                    }
+                    if (removed.size() == 0) { return std::nullopt; }
+                    SetStorage removed_storage = removed.build_storage();
+                    bundle.set(tsd_delta_removed, ValueView{removed_type, &removed_storage});
+                    set_empty_surface(bundle, tsd_delta_modified);
+                    return bundle.build();
+                }
+                case TSTypeKind::TSB:
+                {
+                    BundleBuilder bundle{binding};
+                    bool any = false;
+                    for (std::size_t index = 0, count = detail::positions_before(move); index < count; ++index)
+                    {
+                        auto change = capture_withdrawal(detail::indexed_child_move(move, index, {}),
+                                                         bundle.field_binding(index));
+                        if (!change) { continue; }
+                        bundle.set(index, std::move(*change));
+                        any = true;
+                    }
+                    if (!any) { return std::nullopt; }
+                    return bundle.build();
+                }
+                case TSTypeKind::TSL:
+                {
+                    BundleBuilder bundle{binding};
+                    const auto map_type = bundle.field_binding(tsl_delta_modified);
+                    const auto [key_binding, delta_binding] = compact_map_bindings(map_type);
+                    MapBuilder modified{key_binding, delta_binding};
+                    for (std::size_t index = 0, count = detail::positions_before(move); index < count; ++index)
+                    {
+                        const auto change =
+                            capture_withdrawal(detail::indexed_child_move(move, index, {}), delta_binding);
+                        if (!change) { continue; }
+                        const auto key = static_cast<Int>(index);
+                        modified.set_item(ValueView{key_binding, &key}, change->view());
+                    }
+                    if (modified.size() == 0) { return std::nullopt; }
+                    MapStorage storage = modified.build_storage();
+                    set_empty_surface(bundle, tsl_delta_removed);
+                    bundle.set(tsl_delta_modified, ValueView{map_type, &storage});
+                    return bundle.build();
+                }
+                default: return std::nullopt;
+            }
+        }
+
+        /** The withdrawal of an invalid bundle or list input. One assembled from
+            the links of its children asks each child what it lost. */
+        [[nodiscard]] std::optional<Value> capture_lost_structure(const TSInputView &in)
+        {
+            constexpr auto fn = "capture_change_to_forward";
+            const auto &schema = require_schema(in.schema(), fn);
+            if (!detail::contains_keyed(&schema)) { return std::nullopt; }
+            const auto binding = canonical_delta_binding(in, fn);
+            if (!detail::has_input_children(in.data_view())) { return capture_withdrawal(lost_structure(in), binding); }
+
+            const auto child_change = [](const TSInputView &child) -> std::optional<Value> {
+                if (!has_change_to_forward(child)) { return std::nullopt; }
+                return capture_change_to_forward(child);
+            };
+            BundleBuilder bundle{binding};
+            if (schema.kind == TSTypeKind::TSB)
+            {
+                const auto fields = in.as_bundle();
+                bool any = false;
+                for (std::size_t index = 0; index < fields.size(); ++index)
+                {
+                    if (!detail::contains_keyed(schema.fields()[index].type)) { continue; }
+                    auto change = child_change(fields.at(index));
+                    if (!change) { continue; }
+                    bundle.set(index, std::move(*change));
+                    any = true;
+                }
+                if (!any) { return std::nullopt; }
+                return bundle.build();
+            }
+            const auto map_type = bundle.field_binding(tsl_delta_modified);
+            const auto [key_binding, delta_binding] = compact_map_bindings(map_type);
+            MapBuilder modified{key_binding, delta_binding};
+            const auto list = in.as_list();
+            for (std::size_t index = 0; index < list.size(); ++index)
+            {
+                const auto change = child_change(list.at(index));
+                if (!change) { continue; }
+                const auto key = static_cast<Int>(index);
+                modified.set_item(ValueView{key_binding, &key}, change->view());
+            }
+            if (modified.size() == 0) { return std::nullopt; }
+            MapStorage storage = modified.build_storage();
+            set_empty_surface(bundle, tsl_delta_removed);
+            bundle.set(tsl_delta_modified, ValueView{map_type, &storage});
+            return bundle.build();
+        }
+
+        [[nodiscard]] bool is_structure(TSTypeKind kind) noexcept
+        {
+            return kind == TSTypeKind::TSB || kind == TSTypeKind::TSL;
+        }
+
+        /** Whether a bundle or list of ``schema`` can lose members with its source. */
+        [[nodiscard]] bool loses_members(const TSValueTypeMetaData *schema) noexcept
+        {
+            return schema != nullptr && is_structure(schema->kind) && detail::contains_keyed(schema);
+        }
+
+        /** Calls ``visit(index, child)`` for each child of a bundle or list that
+            is itself a bundle or list with members to lose. The schema decides,
+            so a bundle of scalars builds no child view. */
+        template <typename Visit>
+        void visit_nested_structures(const TSInputView &in, Visit visit)
+        {
+            const auto &schema = require_schema(in.schema(), "visit_nested_structures");
+            if (schema.kind == TSTypeKind::TSB)
+            {
+                for (std::size_t index = 0; index < schema.field_count(); ++index)
+                {
+                    if (!loses_members(schema.fields()[index].type)) { continue; }
+                    const auto bundle = in.as_bundle();
+                    visit(index, bundle.at(index));
+                }
+            }
+            else if (schema.kind == TSTypeKind::TSL && loses_members(schema.element_ts()))
+            {
+                const auto list = in.as_list();
+                for (std::size_t index = 0; index < list.size(); ++index) { visit(index, list.at(index)); }
+            }
+        }
+    }  // namespace
+
+    namespace ts_data_detail
+    {
+        std::optional<Value> capture_with_lost_children(const TSInputView &in)
+        {
+            std::vector<std::pair<std::size_t, Value>> changes;
+            visit_nested_structures(in, [&](std::size_t index, const TSInputView &child) {
+                auto change = child.valid() ? capture_with_lost_children(child) : capture_lost_structure(child);
+                if (change) { changes.emplace_back(index, std::move(*change)); }
+            });
+            if (changes.empty()) { return std::nullopt; }
+            const bool is_bundle = in.schema()->kind == TSTypeKind::TSB;
+
+            const Value captured = capture_delta(in);
+            const auto  fields   = captured.view().as_bundle();
+            BundleBuilder bundle{captured.binding()};
+            const auto copy_field = [&](std::size_t index) {
+                if (const auto field = fields.at(index); field.valid()) { bundle.set(index, field); }
+            };
+            if (is_bundle)
+            {
+                for (std::size_t index = 0; index < fields.size(); ++index) { copy_field(index); }
+                for (auto &[index, change] : changes) { bundle.set(index, std::move(change)); }
+                return bundle.build();
+            }
+            const auto map_type = bundle.field_binding(tsl_delta_modified);
+            const auto [key_binding, delta_binding] = compact_map_bindings(map_type);
+            MapBuilder modified{key_binding, delta_binding};
+            const auto present = fields.at(tsl_delta_modified);
+            const auto present_items = present.as_map();
+            for (const auto &[index, change] : present_items) { modified.set_item(index, change); }
+            for (const auto &[index, change] : changes)
+            {
+                const auto key = static_cast<Int>(index);
+                modified.set_item(ValueView{key_binding, &key}, change.view());
+            }
+            MapStorage storage = modified.build_storage();
+            copy_field(tsl_delta_removed);
+            copy_field(tsl_delta_size);
+            bundle.set(tsl_delta_modified, ValueView{map_type, &storage});
+            return bundle.build();
+        }
+    }  // namespace ts_data_detail
+
     bool has_change_to_forward(const TSInputView &in)
     {
-        if (!in.modified()) { return false; }
-        if (in.valid()) { return true; }
+        if (in.valid()) { return in.modified(); }
         const auto kind = require_schema(in.schema(), "has_change_to_forward").kind;
-        return (kind == TSTypeKind::TSS || kind == TSTypeKind::TSD) &&
+        if (is_structure(kind)) { return capture_lost_structure(in).has_value(); }
+        return in.modified() && (kind == TSTypeKind::TSS || kind == TSTypeKind::TSD) &&
                delta_is_observable(in, capture_delta(in).view());
+    }
+
+    Value capture_change_to_forward(const TSInputView &in)
+    {
+        if (loses_members(in.schema()))
+        {
+            auto change = in.valid() ? ts_data_detail::capture_with_lost_children(in) : capture_lost_structure(in);
+            if (change) { return std::move(*change); }
+        }
+        return capture_delta(in);
+    }
+
+    void forward_change(const TSOutputView &out, const TSInputView &in)
+    {
+        if (in.valid()) { forward_delta(out, in); }
+        else { clear_members(out.data_view(), out.evaluation_time()); }
+    }
+
+    void clear_lost_structures(const TSOutputView &out, const TSInputView &in)
+    {
+        if (!loses_members(in.schema())) { return; }
+        if (!in.valid())
+        {
+            clear_members(out.data_view(), out.evaluation_time());
+            return;
+        }
+        visit_nested_structures(in, [&](std::size_t index, const TSInputView &child) {
+            const auto &held = out.data_view();
+            const auto count = held.ops().kind == TSTypeKind::TSB ? held.as_bundle().size() : held.as_list().size();
+            if (index < count) { clear_lost_structures(out.indexed_child_at(index), child); }
+        });
+    }
+
+    void clear_members(const TSDataView &data, DateTime evaluation_time)
+    {
+        if (!data.valid() || !detail::contains_keyed(data.schema())) { return; }
+        switch (data.ops().kind)
+        {
+            case TSTypeKind::TSS:
+                if (data.has_current_value() && !data.as_set().empty())
+                {
+                    static_cast<void>(data.clear_collection(evaluation_time));
+                }
+                return;
+            case TSTypeKind::TSD:
+                if (data.has_current_value() && !data.as_dict().empty())
+                {
+                    static_cast<void>(data.clear_collection(evaluation_time));
+                }
+                return;
+            case TSTypeKind::TSB:
+            {
+                const auto bundle = data.as_bundle();
+                for (std::size_t index = 0; index < bundle.size(); ++index)
+                {
+                    clear_members(bundle.at(index), evaluation_time);
+                }
+                return;
+            }
+            case TSTypeKind::TSL:
+            {
+                const auto list = data.as_list();
+                for (std::size_t index = 0; index < list.size(); ++index)
+                {
+                    clear_members(list.at(index), evaluation_time);
+                }
+                return;
+            }
+            default: return;
+        }
     }
 
     Value ts_data_detail::build_window_change(ValueTypeRef binding, bool cleared, ValueView arrival,

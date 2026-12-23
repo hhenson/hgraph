@@ -148,6 +148,17 @@ namespace hgraph
             storage_.mark_free(slot);
         }
 
+        /** Move the entry in ``slot`` to the free ``target_slot`` of another
+            bank with the same graph layout. The entry and its graph keep their
+            addresses; the banks exchange the memory of the two slots. Destroy
+            the entries of both banks before either bank is destroyed. */
+        void move_entry_to(size_t slot, InPlaceGraphSlotStore &target, size_t target_slot)
+        {
+            if (!has_entry(slot)) { throw std::logic_error("InPlaceGraphSlotStore has no entry to move"); }
+            target.require_available_slot(target_slot);
+            storage_.exchange_slot(slot, target.storage_, target_slot);
+        }
+
         void destroy_all() noexcept
         {
             for (size_t slot = 0; slot < slot_capacity(); ++slot) { destroy_at(slot); }

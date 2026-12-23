@@ -1107,15 +1107,18 @@ give (hgraph#2466, hgraph#2461).
   ``throttle`` / ``take`` / ``drop`` / ``step`` / ``slice_`` / ``freeze`` /
   ``feedback`` / ``pass_through_node`` / ``make_tsd``. The loss is one tick for
   an operator that counts ticks. It is no tick when the source held nothing.
+- A bundle or list that loses its source reads unmodified and reports nothing
+  for the sets and dictionaries in it (TS-17). ``capture_change_to_forward()``
+  therefore reads their members from what the input showed before the cycle, and
+  ``forward_change()`` empties them in the output. A scalar beside them keeps
+  its last value (hgraph#2490). Use this pair in place of ``capture_delta()``
+  and ``forward_delta()`` in a node that passes changes on.
 - A node that skips ticks can hold members that the loss does not name, so it
   empties its output: ``take`` with a reset, ``drop`` by time, ``step``,
   ``slice_``, and ``filter_`` when it opens after the loss.
 - ``dedup`` of a set, a set plus or minus an item, and ``difference_`` of two
   dictionaries take an operand without a source as empty once they have a
   result. The first result still waits for every operand (OP-6).
-
-A set inside a bundle or list that loses its source is not covered
-(hgraph#2490).
 
 Registration translation units
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

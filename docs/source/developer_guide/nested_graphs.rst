@@ -231,9 +231,11 @@ This implements the removal-cycle readability and subsequent expiry in
 Map normally mirrors the authoritative key-set slots directly. If the bound
 key-set handle itself is replaced, the replacement may reuse the same slot ids
 before the old handle can emit erase callbacks. Map therefore alternates two
-``InPlaceGraphSlotStore`` banks for that case: it stops and retires the old
-bank, builds the replacement in the inactive bank, and destroys the retired
-bank only on a later evaluation time. This is the dynamic counterpart of the
+``InPlaceGraphSlotStore`` banks for that case: it stops the children whose key
+left, retires the old bank, moves the children whose key stays into the inactive
+bank, and destroys the retired bank only on a later evaluation time. After such
+a move either bank can hold an entry in the other's memory, so the node destroys
+the entries of both before it releases either. This is the dynamic counterpart of the
 switch A/B protocol and does not introduce per-entry graph payload allocations.
 
 Steady-state nested evaluation avoids temporary pointer bookkeeping. Boundary
@@ -1161,7 +1163,12 @@ input(s) — an operator like the rest of the family
 - **Key lifecycle is driven by ``__keys__: TSS[K]``**. Wiring supplies either
   the explicit ``__keys__`` argument or an inferred key set from the
   multiplexed inputs. The runtime treats the key-set slot layout as
-  authoritative: first bind and source re-point rebuild from live key slots;
+  authoritative: first bind builds from live key slots. When the source is
+  re-pointed, a key that both sources hold keeps its child, with its state, its
+  deadline and its output element, and the entry takes the slot the new source
+  gives the key. The other children stop, and new keys get new children. The
+  kept child's input reads the move (TS-15), so its result reports the net
+  change (hgraph#2483);
   ordinary key ticks create or destroy children from ``slot_added`` /
   ``slot_removed``. Multiplexed TSD membership only affects element binding,
   not child existence. An invalid or unbound ``__keys__`` source stops all
@@ -1176,7 +1183,12 @@ input(s) — an operator like the rest of the family
   load-bearing: the child graph (subscriber) tears down before the key source
   it observes. A direct key-source handle replacement alternates two stores so
   the stopped old generation survives the replacement cycle even when the new
-  source reuses its slot ids immediately.
+  source reuses its slot ids immediately. A kept entry moves back from the
+  retired store by exchanging slot memory (``move_entry_to``), so neither it nor
+  its graph is relocated. Schedules name children by slot, so the move drops
+  them and the next evaluation looks at every child once. It binds them all to
+  the new source before the first one runs. The move costs one key lookup per
+  child.
 - **Child boundary args** are sourced per ordinal (``MapArgSource``): the
   **element** binds to the parent TSD input's bound output child *at the
   entry's key*; if that key is absent from a multiplexed TSD, the child input

@@ -769,6 +769,68 @@ TEST_CASE("in-place graph slot banks swap without relocating entries", "[v2 slot
     CHECK(InPlaceEntry::destroyed == 1);
 }
 
+TEST_CASE("in-place graph slot banks move an entry without relocating it", "[v2 slot utils]") {
+    InPlaceEntry::destroyed = 0;
+    constexpr MemoryUtils::StorageLayout graph_layout{.size = 96, .alignment = 32};
+    {
+        InPlaceGraphSlotStore<InPlaceEntry> active{graph_layout};
+        InPlaceGraphSlotStore<InPlaceEntry> previous{graph_layout};
+        active.reserve_to(3);
+        previous.reserve_to(2);
+        InPlaceEntry *moved = &previous.construct_at(1, 17);
+        InPlaceEntry *kept = &previous.construct_at(0, 5);
+        void *graph_memory = previous.graph_memory(1);
+
+        previous.move_entry_to(1, active, 2);
+
+        CHECK(previous.entry_at(1) == nullptr);
+        CHECK(previous.entry_at(0) == kept);
+        REQUIRE(active.entry_at(2) == moved);
+        CHECK(active.graph_memory(2) == graph_memory);
+        CHECK(active.entry_at(2)->value == 17);
+        CHECK(InPlaceEntry::destroyed == 0);
+
+        // The slot it left is free memory of the other bank.
+        previous.construct_at(1, 23);
+        REQUIRE_THROWS_AS(previous.move_entry_to(1, active, 2), std::logic_error);
+        REQUIRE_THROWS_AS(active.move_entry_to(0, previous, 0), std::logic_error);
+        REQUIRE_THROWS_AS(previous.move_entry_to(1, active, 3), std::out_of_range);
+
+        active.destroy_all();
+        previous.destroy_all();
+    }
+    CHECK(InPlaceEntry::destroyed == 3);
+}
+
+TEST_CASE("stable slot stores exchange slot memory and state in both representations", "[v2 slot utils]") {
+    const auto check = [](MemoryUtils::StorageLayout layout, StableSlotRepresentation representation) {
+        StableSlotStore<StableSlotStateModel::ConstructedAndLive> left{layout}, right{layout};
+        left.reserve_to(2);
+        right.reserve_to(3);
+        REQUIRE(left.representation() == representation);
+        void *const left_memory = left.slot_memory(1);
+        void *const right_memory = right.slot_memory(2);
+        left.mark_staged(1);
+        REQUIRE(left.mark_live(1));
+
+        left.exchange_slot(1, right, 2);
+
+        CHECK(right.live_slot_memory(2) == left_memory);
+        CHECK(left.slot_memory(1) == right_memory);
+        CHECK_FALSE(left.constructed(1));
+        CHECK_FALSE(left.live(1));
+        REQUIRE(right.mark_pending_erase(2));
+
+        left.exchange_slot(1, right, 2);
+        CHECK(left.constructed(1));
+        CHECK_FALSE(left.live(1));
+        CHECK_FALSE(right.constructed(2));
+        REQUIRE_THROWS_AS(left.exchange_slot(2, right, 2), std::out_of_range);
+    };
+    check({.size = 16, .alignment = alignof(std::uintptr_t)}, StableSlotRepresentation::TaggedPointer);
+    check({.size = 3, .alignment = 1}, StableSlotRepresentation::Bitmap);
+}
+
 TEST_CASE("value slot store tracks updates and notifies observers", "[v2 slot utils]") {
     ValueSlotStore    store(MemoryUtils::plan_for<std::uint32_t>());
     RecordingObserver observer;
