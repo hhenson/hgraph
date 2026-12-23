@@ -50,3 +50,18 @@ def test_boolean_filters_accept_a_generic_key():
 
     assert eval_node(g, [{"a": True, "b": False}, {"a": False, "b": True}]) == [
         {"a"}, {"b", hg.Removed("a")}]
+
+
+@pytest.mark.parametrize(("op", "first", "second", "scalars", "expected"), [
+    # The one member the move removes is the scalar, which keeps it (hgraph#2524).
+    (lambda s, x: s + x, {9}, {3}, [5, 9], (3, 5, 9)),
+    (lambda s, x: s + x, {8, 9}, {3}, [5, 9], (3, 5, 9)),
+    (lambda s, x: s + x, {8}, {3}, [5, 9], (3, 5, 9)),
+    (lambda s, x: s - x, {9}, {3}, [5, 9], (3,)),
+])
+def test_a_direct_move_keeps_the_members_of_earlier_scalars(op, first, second, scalars, expected):
+    @hg.graph
+    def g(k: hg.TS[int], d: hg.TSD[int, hg.TSS[int]], x: hg.TS[int]) -> hg.TS[object]:
+        return members(op(d[k], x))
+
+    assert eval_node(g, [1, None, 2], [{1: first, 2: second}], scalars)[-1] == expected

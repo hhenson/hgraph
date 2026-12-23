@@ -1028,8 +1028,10 @@ namespace hgraph::stdlib
                     if (key.equals(scalar)) { continue; }
                     added.emplace_back(key);
                 }
+                bool lhs_removed = false;
                 for (const ValueView &key : set.removed())
                 {
+                    lhs_removed = true;
                     if (Add && key.equals(scalar)) { continue; }   // the scalar keeps it alive
                     removed.emplace_back(key);
                 }
@@ -1037,7 +1039,7 @@ namespace hgraph::stdlib
                 // so the output is compared with it instead. Elements of past
                 // scalars cannot be told from the old source's, and go too
                 // (hgraph#2451).
-                if (removed.empty() && lhs.base().delta_is_sampled_rebind() && all_added(set))
+                if (!lhs_removed && lhs.base().delta_is_sampled_rebind() && all_added(set))
                 {
                     for (const ValueView &key : out.values())
                     {

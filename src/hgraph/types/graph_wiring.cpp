@@ -1,4 +1,5 @@
 #include "../runtime/checkpoint_signature.h"
+#include "detail/active_usage.h"
 #include "detail/field_pairing.h"
 #include "wiring_scalar_comparison.h"
 #include <hgraph/runtime/map_node.h>
@@ -1691,9 +1692,11 @@ WiringPortRef adapt_source_for_input_impl(Wiring &w,
           "wire<T>: structural source schema does not match REF input target");
     }
 
-    // Inside a declared REF the children keep their reference identity.
-    source = adapt_source_for_input_impl(w, target_schema, std::move(source),
-                                         false);
+    // Inside a declared REF the children keep their reference identity. The
+    // node below only assembles the reference: a passive() member must still
+    // wake it, or the reader never gets that member (hgraph#2524).
+    source = adapt_source_for_input_impl(w, target_schema,
+                                         active_usage(std::move(source)), false);
     std::array<WiringPortRef, 1> inputs{std::move(source)};
     NodeBuilder builder = structural_ref_node_builder(target_schema, inputs[0]);
     return w.add_node(
