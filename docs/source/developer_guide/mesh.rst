@@ -441,8 +441,9 @@ multi-cycle-settle ordering:
   captured failure abandons the pass, every parked or paused instance is
   released and is offered again on the next pass (hgraph#2267;
   :doc:`nested_graphs`, "A failed pass"). A ``mesh_subscribe`` whose request was
-  not answered by then has let go of what it read before, so the next pass has
-  it ask again. A request that was refused as a cycle is not repeated, and
+  not answered by then is asked again by the next pass. It has let go of what it
+  read before and not bound the new key, or its link was set aside and orders
+  nothing. A request that was refused as a cycle is not repeated, and
   nothing waits for its link, so a corrected link gets through later. The forward edges (requester → its
   dependencies) mirror the reverse ``dependents`` map so that removing an
   instance visits its own edges only; the pair changes through ``add_edge``,

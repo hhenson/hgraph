@@ -59,7 +59,7 @@ struct MeshLink {
   NodePtr reader{}; // the mesh_subscribe node that asked for it
   State state{State::Waiting};
 
-  /** Its reader has let go of what it read before and not bound this yet. */
+  /** Its reader is still to bind it, or to ask for it again. */
   [[nodiscard]] bool unanswered() const noexcept {
     return state == State::Waiting || state == State::SetAside;
   }
