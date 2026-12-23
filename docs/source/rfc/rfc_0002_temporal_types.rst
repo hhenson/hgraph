@@ -1097,6 +1097,12 @@ metadata, recording manifest, or run metadata rather than repeated in every
 ``ZonedDateTime`` payload.  Data from different provider versions must not be
 combined under one version marker without explicit reconciliation.
 
+A reader refuses a table whose marker names another release than the active
+provider's.  The marker ``unknown`` names no release: the writer's provider
+could not tell which one it used, as hgraph 0.9.39 could not on Ubuntu.  Such a
+table reads, and each value's stored offset must still agree with the active
+provider.
+
 Performance and memory goals
 ----------------------------
 
