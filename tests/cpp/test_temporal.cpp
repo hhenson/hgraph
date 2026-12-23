@@ -1,4 +1,5 @@
 #include "../../src/hgraph/types/time_zone_closing_rule.h"
+#include "../../src/hgraph/types/time_zone_data_version.h"
 
 #include <hgraph/lib/std/standard_types.h>
 #include <hgraph/types/temporal.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -723,6 +725,30 @@ TEST_CASE("compiled zone files yield their closing rule and where it starts")
     CHECK_THROWS_AS(read("not a zone file, but long enough"), std::runtime_error);
     CHECK_THROWS_AS(read(listed), std::runtime_error);
     CHECK_THROWS_AS(read(listed + "\nJST-9"), std::runtime_error);
+}
+
+TEST_CASE("tzdata.zi yields the release its first line states")
+{
+    const auto read = [](const std::string &text) {
+        std::istringstream input{text};
+        return hgraph::detail::read_tzdata_zi_version(input);
+    };
+    CHECK(read("# version 2026f\n# This zic input file is in the public domain.\n") == "2026f");
+    CHECK(read("# version 2026f-dirty\n") == "2026f-dirty");
+
+    // Without that line there is no release to report.
+    CHECK_FALSE(read("# This zic input file is in the public domain.\n# version 2026f\n"));
+    CHECK_FALSE(read("R d 1916 o - Jun 14 23s 1 S\n"));
+    CHECK_FALSE(read("# version\n"));
+    CHECK_FALSE(read("# version unknown\n"));
+    CHECK_FALSE(read(""));
+}
+
+TEST_CASE("provider reports the release where the host's tzdata.zi states one")
+{
+    std::ifstream input{"/usr/share/zoneinfo/tzdata.zi"};
+    if (!hgraph::detail::read_tzdata_zi_version(input)) { SKIP("this host's zone data states no release"); }
+    CHECK(make_time_zone_provider()->version() != "unknown");
 }
 
 TEST_CASE("provider boundary handles unique, ambiguous, nonexistent, and unknown zones")

@@ -484,6 +484,10 @@ The initial backend-selection policy is:
    When ``date/tz`` reads an operating-system TZDB that does not materialize
    IANA links as files, the adapter resolves the link records from the
    installed ``tzdata.zi`` while preserving the caller's original ``ZoneId``.
+   Where such a database has no version file either, ``date/tz`` reports the
+   version ``unknown``; the adapter then reports the release that the first line
+   of ``tzdata.zi`` in the same directory states (``# version 2026f``), and
+   keeps ``unknown`` where it states none.
    A compiled zone file lists changes only up to some year, often 2037, and
    ends with the rule that continues (RFC 9636, "TZif Footer").  ``date/tz``
    3.0.4 does not read that rule and holds the last listed offset for ever, so

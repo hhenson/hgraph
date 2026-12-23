@@ -1,4 +1,5 @@
 #include "time_zone_closing_rule.h"
+#include "time_zone_data_version.h"
 
 #include <hgraph/types/temporal.h>
 #include <hgraph/util/scope.h>
@@ -19,12 +20,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -97,22 +100,45 @@ namespace hgraph
         }
 
 #if USE_OS_TZDB
+        // The directories date/tz itself chooses from, in its order.
+        constexpr std::array zone_directories{
+#if defined(__APPLE__)
+            std::string_view{"/var/db/timezone/zoneinfo/"},
+#else
+            std::string_view{"/usr/share/zoneinfo/uclibc/"},
+#endif
+            std::string_view{"/usr/share/zoneinfo/"},
+        };
+
+        // date/tz takes the release from a ``+VERSION`` or ``version`` file and
+        // reports ``unknown`` where there is neither, as with Ubuntu's tzdata.
+        // Its ``tzdata.zi`` states the release too (hgraph#2543).
+        [[nodiscard]] std::string load_zone_version()
+        {
+            std::string version = date::get_tzdb().version;
+            if (version != "unknown") { return version; }
+
+            for (const auto directory : zone_directories)
+            {
+                const std::filesystem::path path{directory};
+                std::error_code             error;
+                if (!std::filesystem::is_directory(path, error)) { continue; }
+
+                // date/tz uses the first directory there is. The file of
+                // another one could state the release of other data.
+                std::ifstream input{path / "tzdata.zi"};
+                return detail::read_tzdata_zi_version(input).value_or(std::move(version));
+            }
+            return version;
+        }
+
         // date/tz reads the changes a compiled zone file lists and stops there:
         // it holds the last listed offset for ever.  Read the rule the file
         // ends with, which governs the time after them (hgraph#2541).
         [[nodiscard]] std::optional<detail::ZoneFileClosing> load_zone_closing(
             std::string_view name)
         {
-            // The directories date/tz itself chooses from, in its order.
-            constexpr std::array directories{
-#if defined(__APPLE__)
-                std::string_view{"/var/db/timezone/zoneinfo/"},
-#else
-                std::string_view{"/usr/share/zoneinfo/uclibc/"},
-#endif
-                std::string_view{"/usr/share/zoneinfo/"},
-            };
-            for (const auto directory : directories)
+            for (const auto directory : zone_directories)
             {
                 std::ifstream input{std::string{directory}.append(name),
                                     std::ios::binary};
@@ -413,7 +439,11 @@ namespace hgraph
         {
           public:
             DateTzTimeZoneProvider()
+#if USE_OS_TZDB
+                : version_(load_zone_version()),
+#else
                 : version_(date::get_tzdb().version),
+#endif
                   aliases_(load_zone_aliases())
             {
                 const auto &database = date::get_tzdb();

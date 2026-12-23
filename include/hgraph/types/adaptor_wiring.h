@@ -205,9 +205,11 @@ namespace hgraph::adaptor
             }
             else
             {
-                std::string value = adaptor_name<Interface>();
-                value.append("_default");
-                return AdaptorPath{std::move(value)};
+                // In place: GCC 14 reports the move of a local string as out of
+                // bounds (-Warray-bounds), on a branch only a short string takes.
+                AdaptorPath result{adaptor_name<Interface>()};
+                result.value.append("_default");
+                return result;
             }
         }
 
