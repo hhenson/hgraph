@@ -1609,6 +1609,63 @@ TEST_CASE("wiring contract: a reordered structure of ports reads each field by n
     CHECK_OUTPUT((eval_node<ReorderedStructureGraph<ReorderedInt>>(values<Int>(1), values<Int>(2))), values<Int>(12));
 }
 
+namespace
+{
+    template <typename Bundle>
+    struct ForwardRef2556
+    {
+        static constexpr auto name = "forward_ref_2556";
+        static void eval(In<"p", REF<Bundle>> p, Out<REF<Bundle>> out) { out.set(p.value()); }
+    };
+    using Outer2556     = UnNamedTSB<Field<"q", ABOf<Int>>, Field<"x", TS<Int>>>;
+    using OuterList2556 = UnNamedTSB<Field<"q", TSL<ABOf<Int>, 1>>, Field<"x", TS<Int>>>;
+    struct ReadOuter2556
+    {
+        static constexpr auto name = "read_outer_2556";
+        static void eval(In<"p", Outer2556> p, Out<TS<Int>> out)
+        {
+            out.set(p.field<"x">().value() * 100 + read_ab(p.field<"q">()));
+        }
+    };
+    struct ReadOuterList2556
+    {
+        static constexpr auto name = "read_outer_list_2556";
+        static void eval(In<"p", OuterList2556> p, Out<TS<Int>> out)
+        {
+            out.set(p.field<"x">().value() * 100 + read_ab(p.field<"q">()[0]));
+        }
+    };
+    // The supplied bundle is a member of an assembled one, read through a REF.
+    template <bool SourceIsRef, bool InList>
+    struct ReferencedMemberGraph2556
+    {
+        static constexpr auto name = "referenced_member_graph_2556";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> v)
+        {
+            WiringPortRef item = wire<MakeReordered<SuppliedBA>>(w, v).erased();
+            if constexpr (SourceIsRef) { item = wire<ForwardRef2556<SuppliedBA>>(w, Port<void>{w, item}).erased(); }
+            if constexpr (InList)
+            {
+                item = WiringPortRef::structural_source(ts_type<TSL<ABOf<Int>, 1>>(), {item});
+            }
+            using Outer  = std::conditional_t<InList, OuterList2556, Outer2556>;
+            using Reader = std::conditional_t<InList, ReadOuterList2556, ReadOuter2556>;
+            const Port<void> outer{w, WiringPortRef::structural_source(ts_type<Outer>(), {item, v.erased()})};
+            return wire<Reader>(w, wire<ForwardRef2556<Outer>>(w, outer));
+        }
+    };
+}  // namespace
+
+TEST_CASE("wiring contract: a reordered member read through a REF pairs by name (WIR-15)", "[hgraph#2556]")
+{
+    stdlib::register_standard_operators();
+    // x * 100 + a * 10 + b, with a = x and b = x + 1.
+    CHECK_OUTPUT((eval_node<ReferencedMemberGraph2556<false, false>>(values<Int>(1, 2))), values<Int>(112, 223));
+    CHECK_OUTPUT((eval_node<ReferencedMemberGraph2556<true, false>>(values<Int>(1, 2))), values<Int>(112, 223));
+    CHECK_OUTPUT((eval_node<ReferencedMemberGraph2556<false, true>>(values<Int>(1, 2))), values<Int>(112, 223));
+    CHECK_OUTPUT((eval_node<ReferencedMemberGraph2556<true, true>>(values<Int>(1, 2))), values<Int>(112, 223));
+}
+
 TEST_CASE("wiring contract: a reordered bundle with a wrong field is refused (WIR-15)", "[hgraph#2319]")
 {
     for (const auto *supplied : {schema_descriptor<WrongNameBC>::ts_meta(), schema_descriptor<WrongTypeBA>::ts_meta()})

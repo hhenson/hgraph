@@ -255,6 +255,20 @@ void evaluate_structural_ref_node(const NodeView &view,
   static_cast<void>(publisher.publish(evaluation_time));
 }
 
+/** The input type of one source of a structural REF. The source keeps its own
+    type, and with it its REF-ness, unless its bundle fields are in another
+    order than declared: a reference is read by the positions of its declared
+    type, so it must name the adapter that pairs the fields by name (WIR-15),
+    not the source (hgraph#2556). That adapter holds values, so it is asked for
+    by the declared value type. */
+[[nodiscard]] const TSValueTypeMetaData *
+structural_ref_source_schema(const TSValueTypeMetaData *declared,
+                             const TSValueTypeMetaData *source) {
+  return time_series_reorders_bundle_fields(source, declared)
+             ? TypeRegistry::instance().dereference(declared)
+             : source;
+}
+
 /** The ts-input schema preserving the SOURCE children's REF-ness.
     A REF-typed child keeps its REF schema so an emptied reference is
     an ordinary VALUE tick on this node's input (hgraph parity:
@@ -270,37 +284,43 @@ structural_ref_input_ts_schema(const TSValueTypeMetaData *target_schema,
                                const WiringPortRef &source) {
   if (!source.is_structural_source()) {
     return source.schema != nullptr && source.schema->kind == TSTypeKind::REF
-               ? source.schema
+               ? structural_ref_source_schema(target_schema, source.schema)
                : target_schema;
   }
   const auto &children = source.structural_children();
   if (children.empty()) {
     return target_schema;
   }
-  const TSValueTypeMetaData *element = children[0].schema;
-  for (const WiringPortRef &child : children) {
-    if (child.schema == nullptr) {
+  const bool is_list = target_schema->kind == TSTypeKind::TSL;
+  if (!is_list && (target_schema->kind != TSTypeKind::TSB ||
+                   children.size() != target_schema->field_count())) {
+    return target_schema;
+  }
+  std::vector<const TSValueTypeMetaData *> schemas;
+  schemas.reserve(children.size());
+  for (std::size_t index = 0; index < children.size(); ++index) {
+    if (children[index].schema == nullptr) {
       return target_schema;
     }
-    if (child.schema != element) {
-      element = nullptr;
-    }
+    schemas.push_back(structural_ref_source_schema(
+        is_list ? target_schema->element_ts()
+                : target_schema->fields()[index].type,
+        children[index].schema));
   }
   auto &registry = TypeRegistry::instance();
-  if (target_schema->kind == TSTypeKind::TSL && element != nullptr) {
-    return registry.tsl(element, children.size());
+  if (is_list) {
+    return std::ranges::all_of(schemas, [&](const auto *schema) {
+             return schema == schemas.front();
+           })
+               ? registry.tsl(schemas.front(), schemas.size())
+               : target_schema;
   }
-  if (target_schema->kind == TSTypeKind::TSB &&
-      children.size() == target_schema->field_count()) {
-    std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
-    fields.reserve(children.size());
-    for (std::size_t index = 0; index < children.size(); ++index) {
-      fields.emplace_back(target_schema->fields()[index].name,
-                          children[index].schema);
-    }
-    return registry.un_named_tsb(fields);
+  std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+  fields.reserve(schemas.size());
+  for (std::size_t index = 0; index < schemas.size(); ++index) {
+    fields.emplace_back(target_schema->fields()[index].name, schemas[index]);
   }
-  return target_schema;
+  return registry.un_named_tsb(fields);
 }
 
 [[nodiscard]] NodeBuilder

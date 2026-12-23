@@ -594,6 +594,13 @@ Slices:
    structural source bound to a ``REF`` input is adapted through a synthetic
    reference node. Tests: ``tests/cpp/test_graph_wiring.cpp``.
 
+   Each child of that node keeps the type of its source, so a ``REF`` child
+   stays a reference. The exception is a child with a bundle whose fields are in
+   another order than declared: it takes the declared value type. A reader takes
+   the fields of a reference by their positions in the declared type, so the
+   reference must name the adapter that pairs the fields by name (WIR-15), not
+   the source (hgraph#2556).
+
    The synthetic reference owner resolves its input extraction and native output
    publication once at start. Its private ``PreparedReferencePublication`` cache
    primes finite child slots without publishing them and retains spare finite
