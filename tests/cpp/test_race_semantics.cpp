@@ -5,6 +5,8 @@
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/types/graph_wiring.h>
 
+#include <limits>
+
 using namespace hgraph;
 
 TEST_CASE("race over structural TSLs: output schema is REF<TSL>")
@@ -455,4 +457,153 @@ TEST_CASE("valid over a composite REF follows the validity of its elements", "[h
     using namespace hgraph::testing;
     CHECK_OUTPUT(eval_node<ValidOfInvalidatedTslRefGraph>(values<Int>(1, 0, 2)),
                  values<Bool>(true, false, true));
+}
+
+namespace
+{
+    /** Edits a dictionary of references one step at a time. A NaN key is
+        unequal to itself, so each ``set`` of one adds an entry. */
+    template <typename Element>
+    struct RaceNanKeyedReferences
+    {
+        static constexpr auto name = "race_nan_keyed_references";
+        using Candidate = REF<Element>;
+
+        static void eval(In<"step", TS<Int>> step, In<"a", Candidate, InputValidity::Unchecked> a,
+                         In<"b", Candidate, InputValidity::Unchecked> b,
+                         In<"c", Candidate, InputValidity::Unchecked> c, Out<TSD<Float, Candidate>> out)
+        {
+            if (!step.modified()) { return; }
+            const Float nan = std::numeric_limits<Float>::quiet_NaN();
+            switch (step.value())
+            {
+                case 1: out.set(nan, a.value()); break;
+                case 2: out.set(Float{1.0}, b.value()); break;
+                case 3: out.set(Float{2.0}, c.value()); break;
+                case 4: static_cast<void>(out.erase(Float{1.0})); break;
+                case 5:
+                {
+                    // clear() erases by key, which never finds a NaN;
+                    // replacing the whole value removes entries by slot.
+                    auto dict = out.data_view();
+                    static_cast<void>(dict.begin_mutation(out.evaluation_time())
+                                          .move_value_from(Value{dict.layout().value_binding}));
+                    break;
+                }
+                case 6: out.set(nan, c.value()); break;
+                case 7:
+                    out.set(Float{1.0}, b.value());
+                    out.set(nan, a.value());
+                    break;
+                default: break;
+            }
+        }
+    };
+
+    struct RaceNanKeyGraph
+    {
+        static constexpr auto name = "race_nan_key_graph";
+
+        /** Zero invalidates a candidate. */
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> step, Port<TS<Int>> a, Port<TS<Int>> b,
+                                     Port<TS<Int>> c)
+        {
+            auto candidates = wire<RaceNanKeyedReferences<TS<Int>>>(
+                w, step, wire<PublishOrInvalidate>(w, a), wire<PublishOrInvalidate>(w, b),
+                wire<PublishOrInvalidate>(w, c));
+            return wire<stdlib::reduce_tsd_with_race>(w, candidates).template as<TS<Int>>();
+        }
+    };
+
+    struct RaceNanKeyBundleGraph
+    {
+        static constexpr auto name = "race_nan_key_bundle_graph";
+        using PairBundle = RaceTsbRevokeGraph::PairBundle;
+
+        static Port<PairBundle> compose(Wiring &w, Port<TS<Int>> step, Port<PairBundle> a, Port<PairBundle> b,
+                                        Port<PairBundle> c)
+        {
+            auto candidates = wire<RaceNanKeyedReferences<PairBundle>>(w, step, a, b, c);
+            return wire<stdlib::reduce_tsd_of_bundles_with_race>(w, candidates).template as<PairBundle>();
+        }
+    };
+}  // namespace
+
+TEST_CASE("a keyed race follows a NaN key", "[hgraph#2508]")
+{
+    stdlib::register_standard_operators();
+    using namespace hgraph::testing;
+
+    SECTION("a sole candidate wins, and keeps winning when the dictionary is read again")
+    {
+        CHECK_OUTPUT(eval_node<RaceNanKeyGraph>(values<Int>(1, none, 2, none), values<Int>(10, 11, none, 12),
+                                                values<Int>(20, none, none, none), values<Int>(none)),
+                     values<Int>(10, 11, none, 12));
+    }
+
+    SECTION("a waiting candidate keeps the time it became valid when the dictionary is read again")
+    {
+        CHECK_OUTPUT(eval_node<RaceNanKeyGraph>(values<Int>(2, 1, 3, 4), values<Int>(10, none, none, none),
+                                                values<Int>(20, none, none, none),
+                                                values<Int>(30, none, none, none)),
+                     values<Int>(20, none, none, 10));
+    }
+
+    SECTION("an invalidated winner gives way")
+    {
+        CHECK_OUTPUT(eval_node<RaceNanKeyGraph>(values<Int>(1, 2, none), values<Int>(10, none, 0),
+                                                values<Int>(20, none, none), values<Int>(none)),
+                     values<Int>(10, none, 20));
+    }
+
+    SECTION("a removed winner is forgotten, and a later NaN key is a new candidate")
+    {
+        CHECK_OUTPUT(eval_node<RaceNanKeyGraph>(values<Int>(1, 5, 2, 6, 4), values<Int>(10, none, none, none, none),
+                                                values<Int>(20, none, none, none, none),
+                                                values<Int>(30, none, none, none, none)),
+                     values<Int>(10, none, 20, none, 30));
+    }
+
+    SECTION("two NaN keys are two candidates")
+    {
+        CHECK_OUTPUT(eval_node<RaceNanKeyGraph>(values<Int>(1, 6, none, none), values<Int>(10, none, 11, 0),
+                                                values<Int>(none), values<Int>(30, none, none, none)),
+                     values<Int>(10, none, 11, 30));
+    }
+
+    SECTION("an ordered key wins a tie")
+    {
+        CHECK_OUTPUT(eval_node<RaceNanKeyGraph>(values<Int>(7), values<Int>(10), values<Int>(20), values<Int>(none)),
+                     values<Int>(20));
+    }
+}
+
+TEST_CASE("a keyed race of bundles follows a NaN key", "[hgraph#2508]")
+{
+    stdlib::register_standard_operators();
+    using namespace hgraph::testing;
+    using PairBundle = RaceNanKeyBundleGraph::PairBundle;
+
+    SECTION("a sole candidate wins, and keeps winning when the dictionary is read again")
+    {
+        CHECK_OUTPUT(eval_node<RaceNanKeyBundleGraph>(
+                         values<Int>(1, 2, none),
+                         values<Value>(tsb_delta<PairBundle>(Int{11}, Int{12}), none,
+                                       tsb_delta<PairBundle>(Int{13}, Int{14})),
+                         values<Value>(tsb_delta<PairBundle>(Int{21}, Int{22}), none, none), values<Value>(none)),
+                     values<Value>(tsb_delta<PairBundle>(Int{11}, Int{12}), none,
+                                   tsb_delta<PairBundle>(Int{13}, Int{14})));
+    }
+
+    SECTION("each field keeps its own order")
+    {
+        // The NaN key has only ``a``; ``b`` comes from key 1.
+        CHECK_OUTPUT(eval_node<RaceNanKeyBundleGraph>(
+                         values<Int>(1, 2, none),
+                         values<Value>(tsb_delta<PairBundle>(Int{11}, none), none,
+                                       tsb_delta<PairBundle>(Int{13}, Int{14})),
+                         values<Value>(tsb_delta<PairBundle>(Int{21}, Int{22}), none, none), values<Value>(none)),
+                     values<Value>(tsb_delta<PairBundle>(Int{11}, none), tsb_delta<PairBundle>(none, Int{22}),
+                                   tsb_delta<PairBundle>(Int{13}, none)));
+    }
 }

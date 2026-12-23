@@ -782,6 +782,67 @@ TEST_CASE("json operators: a message a window refuses changes nothing")
                              Str{R"({"a": [5, 5], "b": [6, 6]})"}, none));
 }
 
+TEST_CASE("json operators: a set or dictionary delta with a missing field changes nothing")
+{
+    stdlib::register_standard_operators();
+    // An object for a list holds canonical deltas, which need every field.
+    const auto refused = [](auto graph, const std::string &bad, const char *good, const char *held) {
+        CAPTURE(bad);
+        CHECK_OUTPUT(eval_node<typename decltype(graph)::type>(values<Str>(Str{bad}, Str{good})),
+                     values<Str>(none, Str{held}));
+    };
+    const std::vector<std::string> sets{R"({"added": [8]})",   R"({"added": [8], "removed": null})",
+                                        R"({"removed": [8]})", R"({"added": null, "removed": [8]})",
+                                        R"({})",               R"({"added": null, "removed": null})"};
+    const std::vector<std::string> dicts{R"({"modified": {"a": 8}})",  R"({"modified": {"a": 8}, "removed": null})",
+                                         R"({"removed": ["a"]})",      R"({"modified": null, "removed": ["a"]})",
+                                         R"({})",                      R"({"modified": null, "removed": null})"};
+    const std::vector<std::string> lists{R"({{"0": {}}})", R"({{"modified": {{"0": {}}}}})"};
+
+    using Sets        = TSL<TSL<TSS<Int>, 1>, 2>;
+    using Dicts       = TSL<TSL<TSD<Str, TS<Int>>, 1>, 2>;
+    using SetField    = TSB<"tests.JsonGuardedSets", Field<"n", TS<Int>>, Field<"xs", TSL<TSS<Int>, 1>>>;
+    using DictField   = TSB<"tests.JsonGuardedDicts", Field<"n", TS<Int>>, Field<"xs", TSL<TSD<Str, TS<Int>>, 1>>>;
+    using SetsByKey   = TSL<TSL<TSD<Str, TSS<Int>>, 1>, 2>;
+    using Dynamic     = TSL<TSL<TSS<Int>>, 2>;
+    for (const auto &list : lists)
+    {
+        for (const auto &set : sets)
+        {
+            const auto xs = fmt::format(fmt::runtime(list), set);
+            refused(std::type_identity<GuardedHeldGraph<Sets>>{}, "[[[7]], " + xs + "]", "[null, [[9]]]", "[[-], [[9]]]");
+            refused(std::type_identity<GuardedHeldGraph<SetField>>{}, R"({"n": 7, "xs": )" + xs + "}",
+                    R"({"xs": [[9]]})", "{n: -, xs: [[9]]}");
+            refused(std::type_identity<GuardedHeldGraph<Dynamic>>{}, "[[[7]], " + xs + "]", "[null, [[9]]]", "[[], [[9]]]");
+            const auto keyed = fmt::format(fmt::runtime(list), R"({"modified": {"k": )" + set + R"(}, "removed": []})");
+            refused(std::type_identity<GuardedHeldGraph<SetsByKey>>{}, R"([[{"a": [7]}], )" + keyed + "]",
+                    R"([null, [{"b": [9]}]])", R"([[{}], [{"b": [9]}]])");
+        }
+        for (const auto &dict : dicts)
+        {
+            const auto xs = fmt::format(fmt::runtime(list), dict);
+            refused(std::type_identity<GuardedHeldGraph<Dicts>>{}, R"([[{"a": 7}], )" + xs + "]",
+                    R"([null, [{"b": 9}]])", R"([[{}], [{"b": 9}]])");
+            refused(std::type_identity<GuardedHeldGraph<DictField>>{}, R"({"n": 7, "xs": )" + xs + "}",
+                    R"({"xs": [{"b": 9}]})", R"({n: -, xs: [{"b": 9}]})");
+        }
+    }
+
+    // What the output held before stays, and a complete delta is still taken.
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<SetField>>(values<Str>(
+            Str{R"({"n": 1})"}, Str{R"({"n": 7, "xs": {"modified": {"0": {"added": [9]}}}})"}, Str{R"({"xs": [[10]]})"},
+            Str{R"({"n": 2, "xs": {"modified": {"0": {"added": [11], "removed": [10]}}}})"},
+            Str{R"({"xs": [{"removed": [11]}]})"}, Str{R"({"xs": [{"added": [12]}]})"})),
+        values<Str>(Str{"{n: 1, xs: [-]}"}, none, Str{"{n: 1, xs: [[10]]}"}, Str{"{n: 2, xs: [[11]]}"},
+                    Str{"{n: 2, xs: [[]]}"}, Str{"{n: 2, xs: [[12]]}"}));
+    CHECK_OUTPUT(
+        eval_node<GuardedHeldGraph<DictField>>(values<Str>(
+            Str{R"({"n": 1, "xs": [{"a": 1}]})"}, Str{R"({"n": 7, "xs": {"0": {"modified": {"a": 8}}}})"},
+            Str{R"({"n": 2, "xs": {"0": {"modified": {"b": 3}, "removed": ["a"]}}})"})),
+        values<Str>(Str{R"({n: 1, xs: [{"a": 1}]})"}, none, Str{R"({n: 2, xs: [{"b": 3}]})"}));
+}
+
 TEST_CASE("json operators: write a list length or clear one position")
 {
     stdlib::register_standard_operators();

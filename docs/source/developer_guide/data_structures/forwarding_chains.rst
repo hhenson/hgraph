@@ -216,7 +216,10 @@ A position below the link is found on both producers by the same path: a
 dictionary step by its key, a list or bundle step by its index. A slot is never
 carried from one producer to the other. A growing list below the link reports
 its length (``size_modified``) in that cycle even when the current producer did
-not resize, so a copy of a longer prior list drops its tail.
+not resize, so a copy of a longer prior list drops its tail. The prior list is
+read at its length before the cycle: a position it drops in the cycle of the
+move is still compared, from the tail it retains, and one it adds in that cycle
+was never shown (hgraph#2507).
 
 **P6. Ending the cycle where it began is not a move.** If the current
 producer equals the recorded prior producer, the record is dropped. The link

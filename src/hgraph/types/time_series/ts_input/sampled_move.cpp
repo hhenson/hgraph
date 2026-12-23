@@ -117,6 +117,24 @@ namespace hgraph::detail
         {
             return data.ops().kind == TSTypeKind::TSB ? data.as_bundle().size() : data.as_list().size();
         }
+
+        /** The positions the prior producer had before the cycle. A growing list
+            that shrinks in the cycle keeps the ones it dropped until the cycle
+            ends. One it adds in the cycle was never shown. */
+        [[nodiscard]] std::size_t child_count_before(const SampledMove &move)
+        {
+            const auto &prior = move.prior;
+            return prior.ops().kind == TSTypeKind::TSB ? prior.as_bundle().size()
+                                                       : prior.as_list().previous_size(move.time);
+        }
+
+        [[nodiscard]] TSDataView child_before(const TSDataView &prior, std::size_t index)
+        {
+            // Input-shaped storage keeps a link per child, which knows whether
+            // the child itself moved in this cycle.
+            if (has_input_children(prior)) { return target_child_from_input_storage(prior, index); }
+            return index < child_count(prior) ? prior.indexed_child_at(index) : prior.as_list().retained_at(index);
+        }
     }  // namespace
 
     TSDataView shown_before(const TSDataView &endpoint, DateTime time)
@@ -152,15 +170,11 @@ namespace hgraph::detail
         SampledMove result{.current = std::move(child), .prior = {}, .time = parent.time};
         const auto &prior = parent.prior;
         if (vacant_structure(parent.current) || !prior.valid() || (prior.ops().kind != TSTypeKind::TSB && prior.ops().kind != TSTypeKind::TSL) ||
-            index >= child_count(prior))
+            index >= child_count_before(parent))
         {
             return result;
         }
-        // Input-shaped storage keeps a link per child, which knows whether the
-        // child itself moved in this cycle.
-        result.prior = shown_before(has_input_children(prior) ? target_child_from_input_storage(prior, index)
-                                                              : prior.indexed_child_at(index),
-                                    parent.time);
+        result.prior = shown_before(child_before(prior, index), parent.time);
         return result;
     }
 
@@ -235,7 +249,7 @@ namespace hgraph::detail
             {
                 if (vacant_structure(move.current)) { return false; }
                 const auto shared = move.current.valid() ? child_count(move.current) : 0;
-                for (std::size_t index = 0, count = std::min(child_count(move.prior), shared); index < count; ++index)
+                for (std::size_t index = 0, count = std::min(child_count_before(move), shared); index < count; ++index)
                 {
                     if (owes_removals(indexed_child_move(move, index, move.current.indexed_child_at(index))))
                     {

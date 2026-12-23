@@ -933,18 +933,11 @@ namespace hgraph::stdlib
                 {
                     // The rows could not tell it from a frame with no rows.
                     throw std::invalid_argument(fmt::format(
-                        "{}: the Frame{} holds no table", reject_empty_frames ? "record" : "to_table",
-                        key_text(chain)));
+                        "the Frame{} holds no table", key_text(chain)));
                 }
                 if (frame_rows(frame) == 0 && reject_empty_frames)
                 {
                     throw std::invalid_argument("record: zero-row Frame ticks cannot be recorded");
-                }
-                if (frame_rows(frame) == 0 && chain != nullptr)
-                {
-                    throw std::invalid_argument(fmt::format(
-                        "to_table: the Frame{} has no rows, and the table has no row to say so",
-                        key_text(chain)));
                 }
                 for (std::int64_t r = 0; r < frame_rows(frame); ++r)
                 {
@@ -1032,6 +1025,35 @@ namespace hgraph::stdlib
                     deliver_keys(sink, scalars, &link);
                     sink.end_row(sink.context);
                 }
+            }
+
+            /** The key text of the first frame with no rows that
+                ``emit_partition_rows`` visits below ``ts``. */
+            [[nodiscard]] std::optional<std::string>
+            find_empty_frame(const TsTableLayout &layout, std::size_t level_index,
+                             const TSInputView &ts, Int mode, const KeyChain *chain)
+            {
+                if (level_index == layout.levels.size())
+                {
+                    const ValueView value = ts.value();
+                    if (frame_rows(value.checked_as<Frame>()) != 0) { return std::nullopt; }
+                    return key_text(chain);
+                }
+                const auto &level = layout.levels[level_index];
+                auto        dict  = const_cast<TSInputView &>(ts).as_dict();
+                const auto  find  = [&](auto &&items) -> std::optional<std::string> {
+                    for (auto &&[key, child] : items)
+                    {
+                        const KeyChain link{
+                            .parent = chain, .level = &level, .key = &key, .removed = false};
+                        if (auto found = find_empty_frame(layout, level_index + 1, child, mode, &link))
+                        {
+                            return found;
+                        }
+                    }
+                    return std::nullopt;
+                };
+                return mode == kModeSnap ? find(dict.valid_items()) : find(dict.modified_items());
             }
 
             /** The ``to_table`` sink: materialise the row, because its output
@@ -1234,6 +1256,12 @@ namespace hgraph::stdlib
                              reject_empty_frames);
         }
 
+        bool has_empty_frame(const TsTableLayout &layout, const TSInputView &ts, Int mode)
+        {
+            return layout.frame_converter != nullptr &&
+                   find_empty_frame(layout, 0, ts, mode, nullptr).has_value();
+        }
+
         void emit_rows(const TsTableLayout &layout, const TSInputView &ts, Int mode, DateTime now,
                        DateTime as_of, const TSOutputView &out)
         {
@@ -1243,6 +1271,14 @@ namespace hgraph::stdlib
             // to_table always reports removals: they are part of the row stream
             // it produces, whatever a recording later chooses to keep.
             emit_rows_to(layout, ts, mode, now, as_of, true, sink);
+            if (layout.partitioned() && layout.frame_converter != nullptr)
+            {
+                if (const auto key = find_empty_frame(layout, 0, ts, mode, nullptr))
+                {
+                    throw std::invalid_argument(fmt::format(
+                        "to_table: the Frame{} has no rows, and the table has no row to say so", *key));
+                }
+            }
 
             if (!layout.multi())
             {

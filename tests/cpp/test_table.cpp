@@ -771,6 +771,54 @@ TEST_CASE("table operators: to_table -> from_table round-trips through a graph")
                  values<Float>(1.5, none, -0.25));
 }
 
+namespace
+{
+    /** ``record`` of a persistence wheel built before 0.9.38. */
+    struct OldRecordSink
+    {
+        static constexpr auto name = "old_record_sink";
+
+        static void eval(In<"ts", TsVar<"S">> ts, DateTime now)
+        {
+            const auto &layout = stdlib::table_ts_detail::ts_table_layout(ts.base().schema(), "date", "as_of");
+            const TableRowSink sink{.context = nullptr,
+                                    .cell = [](void *, std::size_t, const ValueView &) {},
+                                    .end_row = [](void *) {}};
+            stdlib::table_ts_detail::emit_rows_to(layout, ts.base(), stdlib::table_ts_detail::kToTableModeTick, now,
+                                                  now, true, sink, /*reject_empty_frames=*/true);
+        }
+    };
+
+    template <typename S> struct OldRecordGraph
+    {
+        static constexpr auto name = "old_record_graph";
+
+        static Port<S> compose(Wiring &w, Port<S> ts)
+        {
+            wire<OldRecordSink>(w, ts);
+            return ts;
+        }
+    };
+}  // namespace
+
+TEST_CASE("table operators: a persistence extension built before 0.9.38 still works with this core (hgraph#2523)")
+{
+    stdlib::register_standard_operators();
+    // Such an extension allocates the sink itself, so the core must not grow it.
+    STATIC_REQUIRE(sizeof(TableRowSink) == 3 * sizeof(void *));
+
+    std::shared_ptr<arrow::Array> column;
+    REQUIRE(arrow::Int64Builder{}.Finish(&column).ok());
+    const Frame empty{arrow::Table::Make(arrow::schema({arrow::field("a", arrow::int64())}), {column})};
+    using Plain = TS<FrameOf<TableFrameRow>>;
+    using Keyed = TSD<Str, Plain>;
+    const auto refused = Catch::Matchers::ContainsSubstring("record: zero-row Frame ticks cannot be recorded");
+    CHECK_THROWS_WITH(eval_node<OldRecordGraph<Plain>>(values<Frame>(empty)), refused);
+    CHECK_THROWS_WITH(eval_node<OldRecordGraph<Keyed>>(
+                          values<Value>(dict_delta<Str, Plain>({{Str{"p"}, empty}}))),
+                      refused);
+}
+
 TEST_CASE("table operators: a frame with no rows round-trips, and is refused under a TSD (hgraph#2364)")
 {
     stdlib::register_standard_operators();
@@ -800,7 +848,7 @@ TEST_CASE("table operators: a frame with no rows round-trips, and is refused und
         CHECK(result.table->Equals(*(index % 4 == 0 ? full : empty).table));
     }
     CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Plain>>(values<Frame>(full, no_table)),
-                      ContainsSubstring("to_table: the Frame holds no table"));
+                      ContainsSubstring("the Frame holds no table"));
 
     using Keyed = TSD<Str, Plain>;
     CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Keyed>>(values<Value>(
@@ -809,7 +857,7 @@ TEST_CASE("table operators: a frame with no rows round-trips, and is refused und
                       ContainsSubstring("to_table: the Frame under key 'p' has no rows"));
     CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Keyed>>(
                           values<Value>(dict_delta<Str, Plain>({{Str{"p"}, no_table}}))),
-                      ContainsSubstring("to_table: the Frame under key 'p' holds no table"));
+                      ContainsSubstring("the Frame under key 'p' holds no table"));
 
     using Nested = TSD<Str, TSD<Int, Plain>>;
     CHECK_THROWS_WITH(eval_node<NestedExtensionTableRoundTripGraph<Nested>>(values<Value>(

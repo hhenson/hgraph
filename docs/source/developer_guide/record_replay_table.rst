@@ -304,8 +304,13 @@ Wire-format decisions (vs Python, recorded):
   Text after the value is an error.
   ``ParsedDelta`` holds the parsed message; ``validate_delta`` and
   ``validate_current_value`` then ask, without writing, whether the output would
-  refuse any of it: a list position, a length, more samples than a window has
-  room for, or a window event that does not fit the samples the window holds.
+  refuse any of it: a list position, a length, a set or dictionary delta with a
+  missing field, more samples than a window has room for, or a window event that
+  does not fit the samples the window holds.
+  An object for a ``TSL`` holds canonical deltas: below it a set needs both
+  ``added`` and ``removed``, and a dictionary both ``removed`` and ``modified``.
+  An empty array or object stands for no change; an omitted or null field is an
+  error. A set that is not below such an object may leave either field out.
   A window event cannot follow another change to the same window in one message.
 - Not yet serialisable (throw at converter synthesis): ``bytes`` (no Python
   JSON form either), enum names (needs the runtime enum name table),
@@ -774,9 +779,12 @@ reachable through ``TS[Frame[...]]`` payloads below). Python-parity rules:
 - **``Frame``-valued ``TS``** payloads are multi-row: ``to_table`` explodes
   the tick's frame into one row per frame row (shared bitemporal cells);
   ``from_table`` rebuilds the frame. A frame with no rows is an empty tuple
-  of rows; under a ``TSD``, and in ``record``, it is an error, because no row
-  can say that it is empty. A ``Frame`` that holds no table is an error in
-  all of them. The typed wiring marker
+  of rows; under a ``TSD``, ``to_table`` raises, because no row can say that a
+  key's frame is empty. ``record`` does not write a frame with no rows, alone
+  or under a key. The recording holds no trace of it, so **a replay keeps the
+  rows before it**. ``record`` logs one warning for each recording, at the
+  first such frame, with the recording's name and the time. A ``Frame`` that
+  holds no table is an error in all of them. The typed wiring marker
   ``Frame[Schema]`` maps to an interned typed frame meta
   (``TypeRegistry::frame(bundle)`` — the ``series(element)`` pattern:
   shared storage plan + ops, distinct meta carrying the column schema).

@@ -320,6 +320,13 @@ namespace hgraph
      */
     [[nodiscard]] HGRAPH_EXPORT Frame frame_in_codec_types(const Frame &frame,
                                                            const ValueTypeMetaData *row);
+
+    /**
+     * A frame with no rows and the fields of ``row``, in order, each in the
+     * Arrow type this codec writes for it. A field the codec has no type for
+     * is a column of Arrow's null type.
+     */
+    [[nodiscard]] HGRAPH_EXPORT Frame frame_without_rows(const ValueTypeMetaData *row);
 }  // namespace hgraph
 
 #endif  // HGRAPH_TYPES_VALUE_TABLE_CODEC_H
