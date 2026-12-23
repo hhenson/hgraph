@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
@@ -24,6 +25,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <typeindex>
@@ -2311,6 +2313,11 @@ TEST_CASE("error handling: a captured failure keeps a future-only wake and a coi
             CHECK(trace.reminder == (Depth > 0 ? std::vector<Int>{1, 3} : std::vector<Int>{3}));
             CHECK(trace.starts == 1);
             CHECK(trace.stops == 1);
+
+            // With no failure the same first evaluation runs at once.
+            wake_2252::reset(Depth, MIN_ST);
+            static_cast<void>(eval_node<OuterG<LaterWake::Only, false, Depth>>(values<Int>(1)));
+            CHECK(trace.reminder == std::vector<Int>{0, 3});
         }
 
         // A new price at the later deadline: one call delivers both.
@@ -2845,6 +2852,166 @@ namespace abandoned_pass
             return wire<ListTotal>(w, Port<List>{w, std::move(mapped)});
         }
     };
+
+    // Raises on ``Bad``. It ranks after ``after``, and runs only for ``x``.
+    template <Int Bad>
+    struct RaiseOn
+    {
+        static constexpr auto name = "abandoned_raise_on";
+        static void eval(In<"x", TS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         Out<TS<Int>> out)
+        {
+            if (x.value() == Bad) { throw std::runtime_error("bad"); }
+            out.set(x.value());
+        }
+    };
+
+    // Copies its input, and ranks after ``after``.
+    struct Third
+    {
+        static constexpr auto name = "abandoned_third";
+        static void eval(In<"x", TS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         Out<TS<Int>> out)
+        {
+            if (x.modified()) { out.set(x.value()); }
+        }
+    };
+
+    struct Relay
+    {
+        static constexpr auto name = "abandoned_relay";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out) { out.set(x.value()); }
+    };
+
+    // The set {x, 100}, then {x', 100}.
+    struct Members
+    {
+        static constexpr auto name = "abandoned_members";
+        static void eval(In<"x", TS<Int>> x, Out<TSS<Int>> out)
+        {
+            std::vector<Value> old;
+            for (const auto &member : out.values()) { old.emplace_back(member); }
+            auto mutation = out.begin_mutation(out.evaluation_time());
+            for (const Value &member : old) { if (member.view().checked_as<Int>() != 100) { (void)mutation.remove(member.view()); } }
+            (void)mutation.add(Value{x.value()}.view());
+            (void)mutation.add(Value{Int{100}}.view());
+        }
+    };
+
+    struct ThirdSum
+    {
+        static constexpr auto name = "abandoned_third_sum";
+        static void eval(In<"x", TSS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (const Int member : x.added()) { total += member; }
+            out.set(total);
+        }
+    };
+
+    // Asks at its start for an alarm now and one two steps later.
+    struct ThirdAlarm
+    {
+        static constexpr auto name = "abandoned_third_alarm";
+        static void start(NodeScheduler scheduler)
+        {
+            REQUIRE(scheduler.schedule(scheduler.now(), std::string{"first"}));
+            REQUIRE(scheduler.schedule(scheduler.now() + MIN_TD * 2, std::string{"second"}));
+        }
+        static void eval(In<"x", TS<Int>> x, In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>,
+                         NodeScheduler scheduler, Out<TS<Int>> out)
+        {
+            if (scheduler.is_scheduled_now()) { out.set(x.value() + (out.valid() ? Int{100} : Int{0})); }
+        }
+    };
+
+    template <typename Last>
+    struct Partial
+    {
+        static constexpr auto name = "abandoned_partial";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x) { return wire<Last>(w, x, wire<RaiseOn<-2>>(w, x, x)); }
+    };
+
+    template <typename Before, typename Last>
+    struct PartialAfter
+    {
+        static constexpr auto name = "abandoned_partial_after";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            auto before = wire<Before>(w, x);
+            auto ranked = wire<stdlib::valid>(w, before);
+            auto after  = wire<stdlib::convert, TS<Int>>(w, ranked).template as<TS<Int>>();
+            return wire<Last>(w, before, wire<RaiseOn<-2>>(w, x, after));
+        }
+    };
+
+    struct NeverSet
+    {
+        static constexpr auto name = "abandoned_never_set";
+        static void eval(In<"x", TS<Int>>, Out<TS<Int>>) {}
+    };
+
+    // Runs on any wake, also while ``x`` has no value.
+    struct ThirdUnchecked
+    {
+        static constexpr auto name = "abandoned_third_unchecked";
+        static void eval(In<"x", TS<Int>, InputActivity::Active, InputValidity::Unchecked> x,
+                         In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, Out<TS<Int>> out)
+        {
+            out.set(x.valid() ? x.value() : Int{-100});
+        }
+    };
+
+    // The cycles in which each node of each mesh instance ran, by node name.
+    struct InstanceRuns : LifecycleObserver
+    {
+        std::map<const void *, std::map<std::string, std::vector<Int>>> graphs;
+
+        void on_before_node_evaluation(const NodeView &node) override
+        {
+            const auto graph = node.graph();
+            if (graph.is_root() || !graph.as_nested().parent_node().is<MeshNodeView>()) { return; }
+            graphs[graph.data()][std::string{node.schema()->name()}].push_back((graph.evaluation_time() - MIN_ST) / MIN_TD + 1);
+        }
+    };
+
+    struct TwoRaise
+    {
+        static constexpr auto name = "abandoned_two_raise";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return wire<Third>(w, x, wire<RaiseOn<-2>>(w, x, wire<RaiseOn<-2>>(w, x, x)));
+        }
+    };
+
+    struct MapOfLate
+    {
+        static constexpr auto name = "abandoned_map_of_late";
+        struct Child
+        {
+            static constexpr auto name = "abandoned_late_child";
+            static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>, Port<TS<Int>> late)
+            {
+                return wire<Third>(w, late, wire<RaiseOn<-2>>(w, late, late));
+            }
+        };
+        static Port<Dict> compose(Wiring &w, Port<Dict> d, Port<TS<Int>> late)
+        {
+            return wire<stdlib::map_>(w, fn<Child>(), d, late).template as<Dict>();
+        }
+    };
+
+    struct SwitchOfPartial
+    {
+        static constexpr auto name = "abandoned_switch_of_partial";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> x)
+        {
+            return wire<stdlib::switch_, TS<Int>>(
+                       w, key, stdlib::switch_cases({{Value{Int{1}}, fn<Relay>()}}, fn<Partial<Third>>()), x)
+                .template as<TS<Int>>();
+        }
+    };
 }  // namespace abandoned_pass
 
 TEST_CASE("error handling: a keyed host skipped by a captured failure sees the keys it missed (hgraph#2377)")
@@ -3012,6 +3179,137 @@ TEST_CASE("error handling: a resumed child that throws leaves its keyed host's n
         run.operator()<PausingHost::OrderedReduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
                                                    "wake_combiner");
         CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3, 3});
+    }
+}
+
+TEST_CASE("error handling: the nodes that a graph's failed first pass never reached run one step later (hgraph#2454)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto tick = [](std::initializer_list<std::pair<Int, Int>> changes, std::initializer_list<Int> removed = {}) {
+        return std::optional<Value>{dict_delta<Int, TS<Int>>(changes, removed)};
+    };
+    const auto out = [](std::initializer_list<std::pair<Int, Int>> changes) { return dict_delta<Int, TS<Int>>(changes); };
+    // Child 2 is new in cycle 2, where a node before its last one raises.
+    const std::vector<std::optional<Value>> fresh{tick({{1, 1}}), tick({{2, -2}}), none, none};
+    const auto kept = values<Value>(out({{1, 1}}), out({}), out({{2, -2}}), none);
+
+    SECTION("map_: the last node reads the child's own input")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<Partial<Third>>, 1, Dict, Dict>>(fresh)), kept);
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<Partial<Third>>, Dict>>(fresh)), values<Int>(none, 1, none, none));
+    }
+
+    SECTION("map_: the last node was due only because an earlier node published")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<Relay, Third>>, 1, Dict, Dict>>(fresh)), kept);
+        // The earlier node publishes again in the cycle of the kept evaluation.
+        const std::vector<std::optional<Value>> again{tick({{1, 1}}), tick({{2, -2}}), tick({{2, 5}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<Relay, Third>>, 1, Dict, Dict>>(again)),
+                     values<Value>(out({{1, 1}}), out({}), out({{2, 5}}), none));
+    }
+
+    SECTION("map_: the last node follows the changes of a set that an earlier node publishes")
+    {
+        using G = MapOf<PartialAfter<Members, ThirdSum>>;
+        CHECK_OUTPUT((eval_node<CapturedField<G, 1, Dict, Dict>>(fresh)),
+                     values<Value>(out({{1, 101}}), out({}), out({{2, 98}}), none));
+        const std::vector<std::optional<Value>> again{tick({{1, 1}}), tick({{2, -2}}), tick({{2, 5}}), none};
+        CHECK_OUTPUT((eval_node<CapturedField<G, 1, Dict, Dict>>(again)),
+                     values<Value>(out({{1, 101}}), out({}), out({{2, 105}}), none));
+    }
+
+    SECTION("map_: the kept pass fails too, at a node between the two")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<TwoRaise>, 1, Dict, Dict>>(fresh)),
+                     values<Value>(out({{1, 1}}), out({}), none, out({{2, -2}})));
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<TwoRaise>, Dict>>(fresh)), values<Int>(none, 1, 2, none));
+    }
+
+    SECTION("map_: an earlier node raises again in the kept pass")
+    {
+        // Cycle 3 ticks the first node, which raises again. No pass has
+        // reached the second or the last, so both are kept again.
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{2, -2}}), tick({{2, -2}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedErrorCount<MapOf<TwoRaise>, Dict>>(d)), values<Int>(none, 1, 2, 3, none));
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<TwoRaise>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), out({}), none, none, out({{2, -2}})));
+    }
+
+    SECTION("map_: a graph that has completed a pass keeps nothing")
+    {
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{1, -2}}), none, tick({{1, 3}})};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<Relay, Third>>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({{1, 1}}), none, none, out({{1, 3}})));
+    }
+
+    SECTION("map_: a node that was not due, because its input has no value, does not run")
+    {
+        // Child 2 raises before its last node. The pass never comes to child 3.
+        const std::vector<std::optional<Value>> d{tick({{1, 1}}), tick({{2, -2}, {3, 3}}), none, none};
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<PartialAfter<NeverSet, ThirdUnchecked>>, 1, Dict, Dict>>(d)),
+                     values<Value>(out({}), out({}), none, none));
+    }
+
+    SECTION("map_: the alarms that the last node's start asked for")
+    {
+        // The due one is kept for one step later. The other keeps its time.
+        CHECK_OUTPUT((eval_node<CapturedField<MapOf<Partial<ThirdAlarm>>, 1, Dict, Dict>>(
+                         std::vector<std::optional<Value>>{tick({{2, -2}}), none, none, none})),
+                     values<Value>(out({}), out({{2, -2}}), out({{2, 98}}), none));
+    }
+
+    SECTION("map_: the first pass comes later than the start")
+    {
+        // Both children start in cycle 1 with nothing to do. In cycle 2 child 1
+        // raises, and its last node is kept. The pass never comes to child 2,
+        // which loses the tick (hgraph#2252).
+        CHECK_OUTPUT((eval_node<CapturedField<MapOfLate, 1, Dict, Dict, TS<Int>>>(
+                         std::vector<std::optional<Value>>{tick({{1, 10}, {2, 20}})}, values<Int>(none, -2, none, none))),
+                     values<Value>(out({}), none, out({{1, -2}}), none));
+    }
+
+    SECTION("a new switch_ branch")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<SwitchOfPartial, 1, TS<Int>, TS<Int>, TS<Int>>>(
+                         values<Int>(1, 2, none, none), values<Int>(7, -2, none, none))),
+                     values<Int>(7, none, -2, none));
+    }
+
+    SECTION("the first cycle of a try_except_ child")
+    {
+        CHECK_OUTPUT((eval_node<CapturedField<Partial<Third>, 1, TS<Int>, TS<Int>>>(values<Int>(-2, none, none))),
+                     values<Int>(none, -2, none));
+    }
+
+    SECTION("a new mesh_ instance that waits when the pass fails")
+    {
+        // Cycle 2: 5 is new and waits for 6, which raises. In cycle 3, 5 has two
+        // reasons to run: its kept evaluation, and the end of its wait. It must
+        // run once, also when 6 has work there and 5 has to follow it.
+        const bool ticks = GENERATE(false, true);
+        CAPTURE(ticks);
+        InstanceRuns runs;
+        CHECK_OUTPUT((eval_node_with_options<CapturedField<RiskyMeshG, 1, Dict, Dict, Dict, TSS<Int>>>(
+                         {.observer = &runs},
+                         values<Value>(out({{1, 10}}), out({{5, 50}, {6, -1}}), ticks ? out({{6, 7}}) : out({}), none),
+                         values<Value>(out({}), out({{5, 6}}), none, none),
+                         values<Value>(set_delta<Int>({1}, {}), set_delta<Int>({5}, {}), none, none))),
+                     values<Value>(out({{1, 10}}), out({}), ticks ? out({{5, 57}, {6, 7}}) : out({{5, 50}}), none));
+        // Only 5 has a link, so only its requesting node ever runs.
+        std::size_t requesters = 0;
+        for (auto &[graph, nodes] : runs.graphs)
+        {
+            if (!nodes.contains("mesh_subscribe")) { continue; }
+            ++requesters;
+            CHECK(nodes["abandoned_risky"] == std::vector<Int>{2});
+            CHECK(nodes["mesh_subscribe"] == std::vector<Int>{2, 3});
+            CHECK(nodes["abandoned_add"] == std::vector<Int>{3});
+        }
+        CHECK(requesters == 1);
     }
 }
 
