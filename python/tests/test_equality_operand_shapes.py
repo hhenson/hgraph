@@ -363,11 +363,18 @@ def test_missing_members(row, kind, op):
 
 
 IntList = TSL[TS[int], Size[2]]
+EmptyList = TSL[TS[int], Size[0]]
+
+
+class WithEmptyList(TimeSeriesSchema):
+    x: EmptyList
+    b: TS[int]
 
 
 class DictionaryRow(NamedTuple):
     """``eq_`` over two ``TSD[int, element]``. ``expected`` is the result of
-    0.5.41 too, except for ``other_key``; before hgraph#2489 a gap on both sides compared equal."""
+    0.5.41 too, except for ``other_key``; before hgraph#2489 a gap on both sides compared equal.
+    The ``empty_list`` rows were not run on 0.5.41."""
 
     element: object
     left: list
@@ -405,6 +412,21 @@ DICTIONARY_ROWS = {
     "float": DictionaryRow(TS[float], [{7: 1.0}, {7: 2.0}], [{7: 1.0 + 1e-12}, None], [True, False]),
     "float_in_list": DictionaryRow(
         TSL[TS[float], Size[2]], [{7: {0: 1.0, 1: 1.0}}, {7: {1: 2.0}}], [{7: {0: 1.0, 1: 1.0 + 1e-12}}, None], [True, False]
+    ),
+    # Two published zero-length lists are equal (hgraph#2600); the second cycle adds a key on one side.
+    "empty_list": DictionaryRow(EmptyList, [{7: ()}, {8: ()}], [{7: ()}, None], [True, False]),
+    "empty_list_in_list": DictionaryRow(
+        TSL[EmptyList, Size[2]], [{7: {0: (), 1: ()}}, {8: {0: (), 1: ()}}], [{7: {0: (), 1: ()}}, None], [True, False]
+    ),
+    "empty_list_in_bundle": DictionaryRow(
+        TSB[WithEmptyList], [{7: {"x": (), "b": 1}}, {7: {"b": 2}}], [{7: {"x": (), "b": 1}}, None], [True, False]
+    ),
+    "empty_list_in_dictionary": DictionaryRow(
+        TSD[int, EmptyList], [{7: {1: ()}}, {7: {2: ()}}], [{7: {1: ()}}, None], [True, False]
+    ),
+    # Published on one side only: still a difference.
+    "empty_list_left": DictionaryRow(
+        TSB[WithEmptyList], [{7: {"x": (), "b": 1}}, None], [{7: {"b": 1}}, {7: {"x": ()}}], [False, True]
     ),
 }
 
@@ -487,6 +509,7 @@ ELEMENTS = {
     "nested": (TSB[Deep], {"x": {"a": 1, "b": 2}, "b": 3}),
     "with_dictionary": (TSB[WithDictionary], {"d": {1: 1}, "b": 2}),
     "with_list": (TSB[WithList], {"x": {0: 1, 1: 2}, "b": 3}),
+    "with_empty_list": (TSB[WithEmptyList], {"x": (), "b": 3}),
 }
 
 
