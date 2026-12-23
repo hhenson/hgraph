@@ -4769,33 +4769,6 @@ namespace hgraph::stdlib
             }
         };
 
-        /** eq_ over the TSBs that eq_tsb (comparison_impl.h) cannot compare
-            field by field: whole-bundle value equality. Bundles of DIFFERENT
-            schemas are simply never equal. */
-        struct eq_tsb_impl
-        {
-            static constexpr auto name = "eq_tsb";
-
-            static bool requires_(const ResolutionMap &, OperatorCallContext context)
-            {
-                return time_series_arg_matches<AnyTSB>(context, 0) &&
-                       time_series_arg_matches<AnyTSB>(context, 1) &&
-                       !tsb_itemwise_impl_detail::compares_by_field(context);
-            }
-
-            static void eval(In<"lhs", TsVar<"L">> lhs, In<"rhs", TsVar<"R">> rhs, Out<TS<Bool>> out)
-            {
-                const TSInputView &left  = lhs;
-                const TSInputView &right = rhs;
-                if (left.schema() != right.schema())
-                {
-                    out.set(false);
-                    return;
-                }
-                out.set(left.value().equals(right.value()));
-            }
-        };
-
         /** combine(orig, delta) over BUNDLE scalars: recursive right-over-
             left merge honouring FIELD VALIDITY - delta's UNSET fields keep
             the original (hgraph's combine_compound_scalars; C++-first

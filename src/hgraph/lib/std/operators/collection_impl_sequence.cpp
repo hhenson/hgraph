@@ -1,5 +1,6 @@
 #include <hgraph/lib/std/operators/container.h>
 #include <hgraph/lib/std/operators/impl/collection_impl.h>
+#include <hgraph/lib/std/operators/impl/tsb_equality_impl.h>
 
 namespace hgraph::stdlib
 {
@@ -29,7 +30,9 @@ namespace hgraph::stdlib
         register_overload<sum_, tsb_numeric_aggregate_impl<TsbAggregate::Sum, Float>>();
         register_overload<mean, tsb_numeric_aggregate_impl<TsbAggregate::Mean, Int>>();
         register_overload<mean, tsb_numeric_aggregate_impl<TsbAggregate::Mean, Float>>();
-        register_overload<eq_, collection_impl_detail::eq_tsb_impl>();
+        register_overload<eq_, tsb_equality_detail::eq_tsb<false>>();
+        register_overload<eq_, tsb_equality_detail::eq_tsb<true>>();
+        register_graph_overload<ne_, tsb_equality_detail::ne_tsb>();
         register_graph_overload<sub_, collection_impl_detail::sub_str_invalid>();
     }
 }  // namespace hgraph::stdlib
