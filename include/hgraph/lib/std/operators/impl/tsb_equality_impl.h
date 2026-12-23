@@ -115,9 +115,10 @@ namespace hgraph::stdlib::tsb_equality_detail
         return false;
     }
 
-    /** The answer for one pair, empty when it has none: a side has no value,
-        or no member pair has both sides. Once one member pair has an answer, a
-        pair without one, on one side or on both, is a difference (hgraph#2473). */
+    /** The answer for one pair, empty when it has none: a side is unbound or
+        has no value, or no member pair has both sides. Once one member pair has
+        an answer, a pair without one, on one side or on both, is a difference
+        (hgraph#2473). */
     [[nodiscard]] inline std::optional<bool> compare(const PairPlan &plan, const TSInputView &lhs,
                                                      const TSInputView &rhs)
     {
@@ -126,6 +127,8 @@ namespace hgraph::stdlib::tsb_equality_detail
         {
             case PairPlan::Kind::Members:
             {
+                // An unbound side has no members to read (hgraph#2561).
+                if (!lhs.bound() || !rhs.bound()) { return std::nullopt; }
                 bool answered = false, equal = true;
                 for (std::size_t index = 0; index < plan.members.size(); ++index)
                 {

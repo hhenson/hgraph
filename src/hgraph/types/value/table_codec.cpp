@@ -931,7 +931,11 @@ namespace hgraph
                 static const auto provider = make_time_zone_provider();
                 const std::string_view encoded_version =
                     metadata->value(version_index);
-                if (encoded_version != provider->version())
+                // ``unknown`` names no release to disagree with. 0.9.39 wrote
+                // it on hosts whose zone data has no version file (hgraph#2562).
+                // The read checks each value's offset in any case.
+                if (encoded_version != "unknown" &&
+                    encoded_version != provider->version())
                 {
                     throw std::invalid_argument(fmt::format(
                         "table codec: {} uses TZDB version '{}', but the "

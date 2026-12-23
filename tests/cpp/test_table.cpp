@@ -312,6 +312,47 @@ TEST_CASE("table codec: temporal version 2 Arrow mappings round-trip")
           arrow::Type::FIXED_SIZE_LIST);
 }
 
+// hgraph 0.9.39 wrote ``unknown`` where date/tz found no version file, as with
+// Ubuntu's tzdata (hgraph#2562).
+TEST_CASE("table codec: a ZonedDateTime table whose zone data release is unknown reads")
+{
+    // 2025-11-02T01:30-05:00, the second 01:30 of that day in New York.
+    constexpr std::int64_t instant = 1'762'065'000'000'000;
+    constexpr std::int32_t offset  = -5 * 3600;
+
+    const auto type = arrow::struct_({arrow::field("instant", arrow::timestamp(arrow::TimeUnit::MICRO, "UTC")),
+                                      arrow::field("zone", arrow::utf8()),
+                                      arrow::field("offset_seconds", arrow::int32())});
+    const auto read = [&](std::int32_t written_offset) {
+        arrow::TimestampBuilder instants{type->field(0)->type(), arrow::default_memory_pool()};
+        arrow::StringBuilder    zones;
+        arrow::Int32Builder     offsets;
+        REQUIRE(instants.Append(instant).ok());
+        REQUIRE(zones.Append("America/New_York").ok());
+        REQUIRE(offsets.Append(written_offset).ok());
+        const auto cells = arrow::StructArray::Make(
+            {instants.Finish().ValueOrDie(), zones.Finish().ValueOrDie(), offsets.Finish().ValueOrDie()},
+            type->fields());
+        REQUIRE(cells.ok());
+        const auto schema =
+            arrow::schema({arrow::field("value", type)},
+                          arrow::key_value_metadata({"hgraph.temporal.version", "hgraph.tzdb.version"},
+                                                    {"2", "unknown"}));
+        return frame_cell(Frame{arrow::Table::Make(schema, {cells.ValueOrDie()}, 1)}, "value",
+                          scalar_descriptor<ZonedDateTime>::value_meta(), 0);
+    };
+
+    const Value value = read(offset);
+    const auto  zoned = value.view().checked_as<ZonedDateTime>();
+    CHECK(zoned.instant() == Instant{std::chrono::microseconds{instant}});
+    CHECK(zoned.zone() == ZoneId{"America/New_York"});
+    CHECK(zoned.offset_seconds() == offset);
+
+    // Each value still has to agree with the active zone data.
+    CHECK_THROWS_WITH(read(offset + 3600),
+                      Catch::Matchers::ContainsSubstring("offset disagrees with provider"));
+}
+
 TEST_CASE("table codec: schema-declared legacy Instant reads but version 2 "
           "rejects it")
 {
