@@ -15,6 +15,7 @@
 #include <hgraph/runtime/reduce_node.h>
 #include <hgraph/runtime/tsl_map_node.h>
 #include <hgraph/types/compiled_subgraph.h>
+#include <hgraph/types/context_wiring.h>
 #include <hgraph/runtime/node_error.h>
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/types/graph_wiring.h>
@@ -1536,6 +1537,141 @@ namespace wake_2252
             return wire<SumQuotes>(w, Port<PriceList>{w, compiled::map_(w, xs.erased(), {}, std::move(child))});
         }
     };
+
+    // A keyed host inside a mesh instance, whose child pauses on a peer
+    // instance and throws once resumed (hgraph#2269). An operand of 1000 or
+    // more names a peer: instance 1001 answers 0, any other answers 2. A
+    // smaller operand is its own value, and its request is the settled peer 1000.
+    struct PeerOf
+    {
+        static constexpr auto name = "wake_peer_of";
+        static void eval(In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            const Int peer = x.value() >= 1000 ? x.value() : 1000;
+            if (!out.valid() || out.value().checked_as<Int>() != peer) { out.set(peer); }
+        }
+    };
+
+    struct Resolve
+    {
+        static constexpr auto name = "wake_resolve";
+        static void eval(In<"x", TS<Int>> x, In<"peer", TS<Int>> peer, Out<TS<Int>> out)
+        {
+            if (x.value() >= 1000) { out.set(peer.value()); }
+            else if (x.modified()) { out.set(x.value()); }
+        }
+    };
+
+    struct OperandG
+    {
+        static constexpr auto name = "wake_operand_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return wire<Resolve>(w, x, stdlib::mesh_ref<TS<Int>>(w, wire<PeerOf>(w, x)));
+        }
+    };
+
+    struct PausingChildG
+    {
+        static constexpr auto name = "wake_pausing_child_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> x)
+        {
+            return KeyedChildG::compose(w, OperandG::compose(w, x));
+        }
+    };
+
+    // A reduction whose combiner reads an outer input keeps its due combiners
+    // in a heap of their own.
+    template <bool Captured>
+    struct PausingCombinerG
+    {
+        static constexpr auto name = "wake_pausing_combiner_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            auto operand = OperandG::compose(w, rhs);
+            if constexpr (Captured)
+            {
+                operand = wire<stdlib::add_>(w, operand, context::get<TS<Int>>(w, "wake_bias")).template as<TS<Int>>();
+            }
+            return wire<Combiner>(w, lhs, operand);
+        }
+    };
+
+    enum class PausingHost { Map, ListMap, Reduce, CapturedReduce, OrderedReduce };
+
+    struct SumPrices
+    {
+        static constexpr auto name = "wake_sum_prices";
+        static void eval(In<"d", Prices, InputValidity::Unchecked> d, Out<TS<Int>> out)
+        {
+            Int total = 0;
+            for (const auto &[key, child] : d.valid_items()) { total += child.value(); }
+            out.set(total);
+        }
+    };
+
+    // A peer instance answers from its key, every other from its host.
+    struct InstanceValue
+    {
+        static constexpr auto name = "wake_instance_value";
+        static void eval(In<"key", TS<Int>> key, In<"own", TS<Int>, InputValidity::Unchecked> own, Out<TS<Int>> out)
+        {
+            if (key.value() >= 1000)
+            {
+                if (key.modified()) { out.set(key.value() == 1001 ? 0 : 2); }
+            }
+            else if (own.valid() && own.modified()) { out.set(own.value()); }
+        }
+    };
+
+    template <PausingHost Host>
+    using PausingInput = std::conditional_t<Host == PausingHost::ListMap, PriceList, Prices>;
+
+    template <PausingHost Host>
+    struct PausingInstanceG
+    {
+        static constexpr auto name = "wake_pausing_instance_g";
+        static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<PausingInput<Host>> xs)
+        {
+            auto own = [&]() -> Port<TS<Int>> {
+                if constexpr (Host == PausingHost::Map)
+                {
+                    return wire<SumPrices>(w, wire<stdlib::map_>(w, fn<PausingChildG>(), xs).template as<Prices>());
+                }
+                else if constexpr (Host == PausingHost::ListMap)
+                {
+                    return wire<SumQuotes>(
+                        w, Port<PriceList>{w, compiled::map_(w, xs.erased(), {}, compile_subgraph<PausingChildG>(w))});
+                }
+                else if constexpr (Host == PausingHost::Reduce)
+                {
+                    return wire<stdlib::reduce_>(w, fn<PausingCombinerG<false>>(), xs).template as<TS<Int>>();
+                }
+                else if constexpr (Host == PausingHost::CapturedReduce)
+                {
+                    context::scope<"wake_bias"> bias{w, wire<stdlib::const_, TS<Int>>(w, Int{0})};
+                    return Port<TS<Int>>{w, compiled::reduce_(w, xs.erased(), compile_subgraph<PausingCombinerG<true>>(w))};
+                }
+                else
+                {
+                    auto zero = wire<stdlib::const_, TS<Int>>(w, Int{100});
+                    return wire<stdlib::reduce_>(w, fn<PausingCombinerG<false>>(), xs, zero, Bool{false}).template as<TS<Int>>();
+                }
+            }();
+            return wire<InstanceValue>(w, key, own);
+        }
+    };
+
+    template <PausingHost Host>
+    struct PausingMeshG
+    {
+        static constexpr auto name = "wake_pausing_mesh_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TSD<Int, PausingInput<Host>>> xs)
+        {
+            auto mesh = wire<stdlib::mesh_>(w, fn<PausingInstanceG<Host>>(), xs).template as<Prices>();
+            return wire<stdlib::getitem_>(w, mesh, Int{1}).template as<TS<Int>>();
+        }
+    };
 }  // namespace wake_2252
 
 TEST_CASE("uncaught errors use the executor diagnostic policy")
@@ -2634,4 +2770,79 @@ TEST_CASE("error handling: a mesh_ requester runs again after its dependency fai
                  values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({}),
                                dict_delta<Int, TS<Int>>({{1, 20}}), dict_delta<Int, TS<Int>>({{1, 25}, {3, 5}})));
     CHECK_OUTPUT((eval_node<CapturedErrorCount<RiskyMeshG, Dict, Dict, TSS<Int>>>(val, link, keys)), values<Int>(none, 1, none, none));
+}
+
+TEST_CASE("error handling: a resumed child that throws leaves its keyed host's next pass a fresh one (hgraph#2269)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using wake_2252::PausingHost;
+    using wake_2252::trace;
+
+    stdlib::register_standard_operators();
+    // At 1us an earlier child takes its alarm, a later one pauses on peer
+    // 1001, the peer settles, and the later child throws on its answer. The
+    // capture is outside the mesh. At 3us every child's alarm runs once.
+    const auto run = [&]<PausingHost Host>(const std::vector<std::optional<Value>> &input, std::string node) {
+        using Input = TSD<Int, wake_2252::PausingInput<Host>>;
+        trace = {};
+        trace.failure_node = std::move(node);
+        static_cast<void>(eval_node<wake_2252::CaptureOf<wake_2252::PausingMeshG<Host>, Input>>(input));
+        CHECK(trace.nodes.size() == 1);
+    };
+    const auto prices = [](std::initializer_list<std::pair<Int, Int>> changes) {
+        return std::optional<Value>{dict_delta<Int, wake_2252::Prices>({{1, dict_delta<Int, TS<Int>>(changes)}})};
+    };
+
+    SECTION("map_")
+    {
+        run.operator()<PausingHost::Map>({prices({{1, 3}, {2, 3}}), prices({{2, 1001}})}, "wake_quote");
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 1, 3, 3});
+        CHECK(trace.starts == 2);
+        CHECK(trace.stops == 2);
+    }
+
+    SECTION("map_ reconciles a key added after the failure")
+    {
+        run.operator()<PausingHost::Map>({prices({{1, 3}, {2, 3}}), prices({{2, 1001}}), prices({{3, 4}})}, "wake_quote");
+        // Key 3 starts at 2us and takes its own alarms at 3us and 5us.
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 1, 2, 3, 3, 3, 5});
+        CHECK(trace.starts == 3);
+        CHECK(trace.stops == 3);
+    }
+
+    SECTION("dynamic list map_")
+    {
+        const auto list = [](std::initializer_list<std::pair<std::size_t, Int>> changes) {
+            return std::optional<Value>{
+                dict_delta<Int, wake_2252::PriceList>({{1, dynamic_list_delta<TS<Int>>(changes, {}, 2)}})};
+        };
+        run.operator()<PausingHost::ListMap>({list({{0, 3}, {1, 3}}), list({{1, 1001}})}, "wake_quote");
+        CHECK(trace.reminder == std::vector<Int>{0, 0, 1, 3, 3});
+        CHECK(trace.starts == 2);
+        CHECK(trace.stops == 2);
+    }
+
+    SECTION("associative reduce")
+    {
+        // The pair (2, 3) runs first and takes its alarm; the pair (0, 1) throws.
+        run.operator()<PausingHost::Reduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
+                                            "wake_combiner");
+        CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3});
+    }
+
+    SECTION("associative reduce with a captured input")
+    {
+        run.operator()<PausingHost::CapturedReduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
+                                                    "wake_combiner");
+        CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3});
+    }
+
+    SECTION("ordered reduce")
+    {
+        // Link 0 takes its alarm; link 1 throws before links 2 and 3 run.
+        run.operator()<PausingHost::OrderedReduce>({prices({{0, 1}, {1, 1}, {2, 1}, {3, 1}}), prices({{1, 1001}})},
+                                                   "wake_combiner");
+        CHECK(trace.reminder == std::vector<Int>{1, 3, 3, 3, 3});
+    }
 }
