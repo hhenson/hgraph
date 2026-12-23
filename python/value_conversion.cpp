@@ -24,7 +24,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <unordered_set>
+#include <unordered_map>
 #include <ranges>
 #include <span>
 #include <stdexcept>
@@ -41,10 +41,9 @@ namespace hgraph::python_bridge
         return *registry;
     }
 
-    std::unordered_map<PyTypeObject *, const ValueTypeMetaData *> &enum_type_registry()
+    std::unordered_map<PyTypeObject *, EnumTypeEntry> &enum_type_registry()
     {
-        static auto *registry =
-            new std::unordered_map<PyTypeObject *, const ValueTypeMetaData *>{};
+        static auto *registry = new std::unordered_map<PyTypeObject *, EnumTypeEntry>{};
         return *registry;
     }
 
@@ -599,10 +598,11 @@ namespace hgraph::python_bridge
         }
 
         /** Classes the DSL has been asked about in the current registry
-            generation (registrations die with the metadata on reset). */
-        std::unordered_set<PyTypeObject *> &asked_classes()
+            generation (registrations die with the metadata on reset). Each is
+            held, so that no later class at its address counts as asked. */
+        std::unordered_map<PyTypeObject *, nb::object> &asked_classes()
         {
-            static auto *asked = new std::unordered_set<PyTypeObject *>{};
+            static auto *asked = new std::unordered_map<PyTypeObject *, nb::object>{};
             return *asked;
         }
 
@@ -623,11 +623,15 @@ namespace hgraph::python_bridge
             const std::uint64_t  generation       = TypeRegistry::instance().reset_generation();
             if (generation != asked_generation)
             {
-                asked_classes().clear();
                 asked_generation = generation;
+                // Releasing a class can run Python code that converts a value:
+                // empty the map before the classes go.
+                const auto released = std::exchange(asked_classes(), {});
             }
-            if (!asked_classes().insert(type).second) { return; }
-            static_cast<void>(python_annotation_schema(nb::handle(reinterpret_cast<PyObject *>(type))));
+            const nb::handle python_type{reinterpret_cast<PyObject *>(type)};
+            if (asked_classes().contains(type)) { return; }
+            asked_classes().emplace(type, nb::borrow<nb::object>(python_type));
+            static_cast<void>(python_annotation_schema(python_type));
         }
     }  // namespace
 
@@ -641,7 +645,7 @@ namespace hgraph::python_bridge
         if (const auto enumeration = enum_type_registry().find(Py_TYPE(object.ptr()));
             enumeration != enum_type_registry().end())
         {
-            return py_to_value_as(object, enumeration->second);
+            return py_to_value_as(object, enumeration->second.schema);
         }
         if (nb::isinstance<PyJsonValue>(object))
         {

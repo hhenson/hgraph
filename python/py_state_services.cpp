@@ -336,7 +336,7 @@ namespace hgraph::python_bridge
         and are read only on a rebuild. */
     PyObject *py_ts_type_attribute_names(PyTypeObject *type)
     {
-        static PyTypeObject *cached_type      = nullptr;
+        static PyTypeObject *cached_type      = nullptr;  // held: compared by address
         static PyObject     *cached_names     = nullptr;
         static PyObject     *cached_dict_view = nullptr;  // type.__dict__ mapping proxy
         static Py_ssize_t    cached_dict_size = -1;
@@ -347,9 +347,10 @@ namespace hgraph::python_bridge
             // both before fetching so a failed fetch leaves no stale pair.
             Py_CLEAR(cached_dict_view);
             Py_CLEAR(cached_names);
-            cached_type      = nullptr;
+            Py_CLEAR(cached_type);
             cached_dict_view = PyObject_GetAttrString(type_handle.ptr(), "__dict__");
             if (cached_dict_view == nullptr) { throw nb::python_error(); }
+            Py_INCREF(type_handle.ptr());
             cached_type = type;
         }
         const Py_ssize_t dict_size = PyObject_Size(cached_dict_view);

@@ -227,19 +227,19 @@ def reference_source_features(recipe) -> tuple[str, ...]:
     return REFERENCE_SOURCE_FEATURES.get(source, ())
 
 
-_KEYED_NODES: dict[int, object] = {}
+_KEYED_NODES: dict[object, object] = {}
 
 
 def _keyed_node(hg):
     """A compute node publishing its REF input under one TSD key (per runtime module)."""
-    node = _KEYED_NODES.get(id(hg))
+    node = _KEYED_NODES.get(hg)
     if node is None:
 
         @hg.compute_node
         def _parity_keyed(ts: hg.REF[hg.TIME_SERIES_TYPE]) -> hg.TSD[str, hg.REF[hg.TIME_SERIES_TYPE]]:
             return {"k": ts.value}
 
-        node = _KEYED_NODES[id(hg)] = _parity_keyed
+        node = _KEYED_NODES[hg] = _parity_keyed
     return node
 
 

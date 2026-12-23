@@ -1370,13 +1370,13 @@ namespace hgraph::python_bridge
         if (const auto registered = by_class.find(reinterpret_cast<PyTypeObject *>(cls.ptr()));
             registered != by_class.end())
         {
-            // A class can be freed and its address reused, so the entry
+            // A later class of the same name takes the type over, so the entry
             // counts only while the type still reads back as this class.
             auto &classes = python_bridge::enum_class_registry();
-            if (const auto bound = classes.find(registered->second);
+            if (const auto bound = classes.find(registered->second.schema);
                 bound != classes.end() && bound->second.is(cls))
             {
-                return nb::cast(PyValueType{registered->second});
+                return nb::cast(PyValueType{registered->second.schema});
             }
         }
         const std::pair<const nb::object &, const char *> native[] = {
@@ -1414,8 +1414,9 @@ namespace hgraph::python_bridge
             to_python.insert_or_assign(value, std::move(member));
             from_python.emplace(member_name, value);
         }
-        python_bridge::enum_type_registry()[
-            reinterpret_cast<PyTypeObject *>(cls.ptr())] = meta;
+        python_bridge::enum_type_registry().insert_or_assign(
+            reinterpret_cast<PyTypeObject *>(cls.ptr()),
+            python_bridge::EnumTypeEntry{cls, meta});
         python_bridge::enum_class_registry()[meta] = std::move(cls);
         return PyValueType{meta};
     });

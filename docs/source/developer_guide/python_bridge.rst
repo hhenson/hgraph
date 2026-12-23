@@ -197,6 +197,17 @@ Consequences you should expect rather than fix:
   compound-type cache in ``_types.py``); it is the only sanctioned way to
   "free" registry state, and metadata handles must be re-looked-up afterwards.
 
+A registry that finds a Python object by its **address** holds a reference to
+that object for as long as the entry stands (hgraph#2538). CPython gives the
+address of a freed class to a later one, which would then be taken for the
+first: a plain class converted as an enum, or a new enum read as an ``int``.
+This applies to the enum, native-scalar and opaque class maps, the classes
+schema-free conversion has asked the DSL about, and the graph-callable and
+node records. A class so registered therefore lives until
+``reset_registries()``, also when a later class of its name has taken its type
+over. The classes asked about are released by the first conversion after the
+reset.
+
 GIL boundaries
 --------------
 
