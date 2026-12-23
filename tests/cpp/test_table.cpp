@@ -1,3 +1,4 @@
+#include <hgraph/lib/std/operators/impl/data_frame_impl.h>
 #include <hgraph/lib/std/operators/impl/table_impl.h>
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
@@ -15,6 +16,7 @@
 #include <arrow/api.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <cstdint>
@@ -295,13 +297,6 @@ TEST_CASE("table codec: temporal version 2 Arrow mappings round-trip")
     REQUIRE(zoned_frame.table->schema()->metadata() != nullptr);
     CHECK_FALSE(
         zoned_frame.table->schema()->metadata()->Get("hgraph.tzdb.version").ValueOr("").empty());
-    auto mismatched_metadata = zoned_frame.table->schema()->metadata()->Copy();
-    REQUIRE(mismatched_metadata->Set("hgraph.tzdb.version", "deliberately-different").ok());
-    const Frame mismatched_zoned{
-        zoned_frame.table->ReplaceSchemaMetadata(std::move(mismatched_metadata))};
-    CHECK_THROWS_AS(read_row(table_converter(scalar_descriptor<ZonedDateTime>::value_meta()),
-                             mismatched_zoned, 0),
-                    std::invalid_argument);
 
     const InstantRange range =
         InstantRange::bounded(Instant{microseconds{0}}, Instant{microseconds{10}});
@@ -312,24 +307,25 @@ TEST_CASE("table codec: temporal version 2 Arrow mappings round-trip")
           arrow::Type::FIXED_SIZE_LIST);
 }
 
-// hgraph 0.9.39 wrote ``unknown`` where date/tz found no version file, as with
-// Ubuntu's tzdata (hgraph#2562).
-TEST_CASE("table codec: a ZonedDateTime table whose zone data release is unknown reads")
+namespace
 {
     // 2025-11-02T01:30-05:00, the second 01:30 of that day in New York.
-    constexpr std::int64_t instant = 1'762'065'000'000'000;
-    constexpr std::int32_t offset  = -5 * 3600;
+    constexpr std::int64_t zoned_instant = 1'762'065'000'000'000;
+    constexpr std::int32_t zoned_offset  = -5 * 3600;
 
-    const auto type = arrow::struct_({arrow::field("instant", arrow::timestamp(arrow::TimeUnit::MICRO, "UTC")),
-                                      arrow::field("zone", arrow::utf8()),
-                                      arrow::field("offset_seconds", arrow::int32())});
-    const auto read = [&](std::int32_t written_offset) {
+    /** One ZonedDateTime column, as a host whose zone data is ``release`` recorded it. */
+    [[nodiscard]] Frame zoned_table(std::string release, std::int32_t offset = zoned_offset,
+                                    std::string zone = "America/New_York")
+    {
+        const auto type = arrow::struct_({arrow::field("instant", arrow::timestamp(arrow::TimeUnit::MICRO, "UTC")),
+                                          arrow::field("zone", arrow::utf8()),
+                                          arrow::field("offset_seconds", arrow::int32())});
         arrow::TimestampBuilder instants{type->field(0)->type(), arrow::default_memory_pool()};
         arrow::StringBuilder    zones;
         arrow::Int32Builder     offsets;
-        REQUIRE(instants.Append(instant).ok());
-        REQUIRE(zones.Append("America/New_York").ok());
-        REQUIRE(offsets.Append(written_offset).ok());
+        REQUIRE(instants.Append(zoned_instant).ok());
+        REQUIRE(zones.Append(zone).ok());
+        REQUIRE(offsets.Append(offset).ok());
         const auto cells = arrow::StructArray::Make(
             {instants.Finish().ValueOrDie(), zones.Finish().ValueOrDie(), offsets.Finish().ValueOrDie()},
             type->fields());
@@ -337,20 +333,72 @@ TEST_CASE("table codec: a ZonedDateTime table whose zone data release is unknown
         const auto schema =
             arrow::schema({arrow::field("value", type)},
                           arrow::key_value_metadata({"hgraph.temporal.version", "hgraph.tzdb.version"},
-                                                    {"2", "unknown"}));
-        return frame_cell(Frame{arrow::Table::Make(schema, {cells.ValueOrDie()}, 1)}, "value",
-                          scalar_descriptor<ZonedDateTime>::value_meta(), 0);
+                                                    {"2", std::move(release)}));
+        return Frame{arrow::Table::Make(schema, {cells.ValueOrDie()}, 1)};
+    }
+
+    [[nodiscard]] Value zoned_cell(const Frame &frame, std::int64_t row = 0)
+    {
+        return frame_cell(frame, "value", scalar_descriptor<ZonedDateTime>::value_meta(), row);
+    }
+}  // namespace
+
+// The marker records the writer's release and does not decide the read
+// (hgraph#2567). 0.9.39 wrote ``unknown`` on Ubuntu (hgraph#2562).
+TEST_CASE("table codec: a ZonedDateTime table written under any zone data release reads")
+{
+    const std::string release = GENERATE("unknown", "1999a", "2999z");
+    CAPTURE(release);
+
+    const Value value = zoned_cell(zoned_table(release));
+    const auto  zoned = value.view().checked_as<ZonedDateTime>();
+    CHECK(zoned.instant() == Instant{std::chrono::microseconds{zoned_instant}});
+    CHECK(zoned.zone() == ZoneId{"America/New_York"});
+    CHECK(zoned.offset_seconds() == zoned_offset);
+}
+
+TEST_CASE("table codec: a ZonedDateTime whose offset is not the active one is an error")
+{
+    using Catch::Matchers::ContainsSubstring;
+
+    const std::string active{make_time_zone_provider()->version()};
+    // The marker makes no difference, not even where it names the active release.
+    const std::string release = GENERATE_COPY(std::string{"1999a"}, active);
+    CAPTURE(release);
+
+    CHECK_THROWS_WITH(zoned_cell(zoned_table(release, -4 * 3600)),
+                      ContainsSubstring("2025-11-02T06:30:00") && ContainsSubstring("America/New_York") &&
+                          ContainsSubstring("stored offset -04:00") &&
+                          ContainsSubstring("active offset -05:00") &&
+                          ContainsSubstring("zone data release '" + active + "'"));
+
+    // Offsets before standard time have seconds.
+    CHECK_THROWS_WITH(zoned_cell(zoned_table(release, -(4 * 3600 + 56 * 60 + 2))),
+                      ContainsSubstring("stored offset -04:56:02"));
+}
+
+TEST_CASE("table codec: a ZonedDateTime in a zone the active data does not have is an error")
+{
+    CHECK_THROWS_WITH(zoned_cell(zoned_table("1999a", zoned_offset, "Mars/Olympus_Mons")),
+                      Catch::Matchers::ContainsSubstring("unknown time-zone identifier"));
+}
+
+TEST_CASE("table codec: joined ZonedDateTime tables of different zone data releases read")
+{
+    const auto join = [](const Frame &first, const Frame &second) {
+        const auto *row =
+            TypeRegistry::instance().un_named_bundle({{"value", scalar_descriptor<ZonedDateTime>::value_meta()}});
+        return stdlib::data_frame_detail::concat_frames(first, second, row);
     };
 
-    const Value value = read(offset);
-    const auto  zoned = value.view().checked_as<ZonedDateTime>();
-    CHECK(zoned.instant() == Instant{std::chrono::microseconds{instant}});
-    CHECK(zoned.zone() == ZoneId{"America/New_York"});
-    CHECK(zoned.offset_seconds() == offset);
+    const Frame joined = join(zoned_table("1999a"), zoned_table("2999z"));
+    CHECK(joined.table->schema()->metadata()->Get("hgraph.tzdb.version").ValueOr("") == "1999a");
+    CHECK(zoned_cell(joined, 0).equals(zoned_cell(joined, 1)));
 
-    // Each value still has to agree with the active zone data.
-    CHECK_THROWS_WITH(read(offset + 3600),
-                      Catch::Matchers::ContainsSubstring("offset disagrees with provider"));
+    // Each value is checked, whichever table it came from.
+    const Frame changed = join(zoned_table("1999a"), zoned_table("2999z", -4 * 3600));
+    CHECK_NOTHROW(zoned_cell(changed, 0));
+    CHECK_THROWS_WITH(zoned_cell(changed, 1), Catch::Matchers::ContainsSubstring("stored offset -04:00"));
 }
 
 TEST_CASE("table codec: schema-declared legacy Instant reads but version 2 "

@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -546,6 +547,17 @@ namespace hgraph
             return Value{ZonedTime{CivilTime{micros}, ZoneId{zone}}};
         }
 
+        /** ``-05:00``, or ``-04:56:02`` where the offset has seconds. */
+        [[nodiscard]] std::string format_offset(std::int32_t seconds)
+        {
+            // A stored offset can be any int32, and the least has no negation.
+            const std::int64_t magnitude = std::abs(std::int64_t{seconds});
+            std::string text = fmt::format("{}{:02}:{:02}", seconds < 0 ? '-' : '+',
+                                           magnitude / 3600, magnitude / 60 % 60);
+            if (magnitude % 60 != 0) { text += fmt::format(":{:02}", magnitude % 60); }
+            return text;
+        }
+
         Value read_zoned_datetime(const Column &, const arrow::Array &array,
                                   std::int64_t row)
         {
@@ -566,8 +578,12 @@ namespace hgraph
                 at_zone(Instant{Duration{instant}}, zone, *provider);
             if (value.offset_seconds() != offset)
             {
-                throw std::invalid_argument(
-                    "table codec: zoned datetime offset disagrees with provider");
+                throw std::invalid_argument(fmt::format(
+                    "table codec: zoned datetime at {} in zone '{}' has stored "
+                    "offset {}, but active offset {} in zone data release '{}'",
+                    format_instant(value.instant()), zone_text,
+                    format_offset(offset), format_offset(value.offset_seconds()),
+                    provider->version()));
             }
             return Value{value};
         }
@@ -928,20 +944,9 @@ namespace hgraph
                         "schema has no hgraph.tzdb.version",
                         source));
                 }
-                static const auto provider = make_time_zone_provider();
-                const std::string_view encoded_version =
-                    metadata->value(version_index);
-                // ``unknown`` names no release to disagree with. 0.9.39 wrote
-                // it on hosts whose zone data has no version file (hgraph#2562).
-                // The read checks each value's offset in any case.
-                if (encoded_version != "unknown" &&
-                    encoded_version != provider->version())
-                {
-                    throw std::invalid_argument(fmt::format(
-                        "table codec: {} uses TZDB version '{}', but the "
-                        "active provider uses '{}'",
-                        source, encoded_version, provider->version()));
-                }
+                // The release itself is not compared: a table written under any
+                // of them reads, and read_zoned_datetime checks each value
+                // against the active zone data (RFC 0002, hgraph#2567).
             }
         }
 
