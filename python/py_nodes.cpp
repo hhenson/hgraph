@@ -65,6 +65,17 @@ void apply_py_result(nb::handle result, Out<TsVar<"O">> &out) {
     // the Optional's own from_python below; no other output takes it.
     require_null_admitted(route->value_binding.schema(), result);
     const DateTime time = out.evaluation_time();
+    const auto *schema = static_cast<const TSOutputView &>(out).schema();
+    if (const auto *declared = schema != nullptr ? schema->referenced_ts() : nullptr;
+        declared != nullptr) {
+      // The reference can name a bundle whose fields are in another order
+      // than declared: pair them by name before it is stored (hgraph#2557).
+      *MemoryUtils::cast<TimeSeriesReference>(route->native_value) =
+          python_conversion_traits<TimeSeriesReference>::from_python(result)
+              .with_fields_paired_by_name(declared, time);
+      route->commit(time);
+      return;
+    }
     route->value_ops->from_python_impl(route->value_ops->context, route->value_binding,
                                        route->native_value, borrow(result));
     route->commit(time);

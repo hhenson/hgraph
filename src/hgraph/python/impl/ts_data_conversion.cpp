@@ -168,10 +168,13 @@ namespace hgraph::python_bridge
 
         void apply_ref_result(const TSOutputView &output, nb::handle result)
         {
-            Value raw = value_from_python(
-                result, schema_of(output.storage_type(), "REF result").value_schema);
+            const auto &schema = schema_of(output.storage_type(), "REF result");
+            const Value raw = value_from_python(result, schema.value_schema);
+            // A Python node can return the reference of a bundle whose fields
+            // are in another order than it declares (hgraph#2557).
             TimeSeriesReference reference =
-                raw.view().checked_as<TimeSeriesReference>();
+                raw.view().checked_as<TimeSeriesReference>().with_fields_paired_by_name(
+                    schema.referenced_ts(), output.evaluation_time());
             if (output.data_view().has_current_value() &&
                 output.data_view().value().checked_as<TimeSeriesReference>() ==
                     reference)

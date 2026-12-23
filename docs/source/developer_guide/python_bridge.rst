@@ -666,6 +666,17 @@ Value and reference crossings
   inserts the from-REF adaptation); a REF parameter receives the reference
   itself — ``bundle_port``'s reference-shape handling implements this and
   carries the ruling comment.
+- **A returned reference has its bundle fields paired by name.** A Python node
+  can return the reference of a bundle whose fields are in another order than
+  its ``REF`` output declares. Readers take the fields of a reference by their
+  positions in the declared type, so the bridge stores
+  ``TimeSeriesReference::with_fields_paired_by_name``: a peer is replaced by
+  its adapter to the declared value type, and the children of a composite are
+  put in the declared order (WIR-15, hgraph#2557). Both writers do this: the
+  prepared output route in ``apply_py_result`` for a node's own output, and
+  ``apply_ref_result`` for a reference inside a dictionary, list or bundle.
+  Fields that cannot be paired are an error in the node that returned the
+  reference. ``Out<REF<S>>::set`` in C++ refuses every other field order.
 - **The bridge exposes the owners of REF transparency** (RFC 0036) so the
   wiring machinery never re-derives the rule: ``value_port(wiring, port,
   declared=None)`` is the port as a value consumer observes it -- the
@@ -887,6 +898,9 @@ cover:
 - ``apply_ref_result`` still converts through ``py_to_value_as`` when a
   Python node writes a ``REF`` value directly (rare; not observed on any
   benchmarked path).
+- A Python node that returns the reference of a bundle in another field order
+  than declared looks up the declared value type and the cached adapter each
+  time it writes. A reference in the declared order takes no lock for this.
 - A ``dmap_`` / ``spawn_`` boundary whose schema can hold an ``Any`` -- which
   is what a Python object is -- carries a codec session in each payload (RFC
   0040), and that session binds a converter the first time it meets a content

@@ -161,6 +161,17 @@ namespace hgraph
                                                                        const TSValueTypeMetaData *rhs);
 
     /**
+     * Whether a bundle in ``source`` has a field with another name than the
+     * same bundle in ``declared`` at the same position, at any depth and through
+     * references. Such a source needs the adapter that pairs the fields by name
+     * (runtime spec WIR-15) before anything reads it by the positions of
+     * ``declared``. Only the positions that both bundles have are compared, and
+     * schemas of different kinds are not reordered. Takes no registry lock.
+     */
+    [[nodiscard]] HGRAPH_EXPORT bool time_series_reorders_bundle_fields(const TSValueTypeMetaData *source,
+                                                                        const TSValueTypeMetaData *declared) noexcept;
+
+    /**
      * A value schema with its STORAGE CATEGORY removed, for type comparison.
      *
      * ``Owned<>`` and ``Shared<>`` are hints to the layout factory and to

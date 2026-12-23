@@ -1,5 +1,7 @@
 #include <hgraph/types/time_series/endpoint_schema.h>
 
+#include "../detail/field_pairing.h"
+
 #include <ankerl/unordered_dense.h>
 #include <algorithm>
 #include <optional>
@@ -247,6 +249,38 @@ namespace hgraph
             case TSTypeKind::TSL:
             case TSTypeKind::TSD:
                 return time_series_bundle_names_conflict(lhs->element_ts(), rhs->element_ts());
+            default: return false;
+        }
+    }
+
+    bool time_series_reorders_bundle_fields(const TSValueTypeMetaData *source,
+                                            const TSValueTypeMetaData *declared) noexcept
+    {
+        const auto follow = [](const TSValueTypeMetaData *schema) noexcept {
+            while (schema != nullptr && schema->kind == TSTypeKind::REF) { schema = schema->referenced_ts(); }
+            return schema;
+        };
+        source   = follow(source);
+        declared = follow(declared);
+        if (source == declared || source == nullptr || declared == nullptr || source->kind != declared->kind)
+        {
+            return false;
+        }
+        switch (source->kind)
+        {
+            case TSTypeKind::TSB:
+                for (std::size_t index = 0; index < std::min(source->field_count(), declared->field_count()); ++index)
+                {
+                    if (detail::tsb_field_name(*source, index) != detail::tsb_field_name(*declared, index) ||
+                        time_series_reorders_bundle_fields(source->fields()[index].type, declared->fields()[index].type))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            case TSTypeKind::TSL:
+            case TSTypeKind::TSD:
+                return time_series_reorders_bundle_fields(source->element_ts(), declared->element_ts());
             default: return false;
         }
     }
