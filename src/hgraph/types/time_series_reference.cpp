@@ -60,10 +60,12 @@ namespace hgraph
          * found through its data path or, when that reaches no graph (an
          * adapter's own root, a projection), through the owning output.
          * Without one (a free-standing output) only reclamation expires it.
+         * An adapter's own root has no enclosing slots, so an adapter also
+         * expires with the ``source`` it was made for (hgraph#2563).
          */
         [[nodiscard]] bool designates() const noexcept
         {
-            if (!alive) { return false; }
+            if (!alive || (source && !source->designates())) { return false; }
             const auto data = target.data_view();
             if (detail::ts_data_enclosing_slots_alive(data, MAX_DT)) { return true; }
             return fallback_on_exception(true, [&] {
@@ -76,6 +78,8 @@ namespace hgraph
         }
 
         TSOutputHandle target;
+        /** The peer that ``target`` adapts, when the reference was made from one. */
+        std::shared_ptr<const PeerLifetime> source;
         bool alive{true};
     };
 
@@ -313,7 +317,9 @@ namespace hgraph
             const TSOutputHandle &target = target_output();
             if (!time_series_reorders_bundle_fields(target.schema(), declared)) { return *this; }
             const auto *values = TypeRegistry::instance().dereference(declared);
-            return peered(target.view(evaluation_time).binding_for(*values));
+            auto result = peered(target.view(evaluation_time).binding_for(*values));
+            result.storage_.target->source = storage_.target;
+            return result;
         }
         if (!is_non_peered()) { return *this; }
 
