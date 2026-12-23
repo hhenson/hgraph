@@ -84,14 +84,18 @@ def choice(ts: hg.REF[INT], odd: hg.TS[bool]) -> CHOICE:
     return {"true": ts.value, "false": nothing} if odd.value else {"true": nothing, "false": ts.value}
 
 
+def when_true(ts: CHOICE) -> hg.REF[INT]:
+    return ts["true"].value
+
+
 def is_odd(ts: INT) -> hg.TS[bool]:
     return ts.value % 2 == 1
 
 
-for _function in (result, results, total, map_result, choice, is_odd):
+for _function in (result, results, total, map_result, choice, when_true, is_odd):
     _function.__module__ = MODULE
-result, results, total, map_result, choice, is_odd = map(
-    hg.compute_node, (result, results, total, map_result, choice, is_odd))
+result, results, total, map_result, choice, when_true, is_odd = map(
+    hg.compute_node, (result, results, total, map_result, choice, when_true, is_odd))
 
 
 def _zero():
@@ -122,6 +126,7 @@ CASES = {
     "try-except-results-by-key": (INT, INT, lambda x: total(results(x))),
     "try-except-map-result": (DICT, DICT, lambda x: map_result(x).out),
     "bool-result": (INT, INT, lambda x: hg.merge(choice(x, is_odd(x))["true"], x)),
+    "bool-result-input": (INT, INT, lambda x: hg.merge(when_true(choice(x, is_odd(x))), x)),
     # pass_through_node reads the values that the references name, so its bundle
     # has a name derived from that of the result.
     "bool-result-values": (INT, INT, lambda x: hg.merge(pass_through_node(choice(x, is_odd(x)))["true"], x)),
