@@ -59,6 +59,10 @@ handler signatures.
 Single and batch auxiliary outputs and ``GlobalState`` cleanup have separate
 regressions in the same local module.
 
+The client helpers encode the ID as one path segment. The released client put
+it into the URL unencoded, so an ID with ``?`` or ``#`` reached another record
+(hgraph#2484).
+
 ``hgraph_unit_tests/adaptors/websocket_adaptor/test_websocket_adaptor.py``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
