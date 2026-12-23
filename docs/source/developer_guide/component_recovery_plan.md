@@ -102,6 +102,15 @@ inside the scope with no id, selected by no image, signed into no contract. The
 coordinator also leaves every such sink its schedule. The reason it is safe for
 sinks alone is that a sink has no output (RFC 0039, ruling 2026-09-19).
 
+A compute node that holds local state and no recordable state is refused unless
+it declares operations, even where the state is only a cache. If `start` makes
+the state again from the schema, or the first evaluation from the inputs, the
+node declares `NodeCheckpointOps{.supported = true}` and saves nothing: the
+comparison plan of `eq_` over two bundles (hgraph#2568) and the operand sources
+of the `TSS` set operators are such state. A node with scalar arguments then also
+supplies `signature_impl`, because the coordinator signs the scalars of nodes
+without operations only.
+
 Recovery uses these phases:
 
 1. Load the explicitly selected predecessor and validate version, component,
