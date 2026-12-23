@@ -1359,6 +1359,8 @@ namespace hgraph::python_bridge
     });
     m.def("json_depth_limit", &json_depth_limit);
     m.def("set_json_depth_limit", &set_json_depth_limit, nb::arg("limit"));
+    m.def("json_list_size_limit", &json_list_size_limit);
+    m.def("set_json_list_size_limit", &set_json_list_size_limit, nb::arg("limit"));
     m.def("register_json_datetime_format", &register_json_datetime_format,
           nb::arg("format"), nb::arg("time_only") = false);
     // The value type a Python ``Enum`` class is known by: the one registered

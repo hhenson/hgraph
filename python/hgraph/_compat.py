@@ -148,6 +148,37 @@ def set_json_depth_limit(limit: int) -> None:
     _hgraph.set_json_depth_limit(limit)
 
 
+def json_list_size_limit() -> int:
+    """How long one ``from_json`` message may make a list of no fixed size.
+
+    The default is 1,000,000 elements, and 0 is no limit. It is for the lengths
+    and positions a message names (``size_modified``, ``modified``), at any
+    depth: a few characters can ask for any length. A message that would grow a
+    list beyond the limit is refused whole, with an error that names the field,
+    the size and this setting. An array is as long as its text and is not
+    limited, nor is a list that the graph itself grows.
+    """
+    import _hgraph
+
+    return _hgraph.json_list_size_limit()
+
+
+def set_json_list_size_limit(limit: int | str) -> None:
+    """Set :func:`json_list_size_limit` for this process, running graphs included.
+
+    :param limit: The number of elements. 0 or ``"off"`` removes the limit. Any
+        other value raises ``ValueError`` and leaves the limit as it was.
+    """
+    import _hgraph
+
+    size = 0 if isinstance(limit, str) and limit == "off" else limit
+    if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size < 2**63:
+        raise ValueError(
+            f"the JSON list size limit must be a number of elements, or 0 or 'off' for no limit, "
+            f"not {limit!r}; it stays {_hgraph.json_list_size_limit()}")
+    _hgraph.set_json_list_size_limit(size)
+
+
 def _window_result():
     """hgraph's window() result schema {buffer, index} (generic over the
     element type; resolves when the window operator lands). Built lazily -

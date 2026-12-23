@@ -342,6 +342,7 @@ namespace hgraph
             }
 
             std::atomic<std::size_t> g_depth_limit{json_depth_ceiling};
+            std::atomic<std::size_t> g_list_size_limit{json_list_size_default};
         }  // namespace
 
         const NonFiniteWord *non_finite_word_at(std::string_view text) noexcept
@@ -2840,6 +2841,16 @@ namespace hgraph
                                                     json_depth_ceiling, limit, json_depth_limit()));
         }
         json_detail::g_depth_limit.store(limit, std::memory_order_relaxed);
+    }
+
+    std::size_t json_list_size_limit() noexcept
+    {
+        return json_detail::g_list_size_limit.load(std::memory_order_relaxed);
+    }
+
+    void set_json_list_size_limit(std::size_t limit) noexcept
+    {
+        json_detail::g_list_size_limit.store(limit, std::memory_order_relaxed);
     }
 
     namespace json_fragment

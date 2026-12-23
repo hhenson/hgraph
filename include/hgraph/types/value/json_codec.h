@@ -53,6 +53,16 @@ namespace hgraph
      *  above ``json_depth_ceiling`` raises and leaves the limit as it was. */
     HGRAPH_EXPORT void set_json_depth_limit(std::size_t limit);
 
+    /** The default of ``json_list_size_limit``. */
+    inline constexpr std::size_t json_list_size_default{1'000'000};
+
+    /** The most elements a length or a position in one ``from_json`` message
+     *  may grow an unbounded list to, for the whole process. 0 is no limit. */
+    [[nodiscard]] HGRAPH_EXPORT std::size_t json_list_size_limit() noexcept;
+
+    /** Set the limit, from the next message on. 0 removes it. */
+    HGRAPH_EXPORT void set_json_list_size_limit(std::size_t limit) noexcept;
+
     /**
      * Interned per-schema JSON converter — the serializer-ops pattern from the
      * record/replay/table design record (design: *Record/replay, tables and

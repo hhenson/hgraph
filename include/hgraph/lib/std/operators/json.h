@@ -166,6 +166,8 @@ namespace hgraph::stdlib
         array means that element does not tick. A growing list takes its length from the array.
         Both kinds accept a delta object with a ``modified`` index map and
         ``removed`` indices. Supply ``size_modified`` to resize a growing list.
+        A message that would grow such a list beyond ``json_list_size_limit``
+        (1,000,000 elements unless set) by a length or an index is refused.
         A window recording publishes only at its recorded rows. Versioned events
         retain sample timestamps. Historical held arrays use the row time, and
         untagged scalar arrivals prune the window when the next arrival is read.

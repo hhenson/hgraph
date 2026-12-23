@@ -375,6 +375,19 @@ namespace hgraph
             return contains_window_matching(true, true);
         }
 
+        /** Whether an owned path, including a dynamic collection child, can reach an unbounded ``TSL``. */
+        [[nodiscard]] constexpr bool contains_unbounded_tsl() const noexcept
+        {
+            if (is_unbounded_tsl()) { return true; }
+            if (kind == TSTypeKind::TSL || kind == TSTypeKind::TSD) { return element_ts()->contains_unbounded_tsl(); }
+            if (kind == TSTypeKind::TSB)
+            {
+                for (std::size_t i = 0; i < field_count(); ++i)
+                    if (fields()[i].type->contains_unbounded_tsl()) { return true; }
+            }
+            return false;
+        }
+
       private:
         [[nodiscard]] constexpr bool contains_window_matching(bool duration_only, bool include_dynamic) const noexcept
         {
