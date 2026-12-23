@@ -827,6 +827,89 @@ TEST_CASE("collections: rekey drops the target of a source that left a passive i
                  taken);
 }
 
+namespace
+{
+    template <typename Operator, typename Source, typename Keys, typename Target, bool PassiveSource>
+    struct PassivePivotGraph
+    {
+        static constexpr auto name = "passive_pivot_graph";
+
+        static hgraph::Port<Target> compose(hgraph::Wiring &w, hgraph::Port<Source> ts, hgraph::Port<Keys> keys)
+        {
+            if constexpr (PassiveSource)
+            {
+                return hgraph::wire<Operator>(w, hgraph::passive(ts), keys).template as<Target>();
+            }
+            else { return hgraph::wire<Operator>(w, ts, hgraph::passive(keys)).template as<Target>(); }
+        }
+    };
+}  // namespace
+
+// hgraph#2512: a key that joins, leaves or moves in a passive input does so
+// unseen; the next evaluation, whatever caused it, takes it into account.
+TEST_CASE("collections: rekey and partition see what a passive input did between evaluations")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Source = TSD<Int, TS<Int>>;
+    using Keys   = TSD<Int, TS<Str>>;
+    using Sets   = TSD<Int, TSS<Str>>;
+    using Target = TSD<Str, TS<Int>>;
+    using Parts  = TSD<Str, TSD<Int, TS<Int>>>;
+
+    const auto one = [](std::vector<Str> added, std::vector<Str> removed = {}) {
+        return set_delta<Str>(std::move(added), std::move(removed));
+    };
+    // Source 1 leaves, 3 joins and 2 changes; then only key 4 ticks.
+    const auto quiet_source = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}),
+                                            dict_delta<Int, TS<Int>>({{2, 21}, {3, 30}}, {1}), none);
+    const auto keys = values<Value>(dict_delta<Int, TS<Str>>({{1, "a"s}, {2, "b"s}, {3, "c"s}}), none,
+                                    dict_delta<Int, TS<Str>>({{4, "d"s}}));
+    const auto sets = values<Value>(dict_delta<Int, TSS<Str>>({{1, one({"a"s})}, {2, one({"b"s})}, {3, one({"c"s})}}), none,
+                                    dict_delta<Int, TSS<Str>>({{4, one({"d"s})}}));
+    const auto rekeyed = values<Value>(dict_delta<Str, TS<Int>>({{"a"s, 10}, {"b"s, 20}}), none,
+                                       dict_delta<Str, TS<Int>>({{"b"s, 21}, {"c"s, 30}}, {"a"s}));
+    CHECK_OUTPUT((eval_node<PassivePivotGraph<stdlib::rekey, Source, Keys, Target, true>>(quiet_source, keys)), rekeyed);
+    CHECK_OUTPUT((eval_node<PassivePivotGraph<stdlib::rekey, Source, Sets, Target, true>>(quiet_source, sets)), rekeyed);
+    const auto inner = [](std::initializer_list<std::pair<Int, Int>> items, std::vector<Int> removed = {}) {
+        return dict_delta<Int, TS<Int>>(items, std::move(removed));
+    };
+    CHECK_OUTPUT((eval_node<PassivePivotGraph<stdlib::partition, Source, Keys, Parts, true>>(quiet_source, keys)),
+                 values<Value>(dict_delta<Str, Source>({{"a"s, inner({{1, 10}})}, {"b"s, inner({{2, 20}})}}), none,
+                               dict_delta<Str, Source>({{"a"s, inner({}, {1})},
+                                                        {"b"s, inner({{2, 21}})},
+                                                        {"c"s, inner({{3, 30}})}})));
+
+    // The mapping changes unseen: 1 leaves, 2 moves, 3 joins; then only 2 ticks.
+    const auto source = values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}, {3, 30}}), none,
+                                      dict_delta<Int, TS<Int>>({{2, 21}}));
+    const auto quiet_keys = values<Value>(dict_delta<Int, TS<Str>>({{1, "a"s}, {2, "b"s}}),
+                                          dict_delta<Int, TS<Str>>({{2, "z"s}, {3, "c"s}}, {1}), none);
+    const auto quiet_sets = values<Value>(dict_delta<Int, TSS<Str>>({{1, one({"a"s})}, {2, one({"b"s})}}),
+                                          dict_delta<Int, TSS<Str>>({{2, one({"z"s}, {"b"s})}, {3, one({"c"s})}}, {1}), none);
+    const auto moved = values<Value>(dict_delta<Str, TS<Int>>({{"a"s, 10}, {"b"s, 20}}), none,
+                                     dict_delta<Str, TS<Int>>({{"z"s, 21}, {"c"s, 30}}, {"a"s, "b"s}));
+    CHECK_OUTPUT((eval_node<PassivePivotGraph<stdlib::rekey, Source, Keys, Target, false>>(source, quiet_keys)), moved);
+    CHECK_OUTPUT((eval_node<PassivePivotGraph<stdlib::rekey, Source, Sets, Target, false>>(source, quiet_sets)), moved);
+    CHECK_OUTPUT((eval_node<PassivePivotGraph<stdlib::partition, Source, Keys, Parts, false>>(source, quiet_keys)),
+                 values<Value>(dict_delta<Str, Source>({{"a"s, inner({{1, 10}})}, {"b"s, inner({{2, 20}})}}), none,
+                               dict_delta<Str, Source>({{"a"s, inner({}, {1})},
+                                                        {"b"s, inner({}, {2})},
+                                                        {"z"s, inner({{2, 21}})},
+                                                        {"c"s, inner({{3, 30}})}})));
+
+    // Two sources share a target: it takes the one that changed last, and the
+    // other one when that leaves.
+    CHECK_OUTPUT((eval_node<PassivePivotGraph<stdlib::rekey, Source, Keys, Target, true>>(
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 10}}), dict_delta<Int, TS<Int>>({{2, 20}}), none,
+                                   dict_delta<Int, TS<Int>>({}, {2}), none),
+                     values<Value>(dict_delta<Int, TS<Str>>({{1, "a"s}, {2, "a"s}}), none, dict_delta<Int, TS<Str>>({{4, "d"s}}),
+                                   none, dict_delta<Int, TS<Str>>({{5, "e"s}})))),
+                 values<Value>(dict_delta<Str, TS<Int>>({{"a"s, 10}}), none, dict_delta<Str, TS<Int>>({{"a"s, 20}}), none,
+                               dict_delta<Str, TS<Int>>({{"a"s, 10}})));
+}
+
 TEST_CASE("collections: rekey swaps targets that hold dictionaries")
 {
     using namespace hgraph;
