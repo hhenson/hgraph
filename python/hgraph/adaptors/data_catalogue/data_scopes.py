@@ -129,12 +129,16 @@ class AsofDateTimeScope(DateTimeScope):
 
 class MinDateTimeScope(DateTimeScope):
     def adjust(self, value):
-        return super().adjust(value if isinstance(value, (date, datetime)) else min(value))
+        if isinstance(value, (str, date)):
+            return super().adjust(value)
+        return min(map(super().adjust, value))
 
 
 class MaxDateTimeScope(DateTimeScope):
     def adjust(self, value):
-        return super().adjust(value if isinstance(value, (date, datetime)) else max(value))
+        if isinstance(value, (str, date)):
+            return super().adjust(value)
+        return max(map(super().adjust, value))
 
 
 class RankingScope(Scope):

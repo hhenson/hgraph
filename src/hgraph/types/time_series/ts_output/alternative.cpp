@@ -2852,7 +2852,8 @@ namespace hgraph::detail
         ~InteriorFromRefAlternativeState() noexcept
         {
             unsubscribe_leaves(false);
-            if (!source.bound()) { return; }
+            // A proxy-backed adapter observes nothing itself, and its source can be gone.
+            if (proxy_backed() || !source.bound()) { return; }
             static_cast<void>(fallback_on_exception(false, [&] {
                 auto view = source.data_view();
                 if (view.valid() && view.tracking().observers.contains(&notifier)) { view.unsubscribe(&notifier); }
@@ -2864,6 +2865,9 @@ namespace hgraph::detail
         FromRefBuildContext        build_context{};
         FromRefInteriorPlan        plan{};
         TSData                     data{};
+        /// The source this adapter was last bound to. The proxy of a proxy-backed
+        /// adapter observes the source, so there this can outlive it: compare it,
+        /// and ask the proxy whether it is still bound.
         TSOutputHandle             source{};
         SourceNotifier             notifier;
         /// The observed fixed source, when the plan root is fixed (see LeafRoute).
@@ -2957,10 +2961,14 @@ namespace hgraph::detail
             const auto modified_time = concrete_reference_time(new_source.evaluation_time());
             if (proxy_backed())
             {
+                // The proxy drops its source when the source is destroyed, and a
+                // new element can take the same address: an equal handle does
+                // not show that the proxy is still bound (hgraph#2576).
                 // (Re)binding the proxy also performs the initial sync.
-                if (source_changed)
+                const auto source_view = source.view(modified_time);
+                if (source_changed || !plan.ops->identity_matches(plan, data.view(), source_view))
                 {
-                    apply_from_ref_interior(plan, data.view(), source.view(modified_time), modified_time);
+                    apply_from_ref_interior(plan, data.view(), source_view, modified_time);
                 }
                 return;
             }

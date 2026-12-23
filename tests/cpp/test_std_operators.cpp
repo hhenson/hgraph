@@ -4816,6 +4816,31 @@ TEST_CASE("std operators: eq_ and ne_ over TSBs count a missing field as a diffe
                  values<Bool>(none, false));
 }
 
+TEST_CASE("std operators: eq_ over TSDs counts an element missing under a key as a difference")
+{
+    stdlib::register_standard_operators();
+    const auto check = []<typename Element>(std::type_identity<Element>, const auto &lhs, const auto &rhs) {
+        CHECK_OUTPUT((eval_node<stdlib::eq_, TSD<Int, Element>, TSD<Int, Element>>(lhs, rhs)),
+                     values<Bool>(false, true));
+    };
+    const auto pair = [](Value list) { return dict_delta<Int, EqPair>({{7, std::move(list)}}); };
+    const auto one  = [=](Int index, Int value) { return pair(list_delta<TS<Int>>({{index, value}})); };
+    const auto bundle = [](std::optional<Int> a, std::optional<Int> b) {
+        return dict_delta<Int, EqDeclared>({{7, tsb_delta<EqDeclared>(a, b)}});
+    };
+    // Both sides lack the element, then get it (hgraph#2489).
+    check(std::type_identity<EqPair>{}, values<Value>(one(0, 1), one(1, 2)),
+          values<Value>(one(0, 1), one(1, 2)));
+    check(std::type_identity<EqDeclared>{}, values<Value>(bundle(1, std::nullopt), bundle(std::nullopt, 2)),
+          values<Value>(bundle(1, std::nullopt), bundle(std::nullopt, 2)));
+    // One side lacks it.
+    check(std::type_identity<EqPair>{}, values<Value>(one(0, 1), one(1, 2)),
+          values<Value>(pair(list_delta<TS<Int>>({{0, 1}, {1, 2}})), none));
+    // No element has both sides: a key without an answer is a difference.
+    check(std::type_identity<EqDeclared>{}, values<Value>(bundle(1, std::nullopt), bundle(std::nullopt, 2)),
+          values<Value>(bundle(std::nullopt, 2), bundle(1, std::nullopt)));
+}
+
 TEST_CASE("std operators: a dictionary that has never ticked compares as an empty one inside a TSB")
 {
     stdlib::register_standard_operators();

@@ -1628,7 +1628,7 @@ class _drop_Operator(_Protocol):
 drop: _drop_Operator
 
 class _eq__Operator(_Protocol):
-    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections. Fixed lists and bundles compare element by element once an element has a value on both sides. An element without a value, on one side or on both, then makes them unequal. A dictionary that has never ticked compares as an empty one.
+    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections. Fixed lists and bundles compare element by element once an element has a value on both sides. An element without a value, on one side or on both, then makes them unequal. Two dictionaries are equal when they have the same keys and the elements under each key compare equal by these rules; elements with nothing to compare are unequal. A dictionary that has never ticked compares as an empty one.
 
     Parameters
     ~~~~~~~~~~
@@ -2276,7 +2276,7 @@ from_data_frame_batches: _from_data_frame_batches_Operator
 class _from_json_Operator(_Protocol):
     """Parse JSON text directly into an explicitly selected time-series schema. Each parsed value is applied as that tick's delta, so collection removals and structural updates follow the target type's normal delta semantics.
 
-    Being a delta, an absent member is UNCHANGED rather than removed: a bare ``[..]`` for a ``TSS`` adds its members, and removal needs the explicit ``{"added": [..], "removed": [..]}`` form. A ``null`` element of a ``TSL`` array means that element does not tick. A growing list takes its length from the array. Both kinds accept a delta object with a ``modified`` index map and ``removed`` indices. Supply ``size_modified`` to resize a growing list. A message that would grow such a list beyond ``json_list_size_limit`` (1,000,000 elements unless set) by a length or an index is refused. A window recording publishes only at its recorded rows. Versioned events retain sample timestamps. Historical held arrays use the row time, and untagged scalar arrivals prune the window when the next arrival is read.
+    Being a delta, an absent member is UNCHANGED rather than removed: a bare ``[..]`` for a ``TSS`` adds its members, and removal needs the explicit ``{"added": [..], "removed": [..]}`` form, which refuses any other name. A ``null`` element of a ``TSL`` array means that element does not tick. A growing list takes its length from the array. Both kinds accept a delta object with a ``modified`` index map and ``removed`` indices. Supply ``size_modified`` to resize a growing list. A message that would grow such a list beyond ``json_list_size_limit`` (1,000,000 elements unless set) by a length or an index is refused. A window recording publishes only at its recorded rows. Versioned events retain sample timestamps. Historical held arrays use the row time, and untagged scalar arrivals prune the window when the next arrival is read.
 
     Each field of a ``TSB`` is read as a delta of its own type. A field that is absent or ``null`` is unchanged, and an unknown field is skipped. ``null`` for a ``TS[Optional[T]]`` field is that field's unset value.
 

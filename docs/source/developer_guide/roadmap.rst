@@ -510,10 +510,18 @@ teardown remain graph lifecycle operations.
 
 The following deliberate restrictions replace advanced Python-first code:
 
-- SQL's batch adaptor preserves query/result behaviour but does not coalesce
-  requests in Python. Normal read/write/execute and catalogue routing work.
-- Delta scheduled maintenance and a second Python batching buffer are omitted;
-  TSD history publication consumes the native per-cycle table delta directly.
+- SQL's batch adaptor shares one query between the requests of a batch period
+  that differ only in the columns named in ``filters``, and gives each request
+  its own rows. A request that leaves a filter out uses the scope's default,
+  adjusted as a given value is; with no default it gets no query, and the
+  missing value is logged. A changed scope renders the query again.
+- The data catalogue routes a request by dataset and store class, the pair
+  ``DataCatalogue.add_entry`` keeps unique.
+- Delta scheduled maintenance is omitted. TSD history publication holds the
+  native per-cycle table deltas until ``max_rows`` or ``flush_period``. Rows
+  still held when the graph stops are written then by
+  ``publish_tsd_to_delta_table``; ``tsd_to_frame_batched`` cannot tick at stop
+  and logs how many it dropped.
 - Perspective read-only and editable tables, typed edit feedback, empty-row
   creation, multi-client reduction, and the Perspective websocket endpoint
   work. Perspective 2.10's legacy manager API is intentionally not restored;

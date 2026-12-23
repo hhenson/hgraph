@@ -17,7 +17,8 @@
 #include <vector>
 
 /**
- * ``eq_`` / ``ne_`` over bundles.
+ * ``eq_`` / ``ne_`` over bundles, and ``eq_`` over dictionaries, whose elements
+ * compare by the same rule (hgraph#2489).
  *
  * One node compares the two bundles member by member. It is not a graph of one
  * ``eq_`` per field on purpose (hgraph#2553): binding the bundle whole is what
@@ -37,13 +38,14 @@ namespace hgraph::stdlib::tsb_equality_detail
         enum class Kind
         {
             Members,     ///< a bundle or fixed list: every member pair
-            Dictionary,
+            Dictionary,  ///< the keys, and the pair of elements under each key
             Float,       ///< within the tolerance of ``eq_`` over floats
             Json,
             Value,       ///< the whole value
         };
 
-        Kind                  kind{Kind::Value};
+        Kind kind{Kind::Value};
+        /// One plan per member, or the one plan of a dictionary's elements.
         std::vector<PairPlan> members{};
     };
 
@@ -92,13 +94,36 @@ namespace hgraph::stdlib::tsb_equality_detail
                 plan.kind = PairPlan::Kind::Members;
                 plan.members.assign(schema.fixed_size(), make_plan(*schema.element_ts()));
                 return plan;
-            case TSTypeKind::TSD: plan.kind = PairPlan::Kind::Dictionary; return plan;
+            case TSTypeKind::TSD:
+                plan.kind = PairPlan::Kind::Dictionary;
+                plan.members.push_back(make_plan(*schema.element_ts()));
+                return plan;
             case TSTypeKind::TS:
                 if (schema.value_schema == scalar_descriptor<Float>::value_meta()) { plan.kind = PairPlan::Kind::Float; }
                 else if (json_tree::is_json_ts(&schema)) { plan.kind = PairPlan::Kind::Json; }
                 return plan;
             default: return plan;
         }
+    }
+
+    [[nodiscard]] inline std::optional<bool> compare(const PairPlan &plan, const TSInputView &lhs,
+                                                     const TSInputView &rhs);
+
+    /** Whether two dictionaries have the same keys and equal elements under
+        each. A pair of elements without an answer is a difference, as released
+        hgraph's ``default(eq_(l, r), False)`` per key makes it (hgraph#2489).
+        Linear in the size of the dictionary. */
+    [[nodiscard]] inline bool dictionaries_equal(const PairPlan &element, const TSDInputView &lhs,
+                                                 const TSDInputView &rhs)
+    {
+        if (lhs.size() != rhs.size()) { return false; }
+        for (const auto [key, lhs_child] : lhs.items())
+        {
+            const auto slot = rhs.find_slot(key);
+            if (slot == TS_DATA_NO_CHILD_ID) { return false; }
+            if (!compare(element, lhs_child, rhs.at_slot(slot)).value_or(false)) { return false; }
+        }
+        return true;
     }
 
     /** The answer for one pair, empty when it has none: a side is unbound or
@@ -129,7 +154,7 @@ namespace hgraph::stdlib::tsb_equality_detail
             }
             case PairPlan::Kind::Dictionary:
                 if (!left && !right) { return true; }
-                return collection_impl_detail::tsd_equal(lhs.as_dict(), rhs.as_dict());
+                return dictionaries_equal(plan.members.front(), lhs.as_dict(), rhs.as_dict());
             case PairPlan::Kind::Float:
             {
                 if (!left || !right) { return std::nullopt; }
@@ -202,6 +227,34 @@ namespace hgraph::stdlib::tsb_equality_detail
                 return;
             }
             if (const auto equal = compare(plan.get(), left, right)) { out.set(*equal); }
+        }
+    };
+
+    /**
+     * ``eq_`` over two TSDs. There is no result until one of them has ticked,
+     * possibly to empty; one that never ticked then compares as an empty one.
+     */
+    struct eq_tsd
+    {
+        static constexpr auto name = "eq_tsd";
+        static constexpr bool schedule_on_start = true;
+
+        // As for eq_tsb: ``start`` makes the plan again.
+        static const NodeCheckpointOps &checkpoint_ops() noexcept { return eq_tsb::checkpoint_ops(); }
+
+        static void start(In<"lhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> lhs,
+                          State<PairPlan> plan)
+        {
+            const TSDInputView &left = lhs;
+            plan.set(make_plan(*left.schema()));
+        }
+
+        static void eval(In<"lhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> lhs,
+                         In<"rhs", TSD<ScalarVar<"K">, TsVar<"V">>, InputValidity::Unchecked> rhs,
+                         State<PairPlan> plan, Out<TS<Bool>> out)
+        {
+            if (!lhs.valid() && !rhs.valid()) { return; }
+            out.set(dictionaries_equal(plan.get().members.front(), lhs, rhs));
         }
     };
 

@@ -268,6 +268,38 @@ def test_tsd_delta_publisher_uses_the_native_table_codec(tmp_path):
     ]
 
 
+@pytest.mark.integration
+def test_tsd_delta_publisher_writes_the_waiting_rows_at_stop(tmp_path):
+    from deltalake import DeltaTable
+
+    @hg.push_queue(hg.TSD[int, hg.TS[_Row]])
+    def rows(sender):
+        sender({1: _Row("a", 1), 2: _Row("b", 2)})
+
+    @hg.sink_node
+    def stop(tsd: hg.TSD[int, hg.TS[_Row]], engine: hg.EvaluationEngineApi = None):
+        engine.request_engine_stop()
+
+    @hg.graph
+    def app():
+        hg.register_adaptor(f"{tmp_path}/", __import__(
+            "hgraph.adaptors.delta.delta_adaptor_raw", fromlist=["delta_write_adaptor_raw_impl"]
+        ).delta_write_adaptor_raw_impl)
+        source = rows()
+        publish_tsd_to_delta_table("history", source, max_rows=100)
+        stop(source)
+
+    with hg.GlobalContext(hg.GlobalState()):
+        environment = DataEnvironment()
+        environment.add_entry(DataEnvironmentEntry(
+            "table_history_path", f"{tmp_path}/"))
+        with environment:
+            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME, end_time=_end_time())
+
+    frame = DeltaTable(str(tmp_path / "history")).to_pyarrow_table()
+    assert sorted(frame["key"].to_pylist()) == [1, 2]
+
+
 def _expected_tsd_batch(rows, as_of):
     return pa.Table.from_pylist([
         {
@@ -480,3 +512,101 @@ def test_delta_read_client_can_leave_before_its_first_reply(monkeypatch, reply_f
 
     assert errors == []
     assert stored["count"] == 2  # "fast" and "last"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("kind", ["read", "query"])
+def test_delta_reply_timestamps_are_naive_utc(tmp_path, monkeypatch, kind):
+    from deltalake import write_deltalake
+    from hgraph.adaptors.delta import delta_adaptor_raw
+
+    utc = datetime(2030, 1, 2, 12, tzinfo=timezone.utc)
+
+    class _Clock(datetime):
+        """A host five hours behind UTC, at a fixed instant."""
+
+        @classmethod
+        def now(cls, tz=None):
+            if tz is not None:
+                return utc.astimezone(tz)
+            return utc.replace(tzinfo=None) - timedelta(hours=5)
+
+    monkeypatch.setattr(delta_adaptor_raw, "datetime", _Clock)
+    write_deltalake(str(tmp_path / "rows"), pa.table({"value": [1]}))
+    path = f"{tmp_path}/"
+    stream_type = hg.TSB[hg.stream.Stream[hg.stream.Data[hg.Frame]]]
+    stamps = []
+
+    @hg.sink_node
+    def capture(response: stream_type, engine: hg.EvaluationEngineApi = None):
+        if response.status.value is StreamStatus.OK:
+            stamps.append(response["timestamp"].value)
+            engine.request_engine_stop()
+
+    @hg.graph
+    def app():
+        hg.register_adaptor(
+            path, getattr(delta_adaptor_raw, f"delta_{kind}_adaptor_raw_impl"))
+        if kind == "read":
+            capture(delta_adaptor_raw.delta_read_adaptor_raw(path=path, table="rows"))
+        else:
+            capture(delta_adaptor_raw.delta_query_adaptor_raw(
+                path=path, tables=frozenset({"rows"}), query="select * from rows"))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME, end_time=_end_time())
+
+    assert stamps == [datetime(2030, 1, 2, 12)]
+
+
+def test_delta_writes_to_one_table_take_turns(monkeypatch):
+    from hgraph.adaptors.delta import delta_adaptor_raw
+
+    first_started, second_waits, release = (
+        threading.Event() for _ in range(3))
+    running, overlaps = [], []
+
+    def write(table_path, data, **_):
+        overlaps.append((table_path, list(running)))
+        running.append(table_path)
+        if not first_started.is_set():
+            first_started.set()
+            assert release.wait(30)
+        running.remove(table_path)
+
+    class _Lock:
+        """Tells the test that the second write has reached the lock."""
+
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def __enter__(self):
+            if first_started.is_set():
+                second_waits.set()
+            self._lock.acquire()
+
+        def __exit__(self, *_):
+            self._lock.release()
+
+    monkeypatch.setattr(delta_adaptor_raw, "Lock", _Lock)
+    monkeypatch.setattr(
+        delta_adaptor_raw, "_require_delta_lake", lambda: (None, None, write))
+
+    def write_rows(table):
+        delta_adaptor_raw._write_frame(
+            {}, table, DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE, (), (),
+            pa.table({"value": [1]}))
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(write_rows, "one")
+        assert first_started.wait(30)
+        # Another table does not wait.
+        write_rows("two")
+        second_waits.clear()
+        second = pool.submit(write_rows, "one")
+        assert second_waits.wait(30)
+        release.set()
+        first.result()
+        second.result()
+
+    assert overlaps == [("one", []), ("two", ["one"]), ("one", [])]

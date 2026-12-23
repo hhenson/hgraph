@@ -1,5 +1,7 @@
 """Convenience graphs for the REST protocol over the HTTP client adaptor."""
 
+from urllib.parse import quote
+
 from frozendict import frozendict
 
 from hgraph import (
@@ -7,6 +9,7 @@ from hgraph import (
     COMPOUND_SCALAR,
     TS,
     combine,
+    compute_node,
     convert,
     format_,
     graph,
@@ -31,6 +34,16 @@ from .http_server_adaptor import (
 )
 
 
+@compute_node
+def _item_url(base_url: TS[str], id_: TS[str]) -> TS[str]:
+    """The URL of one item, with the id as a single path segment."""
+    segment = quote(id_.value, safe="")
+    if segment in (".", ".."):
+        # The client resolves dot segments, which would address the parent.
+        segment = segment.replace(".", "%2E")
+    return f"{base_url.value}/{segment}"
+
+
 @graph
 def rest_list(base_url: TS[str]) -> TS[RestListResponse]:
     """List the IDs exposed by a REST handler."""
@@ -48,9 +61,7 @@ def rest_read(
     value_type: type[COMPOUND_SCALAR] = AUTO_RESOLVE,
 ) -> TS[RestReadResponse[COMPOUND_SCALAR]]:
     """Read one typed value by ID."""
-    request = combine[TS[HttpGetRequest]](
-        url=format_("{}/{}", base_url, id_)
-    )
+    request = combine[TS[HttpGetRequest]](url=_item_url(base_url, id_))
     log_("Sending {}", request)
     response = convert[TS[RestReadResponse[value_type]]](
         http_client_adaptor(request)
@@ -93,7 +104,7 @@ def rest_update(
 ) -> TS[RestUpdateResponse[COMPOUND_SCALAR]]:
     """Update one typed value by ID."""
     request = combine[TS[HttpPutRequest]](
-        url=format_("{}/{}", base_url, id_),
+        url=_item_url(base_url, id_),
         url_parsed_args=convert[TS[tuple[str, ...]]](id_),
         headers=frozendict({"Content-Type": "application/json"}),
         body=to_json(value),
@@ -113,7 +124,7 @@ def rest_delete(
 ) -> TS[RestDeleteResponse]:
     """Delete one value by ID."""
     request = combine[TS[HttpDeleteRequest]](
-        url=format_("{}/{}", base_url, id_),
+        url=_item_url(base_url, id_),
         url_parsed_args=convert[TS[tuple[str, ...]]](id_),
     )
     log_("Sending {}", request)

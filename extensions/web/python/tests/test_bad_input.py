@@ -171,8 +171,9 @@ def _open_websocket(port, target):
     )
     stream = connection.makefile("rb")
     assert b" 101 " in stream.readline()
-    while stream.readline() != b"\r\n":
-        pass
+    while (line := stream.readline()) != b"\r\n":
+        if not line:
+            raise ConnectionError("the peer closed during the WebSocket handshake")
     return connection, stream
 
 
@@ -508,3 +509,18 @@ def test_a_decoder_outside_an_endpoint_uses_the_path_it_is_given():
                 for body in (b"x", GOOD)]
 
     assert _run(serve, "site", client) == [(400, b"invalid JSON body"), (200, GOOD)]
+
+
+def test_a_peer_that_closes_during_the_websocket_handshake_is_reported():
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def answer():
+            peer, _ = server.accept()
+            with peer:
+                peer.recv(65536)
+                peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\n")
+
+        thread = threading.Thread(target=answer)
+        thread.start()
+        with pytest.raises(ConnectionError):
+            _open_websocket(server.getsockname()[1], b"/chat")
+        thread.join()

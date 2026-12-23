@@ -462,15 +462,21 @@ def convert_to_rest_list_response(
     return RestListResponse(status=status, ids=tuple(ids))
 
 
-def _extract_id_value_rest_response(tp, data_type, value):
+def _extract_id_value_rest_response(tp, data_type, value, *, complete=False):
     status, reason, failed = _process_response_error(value)
     if failed or status is RestResultEnum.NO_CONTENT:
         return tp(status=status, reason=reason)
     try:
-        payload = from_json_builder(RestIdValueReqResp[data_type])(
-            json.loads(value.body)
-        )
+        body = json.loads(value.body)
+        # from_json would read a string as JSON text once more.
+        if not isinstance(body, dict):
+            return _invalid_body(tp)
+        payload = from_json_builder(RestIdValueReqResp[data_type])(body)
     except _BODY_ERRORS:
+        return _invalid_body(tp)
+    # A missing field is None. A read has nothing to report without its value;
+    # a create or an update succeeded whatever the server says of it.
+    if complete and (payload.id is None or payload.value is None):
         return _invalid_body(tp)
     return tp(status=status, id=payload.id, value=payload.value)
 
@@ -485,6 +491,7 @@ def convert_to_rest_read_response(
         RestReadResponse[_cs_tp],
         _cs_tp,
         ts.value,
+        complete=True,
     )
 
 

@@ -98,6 +98,92 @@ def test_catalogue_subscribe_routes_matching_source():
     assert responses[0][2].equals(_ROUTED_FRAME)
 
 
+@dataclass(frozen=True)
+class _SourceA(DataSource):
+    table: str
+
+
+@dataclass(frozen=True)
+class _SourceB(DataSource):
+    table: str
+
+
+@dataclass(frozen=True)
+class _SubSourceA(_SourceA):
+    """Has no subscriber of its own, so ``_SourceA``'s serves it."""
+
+
+def _routing_subscriber(source_type, routed):
+    """Record ``(handler, entry the handler was given, source it received)``."""
+
+    @hg.compute_node
+    def answer(ds: hg.TS[source_type], entry_table: str) -> hg.TS[hg.Frame[_Row]]:
+        routed.append((source_type.__name__, entry_table, ds.value.table))
+        return _ROUTED_FRAME
+
+    @subscriber_impl_from_graph
+    def from_graph(
+        dce: DataCatalogueEntry, ds: hg.TS[source_type],
+        options: hg.TS[dict[str, object]], request_id: hg.TS[int],
+        _schema: type[hg.SCHEMA] = hg.AUTO_RESOLVE,
+    ):
+        hg.null_sink(request_id)
+
+    @subscriber_impl_to_graph
+    def to_graph(
+        dce: DataCatalogueEntry, ds: hg.TS[source_type],
+        options: hg.TS[dict[str, object]], request_id: hg.TS[int],
+        _schema: type[hg.SCHEMA] = hg.AUTO_RESOLVE,
+    ) -> hg.TSB[hg.stream.Stream[hg.stream.Data[hg.Frame[hg.SCHEMA]]]]:
+        return hg.combine[
+            hg.TSB[hg.stream.Stream[hg.stream.Data[hg.Frame[_schema]]]]
+        ](
+            status=StreamStatus.OK,
+            status_msg="",
+            values=answer(ds, dce.store.table),
+            timestamp=hg.MIN_DT,
+        )
+
+
+_ROUTED = []
+_routing_subscriber(_SourceA, _ROUTED)
+_routing_subscriber(_SourceB, _ROUTED)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("sources, handlers", [
+    ((_SourceA, _SourceB), ("_SourceA", "_SourceB")),
+    ((_SourceA, _SubSourceA), ("_SourceA", "_SourceA")),
+], ids=["two_types", "subclass"])
+def test_subscribe_uses_the_source_its_options_select(
+    monkeypatch, sources, handlers, reverse,
+):
+    # The catalogue hands entries out as a set: fix the order they are wired in.
+    entries_for = DataCatalogue.get_entries_for_store_type
+    monkeypatch.setattr(
+        DataCatalogue, "get_entries_for_store_type",
+        lambda self, schema, store_type: sorted(
+            entries_for(self, schema, store_type),
+            key=lambda entry: entry.store.table, reverse=reverse))
+    _ROUTED.clear()
+
+    @hg.graph
+    def app(options: hg.TS[object]):
+        hg.register_adaptor("data-catalogue", subscribe_adaptor_impl)
+        hg.null_sink(subscribe[_Row]("rows", options))
+
+    with hg.GlobalContext(hg.GlobalState()), DataCatalogue() as catalogue:
+        for name, source_type in zip("ab", sources):
+            catalogue.add_entry(DataCatalogueEntry[source_type](
+                _Row, "rows", frozendict({name: StringScope()}),
+                source_type(source_path="memory", table=name)))
+        # One client moves from the first source to the second and back.
+        hg.eval_node(app, [{"a": "x"}, None, {"b": "x"}, None, {"a": "x"}])
+
+    assert _ROUTED == [
+        (handlers[0], "a", "a"), (handlers[1], "b", "b"), (handlers[0], "a", "a")]
+
+
 def test_subscribe_packs_heterogeneous_live_options():
     from hgraph.adaptors.data_catalogue.subscribe import _options_port
 
