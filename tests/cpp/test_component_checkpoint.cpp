@@ -399,6 +399,43 @@ namespace
             return stdlib::component<SetStrategy<Operator>>(w, "strategy", lhs, rhs);
         }
     };
+
+    // One field of each kind an equality compares by its own rule.
+    using ComparedBundle = TSB<"checkpoint_compared_bundle", Field<"price", TS<Float>>, Field<"size", TS<Int>>>;
+    using ComparedBook   = TSB<"checkpoint_compared_book", Field<"size", TS<Int>>, Field<"levels", TSD<Str, TS<Int>>>>;
+    template <typename Operator, typename S>
+    struct CompareStrategy
+    {
+        static Port<TS<Bool>> compose(Wiring &w, NamedPort<"lhs", S> lhs, NamedPort<"rhs", S> rhs)
+        {
+            return wire<Operator>(w, lhs, rhs).template as<TS<Bool>>();
+        }
+    };
+    template <typename Operator, typename S>
+    struct CompareComponent
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<S> lhs, Port<S> rhs)
+        {
+            return stdlib::component<CompareStrategy<Operator, S>>(w, "strategy", lhs, rhs);
+        }
+    };
+    using KeyedBundles = TSD<Str, ComparedBundle>;
+    struct MappedEquality
+    {
+        static Port<TSD<Str, TS<Bool>>> compose(Wiring &w, NamedPort<"lhs", KeyedBundles> lhs,
+                                                NamedPort<"rhs", KeyedBundles> rhs)
+        {
+            return wire<stdlib::map_>(w, fn<CompareStrategy<stdlib::eq_, ComparedBundle>>(), lhs, rhs)
+                .as<TSD<Str, TS<Bool>>>();
+        }
+    };
+    struct MappedEqualityComponent
+    {
+        static Port<TSD<Str, TS<Bool>>> compose(Wiring &w, Port<KeyedBundles> lhs, Port<KeyedBundles> rhs)
+        {
+            return stdlib::component<MappedEquality>(w, "strategy", lhs, rhs);
+        }
+    };
 }  // namespace
 
 TEST_CASE("component checkpoint restores unpartition's partition ownership", "[checkpoint][component]")
@@ -453,6 +490,87 @@ TEST_CASE("component checkpoint restores the set operators", "[checkpoint][compo
     check(std::type_identity<stdlib::difference_>{}, set({1}), values<Value>(set({}, {1}), set({4}), none));
     check(std::type_identity<stdlib::symmetric_difference_>{}, set({1, 3}),
           values<Value>(set({}, {1}), set({2, 4}), set({}, {2})));
+}
+
+// How two bundles compare is planned at start and is not in the image
+// (hgraph#2568). After the restore only ``price`` ticks, by less than the
+// tolerance of a float: equal under the plan, different as whole values.
+TEST_CASE("component checkpoint restores eq_ and ne_ over bundles", "[checkpoint][component]")
+{
+    stdlib::register_standard_operators();
+    const auto check = [&]<typename Operator>(std::type_identity<Operator>, Bool equal) {
+        GlobalContext context;
+        std::optional<ComponentCheckpoint> completed;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "strategy", .load = [&] { return completed; },
+            .commit = [&](const auto &image) { completed = image; }});
+        using Compared = CompareComponent<Operator, ComparedBundle>;
+        CHECK_OUTPUT(eval_node_with_options<Compared>(interval(0, 1), values<Value>(tsb_delta<ComparedBundle>(1.0, 5)),
+                                                      values<Value>(tsb_delta<ComparedBundle>(1.0, 5))),
+                     values<Bool>(equal));
+        REQUIRE(completed);
+        CHECK_OUTPUT(eval_node_with_options<Compared>(
+                         interval(1, 4),
+                         values<Value>(tsb_delta<ComparedBundle>(1.0 + 1e-12, std::nullopt), none,
+                                       tsb_delta<ComparedBundle>(std::nullopt, 6)),
+                         values<Value>(none, tsb_delta<ComparedBundle>(std::nullopt, 6), none)),
+                     values<Bool>(equal, !equal, equal));
+    };
+    check(std::type_identity<stdlib::eq_>{}, true);
+    check(std::type_identity<stdlib::ne_>{}, false);
+}
+
+// A dictionary compares by its own rule, which the restored plan must keep.
+TEST_CASE("component checkpoint restores eq_ over bundles that hold a dictionary", "[checkpoint][component]")
+{
+    using namespace std::string_literals;
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> completed;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy", .load = [&] { return completed; },
+        .commit = [&](const auto &image) { completed = image; }});
+    const auto levels = [](Int value) { return dict_delta<Str, TS<Int>>({{"a"s, value}}); };
+    using Compared = CompareComponent<stdlib::eq_, ComparedBook>;
+    CHECK_OUTPUT(eval_node_with_options<Compared>(interval(0, 1), values<Value>(tsb_delta<ComparedBook>(5, levels(1))),
+                                                  values<Value>(tsb_delta<ComparedBook>(5, levels(1)))),
+                 values<Bool>(true));
+    REQUIRE(completed);
+    CHECK_OUTPUT(eval_node_with_options<Compared>(
+                     interval(1, 4),
+                     values<Value>(none, tsb_delta<ComparedBook>(std::nullopt, levels(2)), none),
+                     values<Value>(none, none, tsb_delta<ComparedBook>(std::nullopt, levels(2)))),
+                 values<Bool>(none, false, true));
+}
+
+TEST_CASE("component checkpoint restores eq_ over bundles inside map_", "[checkpoint][component][map]")
+{
+    using namespace std::string_literals;
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> completed;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy", .load = [&] { return completed; },
+        .commit = [&](const auto &image) { completed = image; }});
+    using Items        = std::initializer_list<std::pair<Str, Value>>;
+    const auto bundles = [](Items items) { return dict_delta<Str, ComparedBundle>(items); };
+    CHECK_OUTPUT(eval_node_with_options<MappedEqualityComponent>(
+                     interval(0, 1),
+                     values<Value>(bundles({{"x"s, tsb_delta<ComparedBundle>(1.0, 5)},
+                                            {"y"s, tsb_delta<ComparedBundle>(1.0, 5)}})),
+                     values<Value>(bundles({{"x"s, tsb_delta<ComparedBundle>(1.0, 5)},
+                                            {"y"s, tsb_delta<ComparedBundle>(1.0, 6)}}))),
+                 values<Value>(dict_delta<Str, TS<Bool>>({{"x"s, true}, {"y"s, false}})));
+    REQUIRE(completed);
+    // Resumed: both restored children compare by member, and a new one starts.
+    CHECK_OUTPUT(eval_node_with_options<MappedEqualityComponent>(
+                     interval(1, 3),
+                     values<Value>(bundles({{"x"s, tsb_delta<ComparedBundle>(1.0 + 1e-12, std::nullopt)}}),
+                                   bundles({{"y"s, tsb_delta<ComparedBundle>(std::nullopt, 6)},
+                                            {"z"s, tsb_delta<ComparedBundle>(2.0, 7)}})),
+                     values<Value>(none, bundles({{"z"s, tsb_delta<ComparedBundle>(2.0, 7)}}))),
+                 values<Value>(dict_delta<Str, TS<Bool>>({{"x"s, true}}),
+                               dict_delta<Str, TS<Bool>>({{"y"s, true}, {"z"s, true}})));
 }
 
 TEST_CASE("component checkpoint preserves until_true passivation across completed days", "[checkpoint][component]")

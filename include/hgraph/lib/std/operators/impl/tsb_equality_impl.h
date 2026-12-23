@@ -101,20 +101,6 @@ namespace hgraph::stdlib::tsb_equality_detail
         }
     }
 
-    /** Whether a comparison of ``schema`` has an answer before anything ticks:
-        a dictionary that has never ticked compares as an empty one. */
-    [[nodiscard]] inline bool answers_at_start(const TSValueTypeMetaData &schema) noexcept
-    {
-        if (schema.kind == TSTypeKind::TSD) { return true; }
-        if (is_fixed_list(schema)) { return schema.fixed_size() > 0 && answers_at_start(*schema.element_ts()); }
-        if (schema.kind != TSTypeKind::TSB || !compares_by_member(schema)) { return false; }
-        for (std::size_t index = 0; index < schema.field_count(); ++index)
-        {
-            if (answers_at_start(*schema.fields()[index].type)) { return true; }
-        }
-        return false;
-    }
-
     /** The answer for one pair, empty when it has none: a side is unbound or
         has no value, or no member pair has both sides. Once one member pair has
         an answer, a pair without one, on one side or on both, is a difference
@@ -181,21 +167,23 @@ namespace hgraph::stdlib::tsb_equality_detail
 
     /**
      * ``eq_`` over two TSBs. Bundles of different schemas are never equal.
-     * Each evaluation reads every member until a difference is found, so it is
-     * linear in the size of the bundle. ``AtStart`` evaluates once at start as
-     * well, for the bundles that have an answer before anything ticks.
+     * There is no result while either operand has no value: one behind an empty
+     * reference, or one that never ticked, dictionary fields or not
+     * (hgraph#2565). Each evaluation reads every member until a difference is
+     * found, so it is linear in the size of the bundle.
      */
-    template <bool AtStart>
     struct eq_tsb
     {
-        static constexpr auto name              = AtStart ? "eq_tsb_with_dictionary" : "eq_tsb";
-        static constexpr bool schedule_on_start = AtStart;
+        static constexpr auto name = "eq_tsb";
 
-        static bool requires_(const ResolutionMap &, OperatorCallContext context)
+        static bool requires_(const ResolutionMap &, OperatorCallContext context) { return compares_bundles(context); }
+
+        // The plan is derived: ``start`` makes it from the schema again, so a
+        // checkpoint has nothing to save for this node (hgraph#2568).
+        static const NodeCheckpointOps &checkpoint_ops() noexcept
         {
-            if (!compares_bundles(context)) { return false; }
-            const TSValueTypeMetaData *lhs = time_series_schema_at(context, 0);
-            return (lhs == time_series_schema_at(context, 1) && answers_at_start(*lhs)) == AtStart;
+            static const NodeCheckpointOps ops{.supported = true};
+            return ops;
         }
 
         static void start(In<"lhs", TsVar<"L">, InputValidity::Unchecked> lhs, State<PairPlan> plan)
@@ -204,14 +192,13 @@ namespace hgraph::stdlib::tsb_equality_detail
             plan.set(make_plan(*left.schema()));
         }
 
-        static void eval(In<"lhs", TsVar<"L">, InputValidity::Unchecked> lhs,
-                         In<"rhs", TsVar<"R">, InputValidity::Unchecked> rhs, State<PairPlan> plan, Out<TS<Bool>> out)
+        static void eval(In<"lhs", TsVar<"L">> lhs, In<"rhs", TsVar<"R">> rhs, State<PairPlan> plan, Out<TS<Bool>> out)
         {
             const TSInputView &left  = lhs;
             const TSInputView &right = rhs;
             if (left.schema() != right.schema())
             {
-                if (left.valid() && right.valid()) { out.set(false); }
+                out.set(false);
                 return;
             }
             if (const auto equal = compare(plan.get(), left, right)) { out.set(*equal); }

@@ -1094,14 +1094,27 @@ original zone annotation for diagnostics.
 
 The TZDB version is recorded once in the serialization envelope, frame schema
 metadata, recording manifest, or run metadata rather than repeated in every
-``ZonedDateTime`` payload.  Data from different provider versions must not be
-combined under one version marker without explicit reconciliation.
+``ZonedDateTime`` payload.  The marker states which release the writer used.  It
+does not decide whether a table is read.
 
-A reader refuses a table whose marker names another release than the active
-provider's.  The marker ``unknown`` names no release: the writer's provider
-could not tell which one it used, as hgraph 0.9.39 could not on Ubuntu.  Such a
-table reads, and each value's stored offset must still agree with the active
-provider.
+A reader accepts a table written under any release: older, newer or
+``unknown``, which hgraph 0.9.39 wrote on Ubuntu.  It checks each value instead.
+The value's zone must exist in the active provider, and its stored offset must
+be the active offset at its instant.  A value that passes has the instant, zone
+and local time it was written with, so a different release is not reported.
+
+A value whose offset has changed is an error, not a warning, because only the
+user knows whether the instant or the local time was meant.  For example,
+release 2026f keeps Cuba on ``-04:00`` in the winter of 2026, where earlier
+releases have ``-05:00``.  ``2026-12-01T09:00-05:00[America/Havana]``, written
+under 2026e, is 10:00 in Havana under 2026f and is refused.  The error names the
+instant, the zone, the stored and the active offset, and the active release.
+
+Joined tables keep the marker of the first one.  Each value is checked when it
+is read, whichever table it came from.
+
+A replay that computes new zoned times uses the active release.  A run that
+needs the rules of another release pins its zone data.
 
 Performance and memory goals
 ----------------------------
@@ -1253,7 +1266,7 @@ Zone tests
 ~~~~~~~~~~
 
 * A fake provider proves unique, ambiguous, nonexistent, unknown-zone, and
-  version-mismatch paths without relying on the host TZDB.
+  changed-offset paths without relying on the host TZDB.
 * Pinned integration vectors cover ordinary transitions, both sides of a fold,
   both edges of a gap, a 30-minute transition, a skipped civil day, historical
   second offsets, and TZDB links.
@@ -1343,11 +1356,11 @@ uses the pinned ``date/tz`` fallback.
 Conformance coverage includes portable layout checks, exhaustive
 small-domain range properties, physical arithmetic edges, wiring-level C++
 and Python parity, fake-provider resolution paths, pinned IANA transition
-vectors, RFC 9557 offset verification, TZDB-version mismatch rejection, and
-legacy/version-2 Arrow migration tests.  Release benchmarks enforce zero
-allocation for checked timeline arithmetic, binary range difference, and a
-warmed cached-zone projection, and record the initial timing baselines used
-for later regression thresholds.
+vectors, RFC 9557 offset verification, the offset check on tables written under
+another TZDB release, and legacy/version-2 Arrow migration tests.  Release
+benchmarks enforce zero allocation for checked timeline arithmetic, binary range
+difference, and a warmed cached-zone projection, and record the initial timing
+baselines used for later regression thresholds.
 
 References
 ----------

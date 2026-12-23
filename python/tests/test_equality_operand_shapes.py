@@ -446,3 +446,58 @@ def test_an_unbound_field_is_a_difference(kind, op, equal):
 
     results = eval_node(g, [{"p": value}, None], [None, {"p": value}], [1, None])
     assert results == [{"p": not equal}, {"p": equal}]
+
+
+#: Each kind with a dictionary somewhere, which compares as an empty one when it never ticked.
+OPERANDS = {
+    **ELEMENTS,
+    "only_dictionary": (TSB[ts_schema(d=TSD[int, TS[int]])], {"d": {1: 1}}),
+    "nested_dictionary": (
+        TSB[ts_schema(x=TSB[WithDictionary], b=TS[int])],
+        {"x": {"d": {1: 1}, "b": 2}, "b": 3},
+    ),
+    "list_of_dictionaries": (
+        TSB[ts_schema(x=TSL[TSD[int, TS[int]], Size[2]], b=TS[int])],
+        {"x": {0: {1: 1}, 1: {1: 1}}, "b": 3},
+    ),
+}
+
+
+@pytest.mark.parametrize(["op", "equal"], [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("kind", OPERANDS)
+@pytest.mark.parametrize("empty", ["left", "right", "both"])
+def test_an_operand_behind_an_empty_reference_has_no_result(kind, op, equal, empty):
+    """hgraph#2565, as in 0.9.39: no result while a reference is empty, also
+    when it becomes empty again and the other operand ticks."""
+    bundle, value = OPERANDS[kind]
+
+    @compute_node(valid=("keep",))
+    def forward(ts: REF[bundle], keep: TS[bool]) -> REF[bundle]:
+        return ts.value if keep.value else TimeSeriesReference.make()
+
+    @graph
+    def g(lhs: bundle, rhs: bundle, keep: TS[bool]) -> TS[bool]:
+        return op(
+            lhs if empty == "right" else forward(lhs, keep),
+            rhs if empty == "left" else forward(rhs, keep),
+        )
+
+    ticks = [value, None, None, value, None]
+    assert eval_node(g, ticks, ticks, [False, True, False, None, True]) == [None, equal, None, None, equal]
+
+
+@pytest.mark.parametrize(["op", "equal"], [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("kind", OPERANDS)
+def test_an_operand_that_never_ticked_has_no_result(kind, op, equal):
+    """As in 0.9.39: no result until both operands have a value (hgraph#2565)."""
+    bundle, value = OPERANDS[kind]
+
+    @graph
+    def g(lhs: bundle, rhs: bundle) -> TS[bool]:
+        return op(lhs, rhs)
+
+    assert not eval_node(g, [None, None], [None, None])
+    assert not eval_node(g, [value, value], [None, None])
+    assert not eval_node(g, [None, None], [value, value])
+    assert eval_node(g, [None, value], [value, None]) == [None, equal]
+    assert eval_node(g, [value, None], [None, value]) == [None, equal]
