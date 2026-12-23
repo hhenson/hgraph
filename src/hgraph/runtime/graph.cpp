@@ -1264,6 +1264,24 @@ void nested_schedule_node_impl(const void *context, const GraphView &graph,
   // graph back at the child's stale clock.
   const DateTime parent_time = parent_graph.evaluation_time();
   when = std::max(when, parent_time);
+
+  // A child that has run at ``when`` takes no second pass in that cycle: it
+  // has completed (cursor at 0), or it is paused and resumes at its cursor.
+  // The nodes it has passed are committed, so their notification is for the
+  // next cycle, as feedback is (mesh.rst, "pause / resume"). Recorded for now
+  // it would replace the child's later wake and then be discarded unserved
+  // (hgraph#2432).
+  const bool ran = state.started && !state.evaluating && !state.stopping && when == state.evaluation_time &&
+                   state.evaluation_cursor != invalid_cursor;
+  if (ran) {
+    if (state.evaluation_cursor != 0 && node_index >= state.evaluation_cursor) {
+      // Still ahead of the pause: the resumed pass finds the node due. The
+      // cached next wake holds only later times and must stay that way.
+      schedule_node_impl<NestedGraphRuntimeStorage>(context, graph, node_index, when);
+      return;
+    }
+    when += MIN_TD;
+  }
   schedule_node_impl<NestedGraphRuntimeStorage>(context, graph, node_index,
                                                 when);
 
@@ -1404,6 +1422,8 @@ void start_impl(const void *context, const GraphView &graph,
   state.evaluation_time = start_time;
   state.first_pass_from = 0;
   state.first_pass_deferred = false;
+  // Not run yet at this time, whatever an earlier incarnation left here.
+  state.evaluation_cursor = invalid_cursor;
   // Fresh ordinary-to-REF adaptations have a designation before start.
   // Sample its first input observation at activation, preserving every
   // producer timestamp and leaving already-REF sources alone.

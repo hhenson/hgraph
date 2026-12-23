@@ -847,6 +847,61 @@ struct MeshSetReplayG {
   }
 };
 
+// What instance 1 of a mesh sees, by cycle (from 1): its alarms, and, as
+// cycle * 100 + size, the mesh's key set each time a reader of it runs.
+struct LateKeyTrace {
+  static inline std::vector<Int> alarms{};
+  static inline std::vector<Int> sizes{};
+  static Int cycle(DateTime now) { return (now - MIN_ST) / MIN_TD + 1; }
+};
+
+struct LateKeyAlarm {
+  static constexpr auto name = "mesh_late_key_alarm";
+  static void eval(In<"key", TS<Int>> key, In<"link", TS<Int>> link, NodeScheduler scheduler, DateTime now) {
+    if (key.value() != 1) { return; }
+    if (scheduler.is_scheduled_now()) { LateKeyTrace::alarms.push_back(LateKeyTrace::cycle(now)); }
+    if (link.modified()) { scheduler.schedule(MIN_TD * 3); }
+  }
+};
+
+struct LateKeySize {
+  static constexpr auto name = "mesh_late_key_size";
+  static void eval(In<"key", TS<Int>> key, In<"keys", TSS<Int>> keys,
+                   In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, DateTime now) {
+    if (key.value() != 1) { return; }
+    LateKeyTrace::sizes.push_back(LateKeyTrace::cycle(now) * 100 + static_cast<Int>(keys.values().size()));
+  }
+};
+
+struct LateKeyNoneG {
+  static constexpr auto name = "mesh_late_key_none_g";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>) { return wire<stdlib::const_, TS<Int>>(w, Int{0}); }
+};
+
+struct LateKeyPeerG {
+  static constexpr auto name = "mesh_late_key_peer_g";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> link) { return stdlib::mesh_ref<TS<Int>>(w, link); }
+};
+
+// The key-set reader ranks before the peer reference, or after it.
+template <bool ReaderLast>
+struct LateKeyFn {
+  static constexpr auto name = ReaderLast ? "mesh_late_key_reader_last_fn" : "mesh_late_key_reader_first_fn";
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> link) {
+    using namespace hgraph::stdlib::syntax;
+    auto keys = stdlib::mesh_keys_ref<Int>(w, "late_key_mesh");
+    wire<LateKeyAlarm>(w, key, link);
+    // The two sums put the switch at a higher rank than a reader without ``after``.
+    auto to   = ((link + Int{0}).template as<TS<Int>>() + Int{0}).template as<TS<Int>>();
+    auto peer = wire<stdlib::switch_, TS<Int>>(
+                    w, to, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), to)
+                    .template as<TS<Int>>();
+    if constexpr (ReaderLast) { wire<LateKeySize>(w, key, keys, peer); }
+    else { wire<LateKeySize>(w, key, keys, link); }
+    return peer;
+  }
+};
+
 // Only ``keys`` are requested; every other link of the chain is created on
 // demand by the instance above it.
 struct TopDownChainG {
@@ -1381,6 +1436,42 @@ TEST_CASE("mesh_: named key-set access forwards the mesh output key set") {
           values<Value>(dict_delta<Str, TS<Str>>({{"a"s, "b"s}, {"b"s, "x"s}})),
           arg<"__name__">(Str{"named_mesh"}))),
       values<Value>(dict_delta<Str, TS<Bool>>({{"a"s, true}, {"b"s, false}})));
+}
+
+TEST_CASE("mesh_: a key created after an instance has run does not cost it an alarm", "[hgraph#2432]") {
+  using namespace hgraph;
+  using Cycles = std::vector<Int>;
+  stdlib::register_standard_operators();
+  const auto run = []<bool ReaderLast>(std::bool_constant<ReaderLast>, std::vector<std::optional<Value>> links) {
+    LateKeyTrace::alarms.clear();
+    LateKeyTrace::sizes.clear();
+    static_cast<void>(eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(
+        fn<LateKeyFn<ReaderLast>>(), links, arg<"__name__">(Str{"late_key_mesh"})));
+  };
+  const auto links = [](std::initializer_list<std::pair<Int, Int>> changes) {
+    return std::optional<Value>{dict_delta<Int, TS<Int>>(changes)};
+  };
+  constexpr std::bool_constant<false> reader_first{};
+  constexpr std::bool_constant<true>  reader_last{};
+
+  SECTION("the instance has finished, and ticks again later") {
+    // Cycle 7: 1 re-arms its alarm for 10 and finishes; then 2 creates 3.
+    run(reader_first, {none, links({{1, 0}, {2, 0}}), none, none, none, none, links({{1, 0}, {2, 3}}), none, none, none,
+                       none, none, none, links({{1, 0}})});
+    CHECK(LateKeyTrace::alarms == Cycles{5, 10, 17});
+    CHECK(LateKeyTrace::sizes == Cycles{202, 803});
+  }
+  SECTION("the instance is paused past the reader") {
+    // Cycle 7: 1 waits for 5, and 5 creates 6.
+    run(reader_first, {none, links({{1, 0}, {5, 0}}), none, none, none, none, links({{1, 5}, {5, 6}})});
+    CHECK(LateKeyTrace::alarms == Cycles{5, 10});
+    CHECK(LateKeyTrace::sizes == Cycles{202, 803});
+  }
+  SECTION("the instance is paused before the reader") {
+    run(reader_last, {none, links({{1, 0}, {5, 0}}), none, none, none, none, links({{1, 5}, {5, 6}})});
+    CHECK(LateKeyTrace::alarms == Cycles{5, 10});
+    CHECK(LateKeyTrace::sizes == Cycles{202, 703});
+  }
 }
 
 TEST_CASE("mesh_: explicit keys can drive a key-only function") {

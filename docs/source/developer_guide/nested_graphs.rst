@@ -379,6 +379,16 @@ graph.  This makes the newly sampled target visible in the current cycle and
 prevents a stale child clock from attempting to schedule the parent in the
 past.
 
+A child gets one pass in a cycle. A notification for now can still reach a node
+that this pass has already gone by: the child has completed, or it is paused and
+the node is behind its cursor. The notification is then recorded for the next
+cycle, as feedback is (:doc:`mesh`, "pause / resume"). Recorded for now, it would
+take the place of the child's later wake and be discarded with the parent's
+completed pass, and an alarm set for a later cycle would never fire
+(hgraph#2432). A node that is still ahead of the pause keeps its notification
+for now, because the resumed pass reaches it. That does not change the child's
+next wake, which holds later times only.
+
 Rejected explicitly at compilation, with a clear error:
 
 - error / recordable-state roots as the sub-graph output;
