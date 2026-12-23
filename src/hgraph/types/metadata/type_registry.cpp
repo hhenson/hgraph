@@ -275,54 +275,11 @@ namespace hgraph
             return meta == nullptr || meta->name().empty() ? std::string{"<unresolved>"} : std::string{meta->name()};
         }
 
-        // The names of the schemas built over other time series. Each takes the
-        // name to write for an element, so that ``released_name`` composes one
-        // exactly as the factories do.
-        [[nodiscard]] std::string tsd_label(const ValueTypeMetaData *key_type, std::string_view element)
-        {
-            std::string label{"TSD["};
-            label.append(value_label(key_type));
-            label.push_back(',');
-            label.append(element);
-            label.push_back(']');
-            return label;
-        }
-
-        [[nodiscard]] std::string tsl_label(std::string_view element, std::size_t fixed_size)
-        {
-            std::string label{"TSL["};
-            label.append(element);
-            if (fixed_size != unbounded_tsl_size)
-            {
-                label.push_back(',');
-                label.append(std::to_string(fixed_size));
-            }
-            label.push_back(']');
-            return label;
-        }
-
-        // ``field(index)`` is the name and the written type of one field.
-        template <typename Field>
-        [[nodiscard]] std::string un_named_tsb_label(std::size_t count, Field &&field)
-        {
-            std::string label{"TSB{"};
-            for (std::size_t index = 0; index < count; ++index)
-            {
-                if (index != 0) { label.append(", "); }
-                const auto &[name, type] = field(index);
-                label.append(name);
-                label.append(": ");
-                label.append(type);
-            }
-            label.push_back('}');
-            return label;
-        }
-
-        [[nodiscard]] std::string ts_unary_label(std::string_view family, std::string_view element)
+        [[nodiscard]] std::string ts_unary_label(std::string_view family, const TSValueTypeMetaData *element)
         {
             std::string label{family};
             label.push_back('[');
-            label.append(element);
+            label.append(ts_label(element));
             label.push_back(']');
             return label;
         }
@@ -809,27 +766,57 @@ namespace hgraph
     std::string TypeRegistry::released_name(std::string_view name) const
     {
         const std::lock_guard lock(mutex_);
-        const auto found = released_names_.find(std::string{name});
-        return found == released_names_.end() ? std::string{name} : found->second;
+        if (released_names_.empty()) { return std::string{name}; }
+        if (const auto found = released_names_.find(std::string{name}); found != released_names_.end())
+        {
+            return found->second;
+        }
+        // ``Family[a,b]`` or ``Family{f: a, g:b}``: the arguments are what the
+        // last bracket closes. The family can hold brackets of its own, as in
+        // ``results::[TS[int]]::Result``, which is why it is found from the end.
+        if (name.empty() || (name.back() != ']' && name.back() != '}')) { return std::string{name}; }
+        const bool   fields = name.back() == '}';
+        std::size_t  open = name.size();
+        std::int64_t depth = 0;
+        while (open-- > 0)
+        {
+            if (name[open] == ']' || name[open] == '}') { ++depth; }
+            else if ((name[open] == '[' || name[open] == '{') && --depth == 0) { break; }
+        }
+        if (depth != 0) { return std::string{name}; }
+
+        std::string composed{name.substr(0, open + 1)};
+        std::size_t start = open + 1;
+        bool        named = !fields;  // past the ``f:`` of a field
+        for (std::size_t index = start; index < name.size(); ++index)
+        {
+            const char c = name[index];
+            if (c == '[' || c == '{') { ++depth; continue; }
+            const bool last = index + 1 == name.size();
+            if ((c == ']' || c == '}') && !last) { --depth; continue; }
+            if (depth != 0) { continue; }
+            if (!named && c == ':')
+            {
+                if (name[index + 1] == ' ') { ++index; }
+                composed.append(name.substr(start, index + 1 - start));
+                start = index + 1;
+                named = true;
+            }
+            else if (last || c == ',')
+            {
+                composed.append(released_name(name.substr(start, index - start)));
+                composed.push_back(c);
+                start = index + 1;
+                named = !fields;
+            }
+        }
+        return composed;
     }
 
-    std::string TypeRegistry::released_name(const TSValueTypeMetaData *schema) const
+    void TypeRegistry::declare_composed_released_name(const std::string &name)
     {
-        const std::lock_guard lock(mutex_);
-        if (schema == nullptr) { return ts_label(schema); }
-        switch (schema->kind)
-        {
-            case TSTypeKind::REF: return ts_unary_label("REF", released_name(schema->referenced_ts()));
-            case TSTypeKind::TSD: return tsd_label(schema->key_type(), released_name(schema->element_ts()));
-            case TSTypeKind::TSL: return tsl_label(released_name(schema->element_ts()), schema->fixed_size());
-            case TSTypeKind::TSB:
-                if (schema->is_named_tsb()) { return released_name(schema->bundle_name()); }
-                return un_named_tsb_label(schema->field_count(), [&](std::size_t index) {
-                    const auto &field = schema->fields()[index];
-                    return std::pair<std::string_view, std::string>{field.name, released_name(field.type)};
-                });
-            default: return ts_label(schema);
-        }
+        if (released_names_.empty() || released_names_.contains(name)) { return; }
+        if (const std::string released = released_name(name); released != name) { declare_released_name(name, released); }
     }
 
     std::vector<std::string> TypeRegistry::names_released_as(std::string_view released) const
@@ -1000,6 +987,7 @@ namespace hgraph
             return;
         }
 
+        declare_composed_released_name(key);
         value_name_cache_.emplace(std::move(key), meta);
     }
 
@@ -1044,6 +1032,7 @@ namespace hgraph
             return;
         }
 
+        declare_composed_released_name(key);
         ts_name_cache_.emplace(std::move(key), meta);
     }
 
@@ -2476,9 +2465,14 @@ namespace hgraph
         const std::lock_guard lock(mutex_);
         const TSDictKey key{key_type, value_ts};
         const TSValueTypeMetaData &meta = tsd_cache_.intern(key, [&]() {
+            std::string label{"TSD["};
+            label.append(value_label(key_type));
+            label.push_back(',');
+            label.append(ts_label(value_ts));
+            label.push_back(']');
             TSValueTypeMetaData m(TSTypeKind::TSD,
                                   key_type && value_ts ? map(key_type, value_ts->value_schema) : nullptr,
-                                  store_name_interned(tsd_label(key_type, ts_label(value_ts))));
+                                  store_name_interned(label));
             m.set_tsd(key_type, value_ts);
             populate_ts_schemas(m);
             return m;
@@ -2491,13 +2485,21 @@ namespace hgraph
         const std::lock_guard lock(mutex_);
         const TSListKey key{element_ts, fixed_size};
         const TSValueTypeMetaData &meta = tsl_cache_.intern(key, [&]() {
+            std::string label{"TSL["};
+            label.append(ts_label(element_ts));
+            if (fixed_size != unbounded_tsl_size)
+            {
+                label.push_back(',');
+                label.append(std::to_string(fixed_size));
+            }
+            label.push_back(']');
             TSValueTypeMetaData m(TSTypeKind::TSL,
                                   element_ts && element_ts->value_schema
                                       ? (fixed_size == unbounded_tsl_size
                                              ? list(element_ts->value_schema)
                                              : fixed_list(element_ts->value_schema, fixed_size))
                                                                          : nullptr,
-                                  store_name_interned(tsl_label(ts_label(element_ts), fixed_size)));
+                                  store_name_interned(label));
             m.set_tsl(element_ts, fixed_size);
             populate_ts_schemas(m);
             return m;
@@ -2576,9 +2578,15 @@ namespace hgraph
             TSFieldMetaData *fields_ptr = stored_fields ? store_ts_fields(std::move(stored_fields)) : nullptr;
 
             // Un-named TSB: value-side bundle is the matching un-named Bundle.
-            const std::string label = un_named_tsb_label(fields.size(), [&](std::size_t index) {
-                return std::pair<std::string_view, std::string>{fields[index].first, ts_label(fields[index].second)};
-            });
+            std::string label{"TSB{"};
+            for (std::size_t index = 0; index < fields.size(); ++index)
+            {
+                if (index != 0) { label.append(", "); }
+                label.append(fields[index].first);
+                label.append(": ");
+                label.append(ts_label(fields[index].second));
+            }
+            label.push_back('}');
             TSValueTypeMetaData m(TSTypeKind::TSB, un_named_bundle(value_fields), store_name_interned(label));
             m.set_tsb(fields_ptr, fields.size(), nullptr, /*wrapped_un_named=*/nullptr);
             populate_ts_schemas(m);
@@ -2747,7 +2755,7 @@ namespace hgraph
                 time_series_reference_meta_ = register_scalar<TimeSeriesReference>("TimeSeriesReference");
             }
             TSValueTypeMetaData m(TSTypeKind::REF, time_series_reference_meta_,
-                                  store_name_interned(ts_unary_label("REF", ts_label(referenced_ts))));
+                                  store_name_interned(ts_unary_label("REF", referenced_ts)));
             m.set_ref(referenced_ts);
             populate_ts_schemas(m);
             return m;

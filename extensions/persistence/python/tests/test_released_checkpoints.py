@@ -154,6 +154,19 @@ def result_out(ts: RESULT) -> INT:
     return ts.out.value
 
 
+TABLES = hg.TS[hg.TableSchema]
+RESULT_TABLE = hg.table_schema(RESULT).value
+BOXES_TABLE = hg.table_schema(hg.TSD[int, BOX]).value
+
+
+def table_of_result(ts: INT) -> TABLES:
+    return RESULT_TABLE
+
+
+def table_of_results(ts: INT) -> TABLES:
+    return BOXES_TABLE
+
+
 def _node(function):
     function.__module__ = MODULE
     return hg.compute_node(function)
@@ -163,7 +176,8 @@ result, results, total, map_result, choice, when_true, chosen, is_odd = map(
     _node, (result, results, total, map_result, choice, when_true, chosen, is_odd))
 box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref = map(
     _node, (box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref))
-boxed_ref, boxed_true, result_out = map(_node, (boxed_ref, boxed_true, result_out))
+boxed_ref, boxed_true, result_out, table_of_result, table_of_results = map(
+    _node, (boxed_ref, boxed_true, result_out, table_of_result, table_of_results))
 
 
 def _zero():
@@ -209,6 +223,9 @@ CASES = {
     "box-of-bool-result": (INT, INT, lambda x: hg.merge(boxed_true(box_of_choice(x, is_odd(x))), x)),
     "box-of-bool-result-values": (
         INT, INT, lambda x: hg.merge(pass_through_node(box_of_choice(x, is_odd(x)))["item"]["true"], x)),
+    # A type held as a value is stored by its name only.
+    "table-of-result": (INT, TABLES, lambda x: table_of_result(x)),
+    "table-of-boxes-by-key": (INT, TABLES, lambda x: table_of_results(x)),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),

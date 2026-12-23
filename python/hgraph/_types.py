@@ -412,24 +412,18 @@ def _substitute_typevars(tp, substitutions):
         return tp
 
 
-def _compound_specialization_token(tp, *, released=False):
-    """The text of one type argument in the name of a specialization.
-
-    ``released`` writes every bundle in it under the name that earlier
-    releases used, which is the name checkpoints hold.
-    """
+def _compound_specialization_token(tp):
     import typing
 
     if isinstance(tp, _TsExpr):
-        tp = tp.handle
+        return repr(tp.handle)
     if isinstance(tp, _hgraph.TsType):
-        return tp.released_name if released else repr(tp)
+        return repr(tp)
     if isinstance(tp, _hgraph.ValueType):
         return tp.local_name or tp.name
     origin = typing.get_origin(tp)
     if origin is not None:
-        args = ",".join(
-            _compound_specialization_token(arg, released=released) for arg in typing.get_args(tp))
+        args = ",".join(_compound_specialization_token(arg) for arg in typing.get_args(tp))
         return f"{origin.__name__}[{args}]"
     return getattr(tp, "__name__", repr(tp))
 
@@ -3396,22 +3390,14 @@ class _TSBMeta(type):
             # otherwise ambiguous module/qualname boundary with ``::`` (not a
             # legal Python identifier component).
             name = f"python::tsb::{origin.__module__}::{qualname}"
-        released_name = origin.__dict__.get("__released_time_series_name__", "")
         if compound_meta is None and type_args:
-            generic_name = name
             name += "[" + ",".join(_compound_specialization_token(arg) for arg in type_args) + "]"
-            if not released_name:
-                # An argument that holds a renamed bundle renames this one.
-                released_name = generic_name + "[" + ",".join(
-                    _compound_specialization_token(arg, released=True) for arg in type_args) + "]"
-                if released_name == name:
-                    released_name = ""
         if compound_meta is None and origin.__dict__.get("__unnamed_time_series_schema__", False):
             # ts_schema(...) builds an unnamed schema: it is the structural
             # bundle, which matches any bundle with the same fields (WIR-15).
             native = _hgraph.un_named_tsb(fields)
         else:
-            native = _hgraph.tsb(name, fields, released_name)
+            native = _hgraph.tsb(name, fields, origin.__dict__.get("__released_time_series_name__", ""))
         expression = _TsExpr(native, f"TSB[{origin.__name__}]")
         _TSB_SCHEMA_CLASSES[expression.handle] = origin
         if compound_meta is not None:

@@ -131,16 +131,23 @@ keeps the signature it had (hgraph#2608):
 A signature and the schema table of an image also name every bundle. A bundle
 whose registered name changes declares the name earlier releases used
 (`TypeRegistry::declare_released_name`, in Python
-`__released_time_series_name__`). Descriptors write that name, and
-`SchemaTableReader` finds the bundle by it and by its descriptor. The reader of
-version 1 images does the same (`find_released_value`,
-`find_released_time_series`). The generic results `TryExceptResult`,
-`TryExceptTsdMapResult` and `BoolResult` declare one: their type arguments became
-part of the name with hgraph#2605.
+`__released_time_series_name__`). The generic results `TryExceptResult`,
+`TryExceptTsdMapResult` and `BoolResult` do so: their type arguments became part
+of the name with hgraph#2605.
 
-A generic bundle has the names of its type arguments in its own name, so a
-renamed argument renames it too. `TSB[...]` then declares its released name, made
-from those of its arguments (`TypeRegistry::released_name(schema)`).
+`TypeRegistry::released_name(name)` is the one place that maps a present name to
+the released one. It works on the text of a name, so it covers a renamed bundle
+as an argument of any other name, at any depth. A generic bundle has the names of
+its type arguments in its own name; the registry declares its released name when
+it registers the bundle. Everything that stores a name uses this mapping:
+
+- Descriptors write the released name, so signatures stay the same.
+- `SchemaTableReader` and the reader of version 1 images find a bundle by its
+  released name and its descriptor (`find_released_value`,
+  `find_released_time_series`).
+- A type held as a value, such as the `tp` of a `TableSchema`, is stored by name
+  only (`parse_type_value`). It resolves by its released name if one schema of the
+  process had that name, and is refused if several had it.
 
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.

@@ -1038,9 +1038,6 @@ namespace hgraph::python_bridge
         .def_prop_ro("is_ts_json", [](const PyTsType &self) {
             return stdlib::json_tree::is_json_ts(self.meta);
         })
-        .def_prop_ro("released_name", [](const PyTsType &self) {
-            return TypeRegistry::instance().released_name(self.meta);
-        }, "The name of this schema as earlier releases composed it (hgraph#2608).")
         .def("__repr__", [](const PyTsType &self) {
             return self.meta != nullptr && !self.meta->name().empty() ? std::string{self.meta->name()}
                                                                       : std::string{"<ts?>"};
