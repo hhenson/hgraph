@@ -29,6 +29,10 @@ namespace hgraph::stdlib
         static constexpr auto name = "pass_through_node";
         static constexpr bool replays_output_events = true;
 
+        // The validity that checkpoints sign (component_recovery_plan.md,
+        // hgraph#2608). ``eval`` applies its own.
+        using signature_args = std::tuple<In<"ts", TsVar<"S">>, Out<TsVar<"S">>>;
+
         static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Out<TsVar<"S">> out)
         {
             if (!has_change_to_forward(ts.base())) { return; }

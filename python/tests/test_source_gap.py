@@ -118,6 +118,18 @@ def test_a_dictionary_difference_empties_when_its_first_operand_goes():
     assert held(DICT, lambda x, y: x - y, _DICTS, [{2: 0}], DICT) == {0: {1: 1}, 2: {}, 4: {3: 3}}
 
 
+@pytest.mark.parametrize(("shape", "source", "first", "empty"), [
+    (SET, _SETS, {1, 2}, set()), (DICT, _DICTS, {1: 1, 2: 2}, {})], ids=["set", "dict"])
+@pytest.mark.parametrize(("quiet", "open_"), [(1, True), (2, False), (4, False)])
+def test_take_by_time_is_frozen_once_the_span_is_over(shape, source, first, empty, quiet, open_):
+    """The span ends without a tick, so the loss is the first thing the node sees after it (hgraph#2608)."""
+    series = [source[0]] + [None] * quiet + [{0: hg.REMOVE}, None, source[4]]
+
+    actual = held(shape, lambda x: hg.take(x, 2 * hg.MIN_TD), series)
+
+    assert actual == ({0: first, quiet + 1: empty} if open_ else {0: first})
+
+
 def test_a_dictionary_difference_still_waits_for_both_operands_once():
     @hg.graph
     def g(x: DICT, y: DICT) -> DICT:

@@ -2097,7 +2097,8 @@ namespace hgraph::stdlib
         void take_time_eval(TsSelector &ts, TimeDelta span,
                             RecordableState<TS<DateTime>> &opened, Forward &&forward)
         {
-            const DateTime now = ts.base().last_modified_time();
+            // A source that is gone has no time of its own (hgraph#2608).
+            const DateTime now = ts.valid() ? ts.base().last_modified_time() : ts.base().evaluation_time();
             if (!opened.valid()) { opened.set(now); }
             if (now - opened.value().template checked_as<DateTime>() > span)
             {
@@ -2134,6 +2135,11 @@ namespace hgraph::stdlib
     {
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "take_by_time_delta";
+
+        // The validity that checkpoints sign (component_recovery_plan.md,
+        // hgraph#2608). ``eval`` applies its own.
+        using signature_args = std::tuple<In<"ts", TsVar<"S">>, Scalar<"count", TimeDelta>,
+                                          RecordableState<TS<DateTime>>, Out<TsVar<"S">>>;
 
         static bool requires_(const ResolutionMap &, OperatorCallContext context)
         {
@@ -2180,6 +2186,10 @@ namespace hgraph::stdlib
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "take_delta";
 
+        // As for take_by_time_impl.
+        using signature_args = std::tuple<In<"ts", TsVar<"S">>, Scalar<"count", Int>,
+                                          RecordableState<TS<Int>>, Out<TsVar<"S">>>;
+
         static auto defaults() { return std::tuple{arg<"count">(Int{1})}; }
 
         static void start(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts,
@@ -2220,6 +2230,10 @@ namespace hgraph::stdlib
     {
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "drop_delta";
+
+        // As for take_by_time_impl.
+        using signature_args = std::tuple<In<"ts", TsVar<"S">>, Scalar<"count", Int>,
+                                          RecordableState<TS<Int>>, Out<TsVar<"S">>>;
 
         static auto defaults() { return std::tuple{arg<"count">(Int{1})}; }
 
@@ -2521,6 +2535,9 @@ namespace hgraph::stdlib
      */
     struct dedup_tss_impl
     {
+        // As for take_by_time_impl.
+        using signature_args = std::tuple<In<"ts", TSS<ScalarVar<"K">>>, Out<TSS<ScalarVar<"K">>>>;
+
         static void eval(In<"ts", TSS<ScalarVar<"K">>, InputValidity::Unchecked> ts,
                          Out<TSS<ScalarVar<"K">>> out)
         {
