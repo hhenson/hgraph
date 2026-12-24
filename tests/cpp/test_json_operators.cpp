@@ -233,6 +233,48 @@ namespace
         }
     };
 
+    using JsonQuote  = UnNamedTSB<Field<"bid", TS<Int>>>;
+    using JsonQuotes = TSD<Str, JsonQuote>;
+
+    struct CountValidQuotes
+    {
+        [[maybe_unused]] static constexpr auto name = "count_valid_quotes";
+
+        static void eval(In<"quotes", JsonQuotes> quotes, Out<TS<Int>> out)
+        {
+            Int count = 0;
+            auto dict  = quotes.base().as_dict();
+            for (auto &&[key, quote] : dict.items())
+            {
+                static_cast<void>(key);
+                if (quote.valid()) { ++count; }
+            }
+            out.set(count);
+        }
+    };
+
+    struct JsonValidQuotesGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "json_valid_quotes_graph";
+
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Str>> ts)
+        {
+            return wire<CountValidQuotes>(w, wire<stdlib::from_json, JsonQuotes>(w, ts)).as<TS<Int>>();
+        }
+    };
+
+    template <typename Key>
+    struct JsonItemGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "json_item_graph";
+
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Str>> ts, Scalar<"key", Key> key)
+        {
+            auto item = wire<stdlib::getitem_>(w, wire<stdlib::json_decode>(w, ts), key.value());
+            return wire<stdlib::json_encode, TS<Str>>(w, item).template as<TS<Str>>();
+        }
+    };
+
     [[nodiscard]] Value eager_reference_json()
     {
         const auto &str_binding = ValuePlanFactory::instance().type_for(scalar_descriptor<Str>::value_meta());
@@ -247,6 +289,14 @@ namespace
         Value      target_node = stdlib::json_tree::box(target_entries.build());
         root_entries.set_item_copy(target_key.view().data(), target_node.view().data());
         return stdlib::json_tree::box(root_entries.build());
+    }
+
+    [[nodiscard]] Value materialized_json(const Value &node)
+    {
+        const auto inner = stdlib::json_tree::unbox(node.view());
+        const auto *lazy = stdlib::json_tree::try_lazy(inner);
+        REQUIRE(lazy != nullptr);
+        return lazy->materialize();
     }
 
     struct EagerJsonReferenceNode
@@ -1168,4 +1218,116 @@ TEST_CASE("json operators: json_decode reads the NaN and infinity words json_enc
         CAPTURE(text);
         CHECK_THROWS(eval_node<JsonDynamicEncodeGraph>(values<Str>(Str{text})));
     }
+}
+
+TEST_CASE("json operators: an item is a member by name and an element by position (hgraph#2365)")
+{
+    stdlib::register_standard_operators();
+    const auto by_name = [](const char *text, const char *key) {
+        return eval_node<JsonItemGraph<Str>>(values<Str>(Str{text}), Str{key});
+    };
+    const auto by_index = [](const char *text, Int index) {
+        return eval_node<JsonItemGraph<Int>>(values<Str>(Str{text}), index);
+    };
+    const auto nothing = values<Str>(none);
+    CHECK_OUTPUT(by_name(R"({"0": 5})", "0"), values<Str>(Str{"5"}));
+    CHECK_OUTPUT(by_index("[7]", 0), values<Str>(Str{"7"}));
+    CHECK_OUTPUT(by_index(R"({"0": 5})", 0), nothing);
+    CHECK_OUTPUT(by_index(R"({"0": 5})", -1), nothing);
+    CHECK_OUTPUT(by_name("[7]", "0"), nothing);
+    CHECK_OUTPUT(by_name("7", "0"), nothing);
+    CHECK_OUTPUT(by_index("7", 0), nothing);
+    // A key keeps the characters that a JSON Pointer reserves.
+    CHECK_OUTPUT(by_name(R"({"a/b~c": 1})", "a/b~c"), values<Str>(Str{"1"}));
+}
+
+TEST_CASE("dynamic json operators: objects are equal whatever the order of their keys (hgraph#2365)")
+{
+    stdlib::register_standard_operators();
+    const auto equal = [](const char *lhs, const char *rhs) {
+        const auto out = eval_node<JsonDynamicEqualityGraph>(values<Str>(Str{lhs}), values<Str>(Str{rhs}));
+        REQUIRE(out.size() == 1);
+        REQUIRE(out[0].has_value());
+        return *out[0];
+    };
+    CHECK(equal(R"({"a": 1, "b": {"c": 2, "d": 3}, "e": 4})", R"({"e": 4, "b": {"d": 3, "c": 2}, "a": 1})"));
+    CHECK(equal(R"({"a": 1, "b": 2, "c": 3})", R"({"a": 1, "c": 3, "b": 2})"));
+    CHECK_FALSE(equal(R"({"a": 1, "b": 2, "c": 3})", R"({"a": 1, "c": 3, "b": 4})"));
+    CHECK_FALSE(equal(R"({"a": 1, "b": 2})", R"({"a": 1, "c": 2})"));
+    CHECK_FALSE(equal(R"({"a": 1, "b": 2})", R"({"a": 1})"));
+    // Members after the last one of the other object, on either side (hgraph#2626).
+    CHECK_FALSE(equal(R"({"a": 1})", R"({"a": 1, "b": 2})"));
+    CHECK_FALSE(equal(R"({})", R"({"a": 1})"));
+    CHECK_FALSE(equal(R"({"a": 1})", R"({})"));
+    CHECK_FALSE(equal(R"({"a": {"b": 1}})", R"({"a": {"b": 1, "c": 2}})"));
+    CHECK_FALSE(equal(R"([{}])", R"([{"a": 1}])"));
+    CHECK(equal(R"({})", R"({})"));
+    CHECK_FALSE(equal(R"({"a": 1, "b": {"c": 2, "d": 3}})", R"({"b": {"d": 3, "c": 9}, "a": 1})"));
+    // The last of two equal keys counts, as it does in the object's tree.
+    CHECK(equal(R"({"a": 1, "a": 2})", R"({"a": 1, "a": 2})"));
+    CHECK(equal(R"({"a": 1, "b": 3, "a": 2})", R"({"b": 3, "a": 7, "a": 2})"));
+    CHECK(equal(R"({"a": 2})", R"({"a": 2, "a": 2})"));
+    CHECK(equal(R"({"a": 2, "a": 2})", R"({"a": 2})"));
+    CHECK_FALSE(equal(R"({"a": 2})", R"({"a": 2, "a": 3})"));
+    CHECK_FALSE(equal(R"({"a": 1, "a": 1})", R"({"b": 1, "a": 1})"));
+    CHECK_FALSE(equal(R"({"b": 1, "a": 1})", R"({"a": 1, "a": 1})"));
+}
+
+TEST_CASE("dynamic json operators: arrays of different lengths differ in both orders (hgraph#2626)")
+{
+    stdlib::register_standard_operators();
+    const auto differ = [](const char *shorter, const char *longer) {
+        // The lazy documents, then the trees they materialise to, then one of each.
+        const auto a = stdlib::json_tree::JsonValue::decode(shorter);
+        const auto b = stdlib::json_tree::JsonValue::decode(longer);
+        INFO(shorter << " and " << longer);
+        const auto unequal = values<Bool>(false);
+        CHECK_OUTPUT(eval_node<JsonDynamicEqualityGraph>(values<Str>(Str{shorter}), values<Str>(Str{longer})), unequal);
+        CHECK_OUTPUT(eval_node<JsonDynamicEqualityGraph>(values<Str>(Str{longer}), values<Str>(Str{shorter})), unequal);
+        CHECK_OUTPUT(eval_node<JsonDynamicEqualityGraph>(values<Str>(Str{longer}), values<Str>(Str{longer})),
+                     values<Bool>(true));
+        const Value a_tree = materialized_json(a), b_tree = materialized_json(b);
+        CHECK_FALSE(stdlib::json_tree::equals(a_tree.view(), b_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(b_tree.view(), a_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(a.view(), b_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(b_tree.view(), a.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(b.view(), a_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(a_tree.view(), b.view()));
+        CHECK(stdlib::json_tree::equals(b.view(), b_tree.view()));
+    };
+    differ("[1]", "[1, 2]");
+    differ("[]", "[1]");
+    differ("[]", "[null]");
+    differ("[[1]]", "[[1, 2]]");
+    differ(R"({"a": [1]})", R"({"a": [1, 2]})");
+    differ(R"({"a": 1})", R"({"a": 1, "b": 2})");
+    differ("{}", R"({"a": 1})");
+}
+
+TEST_CASE("dynamic json operators: an unset part of a value is the null node (hgraph#2365)")
+{
+    using Pair = Tuple<Int, Str>;
+    BundleBuilder pair{ValuePlanFactory::instance().type_for(scalar_descriptor<Pair>::value_meta())};
+    pair.set(0, Value{Int{1}});
+    const Value half = pair.build();
+    REQUIRE_FALSE(half.as_tuple().element_valid(1));
+    std::string text;
+    stdlib::json_tree::encode(stdlib::json_tree::to_node(half.view()).view(), text);
+    CHECK(text == "[1, null]");
+}
+
+TEST_CASE("json operators: an empty message makes a bundle valid once (hgraph#2501)")
+{
+    stdlib::register_standard_operators();
+    using Quote = TSB<"tests.JsonEmptyQuote", Field<"bid", TS<Int>>>;
+    const auto ticks = [](const auto &recorded) {
+        std::vector<bool> out;
+        for (const auto &tick : recorded) { out.push_back(tick.has_value()); }
+        return out;
+    };
+    const auto messages = values<Str>(Str{R"({"a": {}})"}, Str{R"({"a": {}})"}, Str{R"({"a": {"bid": 1}})"},
+                                      Str{R"({"a": {}})"}, Str{R"({"b": {"other": 1}})"});
+    CHECK_OUTPUT(eval_node<JsonValidQuotesGraph>(messages), values<Int>(1, none, 1, none, 2));
+    CHECK(ticks(eval_node<GuardedFromJsonGraph<Quote>>(values<Str>(Str{"{}"}, Str{"{}"}, Str{R"({"bid": 1})"}))) ==
+          std::vector<bool>{true, false, true});
 }

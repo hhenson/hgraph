@@ -1,7 +1,7 @@
 """hgraph.nodes - helper nodes (hgraph parity; python impls as upstream)."""
 from typing import Type
 
-from ._wiring import (compute_node, graph, wire, REMOVE_IF_EXISTS, TSD_OUT, TSS_OUT,
+from ._wiring import (compute_node, graph, wire, REMOVE_IF_EXISTS, TSB_OUT, TSD_OUT, TSS_OUT,
                       operator_function)
 from ._types import (TS, TSD, TSS, K, K_1,
                      COMPOUND_SCALAR, NUMBER, SCALAR, TIME_SERIES_TYPE,
@@ -156,6 +156,7 @@ def _keys_where_true_for(tp):
                 delta.add(Removed(key))
         return delta
 
+    keys_where_true.fn.__checkpoint_layout__ = "to"  # hgraph#2608
     return keys_where_true
 
 
@@ -176,6 +177,7 @@ def _where_true_for(tp):
             out[key] = REMOVE_IF_EXISTS
         return out
 
+    where_true.fn.__checkpoint_layout__ = "to"  # hgraph#2608
     return where_true
 
 
@@ -196,11 +198,17 @@ from ._types import TIME_SERIES_TYPE as _TST
 
 
 @_compute_node(valid=())
-def pass_through_node(ts: _TST) -> _TST:
+def pass_through_node(ts: _TST, _output: TSB_OUT = None) -> _TST:
     """hgraph's pass_through_node: forward each tick unchanged."""
-    # A set or dictionary that loses its source is invalid, and its delta
-    # removes the members it showed (hgraph#2466).
+    # An input that loses its source is invalid, and the members it showed have
+    # to go. The delta of a set or dictionary removes them (hgraph#2466). A
+    # bundle or list reports nothing for the ones in it (hgraph#2490).
+    _output._clear_lost_structures(ts)
     return ts.delta_value if ts.valid else ts.delta_value or None
+
+
+# Images taken before the node accepted an invalid input still load (hgraph#2608).
+pass_through_node.fn.__checkpoint_layout__ = "t"
 
 
 class _FlattenTslValues:

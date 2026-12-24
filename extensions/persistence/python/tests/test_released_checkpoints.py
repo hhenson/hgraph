@@ -1,0 +1,491 @@
+"""Images that a released hgraph wrote still load (hgraph#2608).
+
+An image loads only where every node signs what it signed when the image was
+taken, so each case compares the signatures of its nodes with the release's.
+``released_checkpoints_0_9_41.json`` holds one day of each case, written by the
+published 0.9.41. ``released_checkpoints_0_8_27.json`` holds the cases of the
+renamed results in the version 1 format, written by the published 0.8.27. NEVER
+write them again from the current code. To add a case, install hgraph and
+hgraph-persistence of the release and run this file with a path, and with the
+names of the cases for only some of them: it writes their images there.
+"""
+import base64
+import json
+import sys
+from datetime import timedelta
+from pathlib import Path
+from typing import Generic, Optional
+
+import hgraph as hg
+import hgraph_persistence as persistence
+import pytest
+from hgraph.nodes import keys_where_true, pass_through_node, where_true
+
+IMAGES = Path(__file__).with_name("released_checkpoints_0_9_41.json")
+VERSION_1_IMAGES = Path(__file__).with_name("released_checkpoints_0_8_27.json")
+
+
+# A bundle and a Python callback sign their module. Pinned, because this file
+# has another name under pytest than as a script.
+MODULE = "released_checkpoints"
+
+
+class Pair(hg.TimeSeriesSchema):
+    __module__ = MODULE
+
+    a: hg.TS[int]
+    b: hg.TS[int]
+
+
+class Box(hg.TimeSeriesSchema, Generic[hg.TIME_SERIES_TYPE]):
+    """Has the name of its argument in its own name."""
+    __module__ = MODULE
+
+    item: hg.TIME_SERIES_TYPE
+
+
+class Mark(hg.TimeSeriesSchema, Generic[hg.TIME_SERIES_TYPE]):
+    """Does not use its argument in a field."""
+    __module__ = MODULE
+
+    n: hg.TS[int]
+
+
+SET, DICT, FLAGS = hg.TSS[int], hg.TSD[int, hg.TS[int]], hg.TSD[int, hg.TS[bool]]
+LIST, PAIR = hg.TSL[hg.TS[int], hg.Size[2]], hg.TSB[Pair]
+SETS, PAIRS = hg.TSD[int, SET], hg.TSD[int, PAIR]
+
+# The two days of each shape: the second one changes what the first one left.
+DAYS = {
+    SET: ([{1, 2}, {3}], [{4, hg.Removed(1)}, {5}]),
+    DICT: ([{1: 1, 2: 2}, {3: 3}], [{1: hg.REMOVE, 4: 4}, {5: 5}]),
+    FLAGS: ([{1: True, 2: False}, {3: True}], [{1: hg.REMOVE, 2: True}, {3: False}]),
+    LIST: ([{0: 1}, {1: 2}], [{0: 3}, {1: 4}]),
+    PAIR: ([{"a": 1}, {"b": 2}], [{"a": 3}, {"b": 4}]),
+    SETS: ([{1: {1, 2}}, {2: {3}}], [{1: {4}}, {2: hg.REMOVE}]),
+    PAIRS: ([{1: {"a": 1, "b": 2}}, {2: {"a": 3, "b": 4}}], [{1: {"a": 5}}, {2: hg.REMOVE}]),
+}
+
+
+def add_pair(x: PAIR, y: PAIR) -> PAIR:
+    return {"a": x.a.value + y.a.value, "b": x.b.value + y.b.value}
+
+
+add_pair.__module__ = MODULE
+add_pair = hg.compute_node(add_pair)
+
+
+INT = hg.TS[int]
+RESULT, MAP_RESULT = hg.TSB[hg.TryExceptResult[INT]], hg.TSB[hg.TryExceptTsdMapResult[int, DICT]]
+CHOICE = hg.TSB[hg.BoolResult[INT]]
+DAYS[INT] = ([1, 2], [3, 4])
+
+
+def result(ts: INT) -> RESULT:
+    return {"out": ts.value * 2}
+
+
+def results(ts: INT) -> hg.TSD[int, RESULT]:
+    return {ts.value: {"out": ts.value}}
+
+
+def total(ts: hg.TSD[int, RESULT]) -> INT:
+    return sum(value.out.value for value in ts.values())
+
+
+def map_result(ts: DICT) -> MAP_RESULT:
+    return {"out": ts.delta_value}
+
+
+def choice(ts: hg.REF[INT], odd: hg.TS[bool]) -> CHOICE:
+    nothing = hg.TimeSeriesReference.make()
+    return {"true": ts.value, "false": nothing} if odd.value else {"true": nothing, "false": ts.value}
+
+
+def when_true(ts: CHOICE) -> hg.REF[INT]:
+    return ts["true"].value
+
+
+def chosen(ts: CHOICE) -> hg.TS[str]:
+    return ",".join(name for name in ("true", "false") if ts[name].modified)
+
+
+def is_odd(ts: INT) -> hg.TS[bool]:
+    return ts.value % 2 == 1
+
+
+BOX, BOX_OF_DICT = hg.TSB[Box[RESULT]], hg.TSB[Box[hg.TSD[int, RESULT]]]
+BOX_OF_LIST, BOX_OF_BOX = hg.TSB[Box[hg.TSL[RESULT, hg.Size[2]]]], hg.TSB[Box[BOX]]
+BOX_OF_MAP, BOX_OF_CHOICE = hg.TSB[Box[MAP_RESULT]], hg.TSB[Box[CHOICE]]
+BOX_OF_REF = hg.TSB[Box[hg.REF[RESULT]]]
+
+
+def box(ts: INT) -> BOX:
+    return {"item": {"out": ts.value}}
+
+
+def box_of_dict(ts: INT) -> BOX_OF_DICT:
+    return {"item": {ts.value: {"out": ts.value}}}
+
+
+def box_of_list(ts: INT) -> BOX_OF_LIST:
+    return {"item": {ts.value % 2: {"out": ts.value}}}
+
+
+def box_of_box(ts: INT) -> BOX_OF_BOX:
+    return {"item": {"item": {"out": ts.value}}}
+
+
+def box_of_map(ts: DICT) -> BOX_OF_MAP:
+    return {"item": {"out": ts.delta_value}}
+
+
+def box_of_choice(ts: hg.REF[INT], odd: hg.TS[bool]) -> BOX_OF_CHOICE:
+    nothing = hg.TimeSeriesReference.make()
+    return {"item": {"true": ts.value, "false": nothing} if odd.value else {"true": nothing, "false": ts.value}}
+
+
+def box_of_ref(ts: hg.REF[RESULT]) -> BOX_OF_REF:
+    return {"item": ts.value}
+
+
+def boxed_ref(ts: BOX_OF_REF) -> hg.REF[RESULT]:
+    return ts["item"].value
+
+
+def boxed_true(ts: BOX_OF_CHOICE) -> hg.REF[INT]:
+    return ts["item"]["true"].value
+
+
+def result_out(ts: RESULT) -> INT:
+    return ts.out.value
+
+
+MARK = hg.TSB[Mark[RESULT]]
+
+
+def mark(ts: INT) -> MARK:
+    return {"n": ts.value}
+
+
+TABLES = hg.TS[hg.TableSchema]
+RESULT_TABLE = hg.table_schema(RESULT).value
+BOXES_TABLE = hg.table_schema(hg.TSD[int, BOX]).value
+
+
+def table_of_result(ts: INT) -> TABLES:
+    return RESULT_TABLE
+
+
+def table_of_results(ts: INT) -> TABLES:
+    return BOXES_TABLE
+
+
+# The same bundle without its name, and with its fields in the other order.
+UNNAMED = hg.TSB[hg.ts_schema(a=hg.TS[int], b=hg.TS[int])]
+REORDERED = hg.TSB[hg.ts_schema(b=hg.TS[int], a=hg.TS[int])]
+PAIR_LIST, PAIR_BY_KEY = hg.TSL[PAIR, hg.Size[2]], hg.TSD[int, PAIR]
+OPTIONAL = hg.TS[Optional[int]]
+
+
+def named(ts: INT) -> PAIR:
+    return {"a": ts.value, "b": 0}
+
+
+def unnamed(ts: INT) -> UNNAMED:
+    return {"a": ts.value, "b": 0}
+
+
+def reordered(ts: INT) -> REORDERED:
+    return {"b": 0, "a": ts.value}
+
+
+def unnamed_reference(ts: hg.REF[UNNAMED]) -> hg.REF[UNNAMED]:
+    return ts.value
+
+
+def unnamed_list(ts: INT) -> hg.TSL[UNNAMED, hg.Size[2]]:
+    return {0: {"a": ts.value, "b": 0}, 1: {"a": 0, "b": 0}}
+
+
+def named_by_key(ts: INT) -> PAIR_BY_KEY:
+    return {1: {"a": ts.value, "b": 0}}
+
+
+def unnamed_by_key(ts: INT) -> hg.TSD[int, UNNAMED]:
+    return {1: {"a": ts.value, "b": 0}}
+
+
+def _node(function):
+    function.__module__ = MODULE
+    return hg.compute_node(function)
+
+
+result, results, total, map_result, choice, when_true, chosen, is_odd = map(
+    _node, (result, results, total, map_result, choice, when_true, chosen, is_odd))
+box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref = map(
+    _node, (box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref))
+boxed_ref, boxed_true, result_out, table_of_result, table_of_results, mark = map(
+    _node, (boxed_ref, boxed_true, result_out, table_of_result, table_of_results, mark))
+named, unnamed, reordered, unnamed_reference, unnamed_list, named_by_key, unnamed_by_key = map(
+    _node, (named, unnamed, reordered, unnamed_reference, unnamed_list, named_by_key, unnamed_by_key))
+
+
+class Parity(hg.TimeSeriesSchema):
+    """Compared by the overload below. No other bundle here has these fields."""
+    __module__ = MODULE
+
+    p: hg.TS[int]
+    q: hg.TS[int]
+
+
+class Listed(hg.TimeSeriesSchema):
+    """A list of two of these has an overload of its own."""
+    __module__ = MODULE
+
+    m: hg.TS[int]
+    n: hg.TS[int]
+
+
+PARITY, UNNAMED_PARITY = hg.TSB[Parity], hg.TSB[hg.ts_schema(p=hg.TS[int], q=hg.TS[int])]
+LISTED, UNNAMED_LISTED = hg.TSB[Listed], hg.TSB[hg.ts_schema(m=hg.TS[int], n=hg.TS[int])]
+LISTED_LIST = hg.TSL[LISTED, hg.Size[2]]
+
+
+def eq_parity(lhs: PARITY, rhs: PARITY) -> hg.TS[bool]:
+    return lhs.p.value % 2 == rhs.p.value % 2
+
+
+def eq_listed(lhs: LISTED_LIST, rhs: LISTED_LIST) -> hg.TS[bool]:
+    return lhs[0].m.value % 2 == rhs[0].m.value % 2
+
+
+def parity(ts: INT) -> PARITY:
+    return {"p": ts.value, "q": 0}
+
+
+def unnamed_parity(ts: INT) -> UNNAMED_PARITY:
+    return {"p": ts.value, "q": 1}
+
+
+def listed(ts: INT) -> LISTED_LIST:
+    return {0: {"m": ts.value, "n": 0}, 1: {"m": 0, "n": 0}}
+
+
+def unnamed_listed(ts: INT) -> hg.TSL[UNNAMED_LISTED, hg.Size[2]]:
+    return {0: {"m": ts.value, "n": 1}, 1: {"m": 1, "n": 1}}
+
+
+for _overload in (eq_parity, eq_listed):
+    _overload.__module__ = MODULE
+    hg.compute_node(_overload, overloads=hg.eq_)
+parity, unnamed_parity, listed, unnamed_listed = map(_node, (parity, unnamed_parity, listed, unnamed_listed))
+
+
+def _zero():
+    return PAIR.from_ts(a=hg.const(0), b=hg.const(0))
+
+
+class Windowed(hg.TimeSeriesSchema):
+    __module__ = MODULE
+
+    b: hg.TS[int]
+    w: hg.TSW[int, hg.WindowSize[1], hg.WindowSize[1]]
+
+
+WINDOWED = hg.TSB[Windowed]
+REORDERED_WINDOWED = hg.TSB[hg.ts_schema(w=hg.TSW[int, hg.WindowSize[1], hg.WindowSize[1]], b=hg.TS[int])]
+
+
+def reordered_windowed_reference(ts: hg.REF[REORDERED_WINDOWED]) -> hg.REF[REORDERED_WINDOWED]:
+    return ts.value
+
+
+reordered_windowed_reference = _node(reordered_windowed_reference)
+
+
+def windowed(tp):
+    return lambda ts: tp.from_ts(b=ts, w=hg.to_window(ts, 1, 1))
+
+
+def compared(declared, left, right, operator=hg.eq_):
+    """Two lists that declare one type, whose elements ``left`` and ``right``
+    supply. They are equal at the end of the second day only."""
+
+    def compose(x):
+        lhs, rhs = x["a"], x["b"] * hg.const(2) - hg.const(5)
+        return operator(hg.TSL[declared, hg.Size[2]].from_ts(left(lhs), left(lhs)),
+                        hg.TSL[declared, hg.Size[2]].from_ts(right(rhs), right(rhs)))
+
+    return PAIR, hg.TS[bool], compose
+
+
+def nested(first, second):
+    return lambda ts: PAIR_LIST.from_ts(first(ts), second(ts))
+
+
+FLOATS = hg.TSL[hg.TS[float], hg.Size[2]]
+
+# name: input shape, output shape, what the component holds
+CASES = {
+    f"{name}-{shape_name}": (shape, shape, op)
+    for name, op in {
+        "take": lambda x: hg.take(x, 3),
+        "take-time": lambda x: hg.take(x, timedelta(microseconds=2)),
+        "drop": lambda x: hg.drop(x, 1),
+        "python-pass-through": lambda x: pass_through_node(x),
+    }.items()
+    for shape_name, shape in {"set": SET, "dict": DICT, "list": LIST, "bundle": PAIR}.items()
+} | {
+    "dedup-set": (SET, SET, lambda x: hg.dedup(x)),
+    "set-plus-item": (SET, SET, lambda x: x + hg.const(9)),
+    "set-minus-item": (SET, SET, lambda x: x - hg.const(2)),
+    "keys-where-true": (FLAGS, SET, lambda x: keys_where_true[int](x)),
+    "where-true": (FLAGS, FLAGS, lambda x: where_true[int](x)),
+    "mapped-take": (SETS, SETS, lambda x: hg.map_(lambda v: hg.take(v, 5), x)),
+    # A zero made of parts goes through the native pass_through_node.
+    "native-pass-through": (PAIRS, PAIR, lambda x: hg.reduce(add_pair, x, _zero())),
+    # The names of these results have their type arguments since hgraph#2605.
+    "try-except-result": (INT, RESULT, lambda x: result(x)),
+    "try-except-results-by-key": (INT, INT, lambda x: total(results(x))),
+    "try-except-map-result": (DICT, DICT, lambda x: map_result(x).out),
+    "bool-result": (INT, INT, lambda x: hg.merge(choice(x, is_odd(x))["true"], x)),
+    "bool-result-input": (INT, INT, lambda x: hg.merge(when_true(choice(x, is_odd(x))), x)),
+    "bool-result-chosen": (INT, hg.TS[str], lambda x: chosen(choice(x, is_odd(x)))),
+    # pass_through_node reads the values that the references name, so its bundle
+    # has a name derived from that of the result.
+    "bool-result-values": (INT, INT, lambda x: hg.merge(pass_through_node(choice(x, is_odd(x)))["true"], x)),
+    # A generic bundle has the names of its arguments in its own name.
+    "box-of-result": (INT, BOX, lambda x: box(x)),
+    "box-of-results-by-key": (INT, BOX_OF_DICT, lambda x: box_of_dict(x)),
+    "box-of-result-list": (INT, BOX_OF_LIST, lambda x: box_of_list(x)),
+    "box-of-box-of-result": (INT, BOX_OF_BOX, lambda x: box_of_box(x)),
+    "box-of-map-result": (DICT, BOX_OF_MAP, lambda x: box_of_map(x)),
+    "box-of-result-reference": (INT, INT, lambda x: result_out(boxed_ref(box_of_ref(result(x))))),
+    "box-of-bool-result": (INT, INT, lambda x: hg.merge(boxed_true(box_of_choice(x, is_odd(x))), x)),
+    "box-of-bool-result-values": (
+        INT, INT, lambda x: hg.merge(pass_through_node(box_of_choice(x, is_odd(x)))["item"]["true"], x)),
+    "mark-of-result": (INT, MARK, lambda x: mark(x)),
+    # A type held as a value is stored by its name only.
+    "table-of-result": (INT, TABLES, lambda x: table_of_result(x)),
+    "table-of-boxes-by-key": (INT, TABLES, lambda x: table_of_results(x)),
+    # Neither had a policy for a zero divisor (hgraph#2634).
+    "divmod-int": (PAIR, LIST, lambda x: hg.divmod_(x["a"], x["b"])),
+    "divmod-float": (PAIR, FLOATS, lambda x: hg.divmod_(x["a"] * hg.const(1.0), x["b"] * hg.const(1.0))),
+    "divmod-int-float": (PAIR, FLOATS, lambda x: hg.divmod_(x["a"], x["b"] * hg.const(1.0))),
+    "divmod-float-int": (PAIR, FLOATS, lambda x: hg.divmod_(x["a"] * hg.const(1.0), x["b"])),
+    # Each element of these lists compared in a node of its own (hgraph#2634).
+    "eq-named-unnamed": compared(PAIR, named, unnamed),
+    "eq-unnamed-named": compared(PAIR, unnamed, named),
+    "eq-unnamed-unnamed": compared(PAIR, unnamed, unnamed),
+    "eq-named-reordered": compared(PAIR, named, reordered),
+    "eq-reordered-unnamed": compared(PAIR, reordered, unnamed),
+    "eq-named-reference": compared(PAIR, named, lambda ts: unnamed_reference(unnamed(ts))),
+    "ne-named-unnamed": compared(PAIR, named, unnamed, hg.ne_),
+    "eq-lists": compared(PAIR_LIST, nested(named, reordered), nested(unnamed, named)),
+    "eq-list-of-unnamed": compared(PAIR_LIST, nested(named, lambda ts: named(ts * hg.const(0))), unnamed_list),
+    "eq-by-key": compared(PAIR_BY_KEY, named_by_key, unnamed_by_key),
+    "eq-optional": compared(OPTIONAL, lambda ts: ts, lambda ts: ts),
+    "eq-windowed": compared(
+        WINDOWED, windowed(WINDOWED), lambda ts: reordered_windowed_reference(windowed(REORDERED_WINDOWED)(ts))),
+    # An application's own eq_ compares the elements it takes.
+    "eq-overload": compared(PARITY, parity, unnamed_parity),
+    "ne-overload": compared(PARITY, unnamed_parity, parity, hg.ne_),
+    "eq-overload-on-list": compared(LISTED_LIST, listed, unnamed_listed),
+    # Loaded all along: these show that the fixture is sound.
+    "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
+    "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),
+}
+
+
+def _run(name, events, start, store=None, key=None, previous=None):
+    in_tp, out_tp, op = CASES[name]
+
+    @hg.generator
+    def source() -> in_tp:
+        for index, event in enumerate(events):
+            yield hg.MIN_ST + (start + index) * hg.MIN_TD, event
+
+    @hg.component(recordable_id="released")
+    def released(x: in_tp) -> out_tp:
+        return op(x)
+
+    @hg.graph
+    def application() -> out_tp:
+        return released(source())
+
+    with hg.GlobalState() as state:
+        if store is not None:
+            persistence.configure_component_recovery(
+                store, "released", key, previous, revision="1", global_state=state)
+        out = list(hg.eval_node(
+            application, __start_time__=hg.MIN_ST + start * hg.MIN_TD,
+            __end_time__=hg.MIN_ST + (start + len(events)) * hg.MIN_TD) or ())
+    return out + [None] * (len(events) - len(out))
+
+
+def _check_loads(images, name, tmp_path):
+    first, second = DAYS[CASES[name][0]]
+    (tmp_path / "day-1").write_bytes(base64.b64decode(json.loads(images.read_text())[name]))
+    store = persistence.ComponentCheckpointStore(tmp_path)
+
+    resumed = _run(name, second, len(first), store, "day-2", "day-1")
+
+    assert resumed == _run(name, first + second, 0)[len(first):]
+
+
+@pytest.mark.parametrize("name", CASES)
+def test_an_image_of_0_9_41_loads(tmp_path, name):
+    _check_loads(IMAGES, name, tmp_path)
+
+
+@pytest.mark.parametrize("name", json.loads(VERSION_1_IMAGES.read_text()))
+def test_a_version_1_image_of_0_8_27_loads(tmp_path, name):
+    _check_loads(VERSION_1_IMAGES, name, tmp_path)
+
+
+def test_a_released_name_does_not_stand_for_another_specialization(tmp_path, monkeypatch):
+    """Both were called ``TryExceptResult``, and only the fields tell them apart."""
+    other = hg.TSB[hg.TryExceptResult[hg.TS[str]]]
+
+    def result(ts: INT) -> other:
+        return {"out": str(ts.value)}
+
+    result.__module__ = MODULE
+    node = hg.compute_node(result)
+    monkeypatch.setitem(CASES, "try-except-result", (INT, other, lambda x: node(x)))
+    (tmp_path / "day-1").write_bytes(base64.b64decode(json.loads(IMAGES.read_text())["try-except-result"]))
+
+    with pytest.raises(Exception, match="component checkpoint"):
+        _run("try-except-result", [3, 4], 2, persistence.ComponentCheckpointStore(tmp_path), "day-2", "day-1")
+
+
+def test_a_released_name_stands_for_a_specialization_with_the_same_fields(tmp_path, monkeypatch):
+    """The image cannot tell which of the two it was, and nothing in it depends on that."""
+    other = hg.TSB[Mark[hg.TSB[hg.TryExceptResult[hg.TS[str]]]]]
+    assert other.handle != MARK.handle
+
+    def mark(ts: INT) -> other:
+        return {"n": ts.value}
+
+    mark.__module__, mark.__qualname__ = MODULE, "mark"
+    node = hg.compute_node(mark)
+    monkeypatch.setitem(CASES, "mark-of-result", (INT, other, lambda x: node(x)))
+    _check_loads(IMAGES, "mark-of-result", tmp_path)
+
+
+def write_images(path, directory, names):
+    images = {}
+    for name in names:
+        shape = CASES[name][0]
+        store = persistence.ComponentCheckpointStore(Path(directory) / name)
+        _run(name, DAYS[shape][0], 0, store, "day-1")
+        images[name] = base64.b64encode((Path(directory) / name / "day-1").read_bytes()).decode()
+    Path(path).write_text(json.dumps(images, indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as scratch:
+        write_images(sys.argv[1], scratch, sys.argv[2:] or CASES)

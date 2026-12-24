@@ -2192,7 +2192,7 @@ namespace hgraph::detail
         return bind_impl(schema, output, modified_time, true, false);
     }
 
-    bool TSInputTargetLinkStorage::resample_current(DateTime modified_time)
+    bool TSInputTargetLinkStorage::sample_producer(DateTime modified_time)
     {
         if (modified_time == MIN_DT)
         {
@@ -2209,12 +2209,38 @@ namespace hgraph::detail
         structural_ops_->publish_sampled_transition(*this, modified_time, true);
         record_target_modified(modified_time);
         if (target_link_has_active_path(this)) { state_.scheduling_notifier.notify(modified_time); }
+        return true;
+    }
+
+    bool TSInputTargetLinkStorage::resample_current(DateTime modified_time)
+    {
+        if (!sample_producer(modified_time)) { return false; }
         // A link showing this one shows the same producer, so it reads the
         // same sample.
         structural_ops().followers_list(*this).for_each([&](SlotObserver *observer) {
             static_cast<TSInputTargetLinkFollower *>(observer)->owner.resample_current(modified_time);
         });
         return true;
+    }
+
+    bool TSInputTargetLinkStorage::resample_followers(DateTime when, bool (*selected)(const NodeView &, DateTime),
+                                                      DateTime now)
+    {
+        bool refused = false;
+        structural_ops().followers_list(*this).for_each([&](SlotObserver *observer) {
+            auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
+            if (link.last_sample_time != when && target_link_has_active_path(&link))
+            {
+                const auto &parent = link.tracking.parent;
+                const auto owner = parent.has_ts_data_parent()
+                                       ? TSDataView{parent.parent_storage_type(), parent.parent_data()}.owner_node()
+                                       : parent.parent_node();
+                if (owner.valid() && selected(owner, now)) { link.sample_producer(when); }
+                else { refused = true; }
+            }
+            refused = link.resample_followers(when, selected, now) || refused;
+        });
+        return refused;
     }
 
     DateTime TSInputTargetLinkStorage::checkpoint_key_set_time() const
@@ -3000,6 +3026,22 @@ namespace hgraph::detail
         auto *link = mutable_target_link_storage(view);
         if (link == nullptr) { throw std::logic_error("Resampled TSInput target requires TargetLink storage"); }
         return link->resample_current(modified_time);
+    }
+
+    bool sample_target_link_afresh(const TSDataView &view, DateTime modified_time)
+    {
+        auto *link = mutable_target_link_storage(view);
+        if (link == nullptr) { throw std::logic_error("Sampled TSInput target requires TargetLink storage"); }
+        link->structural_ops().clear_transition(*link);
+        return link->resample_current(modified_time);
+    }
+
+    bool resample_target_link_followers(const TSDataView &view, DateTime when,
+                                        bool (*selected)(const NodeView &, DateTime), DateTime now)
+    {
+        auto *link = mutable_target_link_storage(view);
+        if (link == nullptr) { throw std::logic_error("Resampled TSInput target requires TargetLink storage"); }
+        return link->resample_followers(when, selected, now);
     }
 
     bool bind_target_link_sampled(const TSDataView &view, const TSOutputView &output,

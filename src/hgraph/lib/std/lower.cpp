@@ -193,6 +193,14 @@ namespace hgraph::stdlib
             return Frame{result.table()};
         }
 
+        [[nodiscard]] bool has_field(const TSValueTypeMetaData *schema, std::string_view name)
+        {
+            if (schema == nullptr || schema->kind != TSTypeKind::TSB) { return false; }
+            const std::span fields{schema->fields(), schema->field_count()};
+            return std::ranges::any_of(
+                fields, [&](const auto &field) { return field.name != nullptr && field.name == name; });
+        }
+
         [[nodiscard]] Frame prepare_input_frame(Frame frame, const TSValueTypeMetaData *input_schema,
                                                 const LowerOptions &options, DateTime invocation_as_of)
         {
@@ -252,8 +260,11 @@ namespace hgraph::stdlib
                               });
             frame = take_rows(std::move(frame), selected);
 
+            // Without as-of support the column can be the graph's own field.
+            const bool own_field = options.no_as_of_support &&
+                                   has_field(keyed ? input_schema->element_ts() : input_schema, options.as_of_column);
             const int as_of_index = frame.table->schema()->GetFieldIndex(options.as_of_column);
-            if (as_of_index >= 0)
+            if (as_of_index >= 0 && !own_field)
             {
                 frame.table = require_result(frame.table->RemoveColumn(as_of_index), "input as-of column removal");
             }

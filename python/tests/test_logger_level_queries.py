@@ -165,3 +165,19 @@ def test_is_enabled_for_respects_a_higher_destination_level(hgraph_logger_restor
     assert not debug_enabled, "DEBUG is discarded by the destination and must report disabled"
     assert error_enabled, "ERROR clears WARNING and must report enabled"
     assert effective == logging.WARNING
+
+
+def test_the_default_logger_is_made_again_after_each_reset():
+    """On macOS the second one failed: "logger with name 'hgraph' already exists"."""
+    import _hgraph
+    import pyarrow as pa
+
+    @hg.graph
+    def add_one(value: hg.TS[int]) -> hg.TS[int]:
+        return value + 1
+
+    frame = pa.table({"date": [hg.MIN_ST], "value": [1]})
+    for _ in range(3):
+        _hgraph.reset_logger()
+        # A lowered graph logs to the default logger, not to one of Python.
+        assert hg.lower(add_one)(frame)["value"].to_pylist() == [2]

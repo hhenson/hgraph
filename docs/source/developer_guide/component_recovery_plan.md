@@ -116,6 +116,80 @@ of the `TSS` set operators are such state. A node with scalar arguments then als
 supplies `signature_impl`, because the coordinator signs the scalars of nodes
 without operations only.
 
+Each member signs its input validity, and an image loads only where the
+signature is the same byte for byte. A change to a node's `InputValidity` or to
+`valid=` therefore makes every earlier image of the node unusable. A node that
+has to see an input without a value, and still computes the same for the others,
+keeps the signature it had (hgraph#2608):
+
+- A native node declares the earlier selectors as `signature_args`. Its `eval`
+  takes the input `Unchecked` and applies the gate itself.
+- A Python node sets `__checkpoint_layout__` on its function to the layout
+  markers that earlier releases signed. It must cover every marker change that
+  keeps the state's meaning, such as an added `_output`.
+
+A signature and the schema table of an image also name every bundle. A bundle
+whose registered name changes declares the name earlier releases used
+(`TypeRegistry::declare_released_name`, in Python
+`__released_time_series_name__`). The generic results `TryExceptResult`,
+`TryExceptTsdMapResult` and `BoolResult` do so: their type arguments became part
+of the name with hgraph#2605.
+
+`TypeRegistry::released_name(name)` is the one place that maps a present name to
+the released one. It works on the text of a name, so it covers a renamed bundle
+as an argument of any other name, at any depth. A generic bundle has the names of
+its type arguments in its own name; the registry declares its released name when
+it registers the bundle. Everything that stores a name uses this mapping:
+
+- Descriptors write the released name, so signatures stay the same.
+- `SchemaTableReader` and the reader of version 1 images find a bundle by its
+  released name and its descriptor (`find_released_value`,
+  `find_released_time_series`).
+- A type held as a value, such as the `tp` of a `TableSchema`, is stored by name
+  only (`parse_type_value`). It resolves by its released name if one schema of the
+  process had that name, and is refused if several had it.
+- The recipe of a bundle that `dmap_` or `spawn_` sends to a worker process holds
+  both names. A worker need not import what declares the released one, and it
+  compares descriptors with its owner.
+
+Two bundles can share a released name and all their fields, such as two
+specializations that do not use their argument. An image cannot tell them apart,
+so a restore accepts a schema with the same descriptor.
+
+An operator overload is part of this contract too: its nodes sign their number,
+order, names, input types and, without checkpoint operations of their own, their
+scalars. A change to a released overload keeps them, or its images are refused.
+Two that did so for 0.9.41 (hgraph#2634):
+
+- `divmod_` without a `divide_by_zero` policy is a node without a scalar. The
+  overload with a policy is a separate node, so the policy is signed when given.
+- `eq_` and `ne_` over two fixed lists of one declared type wire one comparison
+  per element pair and `all_`, also when an element was assembled from another
+  bundle type. An application's own `eq_` over the elements, or over a list
+  inside the list, applies there as it does anywhere else. Where hgraph's
+  `eq_tsb` would compare a pair of two bundle types, a node with its name and
+  input types compares them by field name instead. A list of `SIGNAL` can also
+  hold unrelated bundles, which stay with `eq_tsb` and are unequal. The output
+  of the comparison by name in the image is kept until an input ticks, so an
+  unequal result that 0.9.41 gave for two such bundles lasts until then. Lists
+  that 0.9.41 could not compare by element, such as `TS[T]` beside
+  `TS[Optional[T]]`, compare whole in one node.
+
+  Two `TS[float]` elements of a list that declares `TS[Optional[float]]` compare
+  as `eq_` compares two `TS[float]`: within 1e-10, and infinity is not equal to
+  infinity.
+
+  Some images of such lists are still refused. 0.9.41 had one `eq_tsb` node for
+  every comparison of the same two bundles in the same order. The comparison by
+  name has another answer, so it needs a node of its own, and the graph has one
+  node more, where the component also compares the two bundles
+
+  - directly, with `eq_` or with `ne_`; or
+  - in two lists that declare different types.
+
+`extensions/persistence/python/tests/test_released_checkpoints.py` holds images
+that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.
+
 Recovery uses these phases:
 
 1. Load the explicitly selected predecessor and validate version, component,

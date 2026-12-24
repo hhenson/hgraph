@@ -69,15 +69,19 @@ namespace hgraph::stdlib
          * Output resolvers may compile a child graph speculatively to discover
          * its concrete schema. The probe must see immutable wiring choices such
          * as the execution mode, but it is not part of the composed topology and
-         * therefore must not inherit observers or their graph path.
+         * therefore must not inherit observers or their graph path. It keeps
+         * the root of its parent, which tells the probes of one run from those
+         * of another.
          */
         [[nodiscard]] inline Wiring output_probe_parent(const Wiring *parent)
         {
-            return Wiring{
+            Wiring probe{
                 WiringKind::SubGraph,
                 WiringOptions{
                     .is_realtime = parent != nullptr && parent->is_realtime(),
                 }};
+            if (parent != nullptr) { probe.share_root(*parent); }
+            return probe;
         }
 
         inline void bind_graph_output(ResolutionMap &resolution,
@@ -1548,8 +1552,14 @@ namespace hgraph::stdlib
                                                ? dispatch_bundle_schema(
                                                      slot_schemas[cases.dispatch_args[i]])
                                                : cases.declared_types[i];
-                    if (target == nullptr || !target->is_named_bundle() ||
-                        !TypeRegistry::instance().value_is_a(target, declared))
+                    // Without a declared type the argument's own one stands in,
+                    // and that can be a sibling of the case.
+                    const bool admissible =
+                        target != nullptr && target->is_named_bundle() &&
+                        (cases.declared_types.empty()
+                             ? TypeRegistry::instance().bundles_share_leaf(target, declared)
+                             : TypeRegistry::instance().value_is_a(target, declared));
+                    if (!admissible)
                     {
                         throw std::invalid_argument(
                         "dispatch_: case types must derive from their selected argument type");
@@ -1918,11 +1928,9 @@ namespace hgraph::stdlib
                         {
                             return false;
                         }
-                        if (!TypeRegistry::instance().value_is_a(source, target) &&
-                            !TypeRegistry::instance().value_is_a(target, source))
-                        {
-                            return true;
-                        }
+                        // A sibling's case stays when one value can be both
+                        // (hgraph#2367).
+                        if (!TypeRegistry::instance().bundles_share_leaf(source, target)) { return true; }
                     }
                     return false;
                 });

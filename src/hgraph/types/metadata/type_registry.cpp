@@ -571,6 +571,14 @@ namespace hgraph
         return result;
     }
 
+    bool TypeRegistry::bundles_share_leaf(const ValueTypeMetaData *lhs, const ValueTypeMetaData *rhs) const
+    {
+        if (value_is_a(lhs, rhs) || value_is_a(rhs, lhs)) { return true; }
+        if (lhs == nullptr || rhs == nullptr || !lhs->is_named_bundle() || !rhs->is_named_bundle()) { return false; }
+        return std::ranges::any_of(bundle_descendants(lhs),
+                                   [&](const ValueTypeMetaData *leaf) { return value_is_a(leaf, rhs); });
+    }
+
     std::vector<const ValueTypeMetaData *> TypeRegistry::named_bundles() const
     {
         const std::lock_guard lock(mutex_);
@@ -749,6 +757,88 @@ namespace hgraph
         return (meta != nullptr && meta->is_named_tsb()) ? meta : nullptr;
     }
 
+    void TypeRegistry::declare_released_name(std::string_view name, std::string_view released)
+    {
+        if (name.empty() || released.empty()) { throw std::invalid_argument("a released name must not be empty"); }
+        const std::lock_guard lock(mutex_);
+        const auto [entry, added] = released_names_.try_emplace(std::string{name}, released);
+        if (!added)
+        {
+            if (entry->second == released) { return; }
+            throw std::invalid_argument("bundle '" + std::string{name} + "' already has the released name '" +
+                                        entry->second + "'");
+        }
+        names_by_released_[std::string{released}].emplace_back(name);
+    }
+
+    std::string TypeRegistry::released_name(std::string_view name) const
+    {
+        const std::lock_guard lock(mutex_);
+        if (released_names_.empty()) { return std::string{name}; }
+        if (const auto found = released_names_.find(std::string{name}); found != released_names_.end())
+        {
+            return found->second;
+        }
+        // ``dereference`` names the bundle of the values after the bundle.
+        if (constexpr std::string_view suffix{"_deref"}; name.ends_with(suffix))
+        {
+            return released_name(name.substr(0, name.size() - suffix.size())).append(suffix);
+        }
+        // ``Family[a,b]`` or ``Family{f: a, g:b}``: the arguments are what the
+        // last bracket closes. The family can hold brackets of its own, as in
+        // ``results::[TS[int]]::Result``, which is why it is found from the end.
+        if (name.empty() || (name.back() != ']' && name.back() != '}')) { return std::string{name}; }
+        const bool   fields = name.back() == '}';
+        std::size_t  open = name.size();
+        std::int64_t depth = 0;
+        while (open-- > 0)
+        {
+            if (name[open] == ']' || name[open] == '}') { ++depth; }
+            else if ((name[open] == '[' || name[open] == '{') && --depth == 0) { break; }
+        }
+        if (depth != 0) { return std::string{name}; }
+
+        std::string composed{name.substr(0, open + 1)};
+        std::size_t start = open + 1;
+        bool        named = !fields;  // past the ``f:`` of a field
+        for (std::size_t index = start; index < name.size(); ++index)
+        {
+            const char c = name[index];
+            if (c == '[' || c == '{') { ++depth; continue; }
+            const bool last = index + 1 == name.size();
+            if ((c == ']' || c == '}') && !last) { --depth; continue; }
+            if (depth != 0) { continue; }
+            if (!named && c == ':')
+            {
+                if (name[index + 1] == ' ') { ++index; }
+                composed.append(name.substr(start, index + 1 - start));
+                start = index + 1;
+                named = true;
+            }
+            else if (last || c == ',')
+            {
+                composed.append(released_name(name.substr(start, index - start)));
+                composed.push_back(c);
+                start = index + 1;
+                named = !fields;
+            }
+        }
+        return composed;
+    }
+
+    void TypeRegistry::declare_composed_released_name(const std::string &name)
+    {
+        if (released_names_.empty() || released_names_.contains(name)) { return; }
+        if (const std::string released = released_name(name); released != name) { declare_released_name(name, released); }
+    }
+
+    std::vector<std::string> TypeRegistry::names_released_as(std::string_view released) const
+    {
+        const std::lock_guard lock(mutex_);
+        const auto found = names_by_released_.find(std::string{released});
+        return found == names_by_released_.end() ? std::vector<std::string>{} : found->second;
+    }
+
     void TypeRegistry::reset() noexcept
     {
         const std::lock_guard lock(mutex_);
@@ -797,6 +887,8 @@ namespace hgraph
         // Drop the alias maps and the dereference cache.
         value_name_cache_.clear();
         ts_name_cache_.clear();
+        released_names_.clear();
+        names_by_released_.clear();
         probe_value_names_.clear();
         probe_ts_names_.clear();
         probe_deref_cache_.clear();
@@ -908,6 +1000,7 @@ namespace hgraph
             return;
         }
 
+        declare_composed_released_name(key);
         value_name_cache_.emplace(std::move(key), meta);
     }
 
@@ -952,6 +1045,7 @@ namespace hgraph
             return;
         }
 
+        declare_composed_released_name(key);
         ts_name_cache_.emplace(std::move(key), meta);
     }
 

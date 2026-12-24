@@ -2940,6 +2940,33 @@ namespace
         }
     };
 
+    /** ``Child`` mapped over ``a`` or ``b``, whichever ``select`` names. */
+    template <typename Child, typename Source, typename Result>
+    struct MapOverMovingSource
+    {
+        static constexpr auto name = "map_over_moving_source";
+
+        static Port<Result> compose(Wiring &w, Port<TS<Bool>> select, Port<Source> a, Port<Source> b,
+                                    Port<TS<Int>> pulse, Scalar<"counts", MapGenerationCounts *> counts)
+        {
+            auto source = wire<stdlib::if_then_else>(w, select, a, b).template as<Source>();
+            auto mapped = wire<stdlib::map_>(w, fn<Child>(), source).template as<Result>();
+            const std::array triggers{pulse.erased()};
+            wire_map_active_count_recorder(w, mapped.erased(), triggers, counts.value()->active,
+                                           &counts.value()->constructed);
+            return mapped;
+        }
+    };
+
+    struct LagByThreeG
+    {
+        static constexpr auto name = "lag_by_three_g";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<stdlib::lag>(w, ts, MIN_TD * 3).as<TS<Int>>();
+        }
+    };
+
     struct NeverKeysNode
     {
         static constexpr auto name = "never_keys";
@@ -3009,6 +3036,69 @@ TEST_CASE("map_: a replaced key source retains its children only through the rep
 
     CHECK(counts.active == std::vector<std::size_t>{2, 1, 1, 1, 2, 2});
     CHECK(counts.constructed == std::vector<std::size_t>{2, 3, 1, 1, 3, 2});
+}
+
+TEST_CASE("map_: a key in both sources keeps its child when its slot moves")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    // hgraph#2483. y is the second key of the first source and the only one, or
+    // the first one, of the next. Its child goes on counting; z gets a new one.
+    using Dict = TSD<Str, TS<Int>>;
+    const auto first = values<Value>(dict_delta<Str, TS<Int>>({{"x"s, 1}, {"y"s, 2}}), none, none);
+    const auto run = [&](Value second, auto expected, std::vector<std::size_t> active, std::vector<std::size_t> constructed) {
+        MapGenerationCounts counts;
+        CHECK_OUTPUT((eval_node<MapOverMovingSource<CounterNode, Dict, Dict>>(
+                         values<Bool>(true, false, none), first, values<Value>(std::move(second), none, none),
+                         values<Int>(0, 1, 2), arg<"counts">(&counts))),
+                     expected);
+        CHECK(counts.active == active);
+        CHECK(counts.constructed == constructed);
+    };
+    const auto start = dict_delta<Str, TS<Int>>({{"x"s, 1}, {"y"s, 1}});
+    run(dict_delta<Str, TS<Int>>({{"y"s, 5}}),
+        values<Value>(start, dict_delta<Str, TS<Int>>({{"y"s, 2}}, {"x"s}), none), {2, 1, 1}, {2, 2, 2});
+    run(dict_delta<Str, TS<Int>>({{"y"s, 5}, {"z"s, 6}}),
+        values<Value>(start, dict_delta<Str, TS<Int>>({{"y"s, 2}, {"z"s, 1}}, {"x"s}), none), {2, 2, 2}, {2, 3, 3});
+}
+
+TEST_CASE("map_: a set result reports the change of a key whose slot moves")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    using Dict = TSD<Str, TSS<Int>>;
+    MapGenerationCounts counts;
+    CHECK_OUTPUT((eval_node<MapOverMovingSource<stdlib::pass_through_node, Dict, Dict>>(
+                     values<Bool>(true, false, true),
+                     values<Value>(dict_delta<Str, TSS<Int>>({{"x"s, set_delta<Int>({4}, {})},
+                                                             {"y"s, set_delta<Int>({1, 2}, {})}}), none, none),
+                     values<Value>(dict_delta<Str, TSS<Int>>({{"y"s, set_delta<Int>({2, 3}, {})}}), none, none),
+                     values<Int>(0, 1, 2), arg<"counts">(&counts))),
+                 values<Value>(dict_delta<Str, TSS<Int>>({{"x"s, set_delta<Int>({4}, {})},
+                                                         {"y"s, set_delta<Int>({1, 2}, {})}}),
+                               dict_delta<Str, TSS<Int>>({{"y"s, set_delta<Int>({3}, {1})}}, {"x"s}),
+                               dict_delta<Str, TSS<Int>>({{"x"s, set_delta<Int>({4}, {})},
+                                                         {"y"s, set_delta<Int>({1}, {3})}})));
+}
+
+TEST_CASE("map_: a waiting child keeps its deadline when its slot moves")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    using Dict = TSD<Str, TS<Int>>;
+    MapGenerationCounts counts;
+    CHECK_OUTPUT((eval_node<MapOverMovingSource<LagByThreeG, Dict, Dict>>(
+                     values<Bool>(true, false, none, none, none),
+                     values<Value>(dict_delta<Str, TS<Int>>({{"x"s, 1}, {"y"s, 2}}), none, none, none, none),
+                     values<Value>(dict_delta<Str, TS<Int>>({{"y"s, 5}}), none, none, none, none),
+                     values<Int>(0, none, none, none, none), arg<"counts">(&counts))),
+                 // x goes in cycle 1 without ever having had a value.
+                 values<Value>(dict_delta<Str, TS<Int>>({}), dict_delta<Str, TS<Int>>({}), none,
+                               dict_delta<Str, TS<Int>>({{"y"s, 2}}),
+                               dict_delta<Str, TS<Int>>({{"y"s, 5}})));
 }
 
 TEST_CASE("map_: a drained generation receives no further slot queries")

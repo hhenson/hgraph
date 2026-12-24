@@ -262,7 +262,8 @@ Python exposes the corresponding public result schemas and call:
 
 ``TryExceptTsdMapResult[K, O]`` describes the keyed ``map_`` form. Its
 ``exception`` field is ``TSD[K, TS[NodeError]]`` and follows mapped-child
-lifetime.
+lifetime. The registered name of each result schema includes its arguments, so
+one process can capture errors of any number of output types.
 
 
 Files
@@ -338,7 +339,8 @@ and pointer implementation without depending on core scalar metadata.
 
 HGL capture uses the existing node error-output endpoint for a runtime node and
 the existing nested graph wrapper for a graph. The wrapper finishes a failed
-child pass, resets its evaluation cursor, and recomputes its next wakeup from
+child pass, moves its evaluation cursor past the last node, and recomputes its
+next wakeup from
 future schedule entries. It preserves earlier mutations and child instances.
 Legacy ``NodeError`` adapters keep their bundle output and diagnostic fields.
 

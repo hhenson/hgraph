@@ -2,6 +2,7 @@
 #define HGRAPH_LIB_STD_OPERATORS_IMPL_STREAM_IMPL_H
 
 #include <hgraph/types/value/value_hash.h>
+#include <hgraph/lib/std/lifted_kernels.h>
 #include <hgraph/lib/std/operators/stream.h>
 #include <hgraph/types/operator_type_resolution.h>
 #include <hgraph/lib/std/operators/arithmetic.h>    // sub_ / div_ (rolling_average)
@@ -267,7 +268,7 @@ namespace hgraph::stdlib
                     times.reserve(window.size());
                     for (std::size_t i = 0; i < window.size(); ++i)
                     {
-                        values.push_back(Value{std::abs(window.at(i).checked_as<T>())});
+                        values.push_back(Value{lifted_kernel_detail::wrapping_abs(window.at(i).checked_as<T>())});
                         times.push_back(window.time_at(i));
                     }
                     mutation.replace_samples(values.build().view(), times);
@@ -276,7 +277,7 @@ namespace hgraph::stdlib
 
                 const auto arrival = window.delta_value(now);
                 Value added;
-                if (arrival.has_value()) { added = Value{std::abs(arrival.checked_as<T>())}; }
+                if (arrival.has_value()) { added = Value{lifted_kernel_detail::wrapping_abs(arrival.checked_as<T>())}; }
                 const auto removals = window.removed_values(now);
                 // The common append needs no transient delta materialization. A
                 // delayed input may still retain a sample past its local deadline.
@@ -303,7 +304,7 @@ namespace hgraph::stdlib
                 for (const auto value : removals)
                 {
                     BundleBuilder sample{sample_type};
-                    sample.set("value", Value{std::abs(value.checked_as<T>())});
+                    sample.set("value", Value{lifted_kernel_detail::wrapping_abs(value.checked_as<T>())});
                     sample.set("time", Value{*time});
                     removed.push_back(sample.build());
                     ++time;
@@ -495,15 +496,18 @@ namespace hgraph::stdlib
                     T total{};
                     if (seeded)
                     {
-                        total = erased.value().checked_as<T>();
-                        total += arrival.checked_as<T>();
-                        if (evicted) { total -= window.removed_value(now).checked_as<T>(); }
+                        total = lifted_kernel_detail::wrapping_add(erased.value().checked_as<T>(), arrival.checked_as<T>());
+                        if (evicted)
+                        {
+                            total = lifted_kernel_detail::wrapping_subtract(total,
+                                                                            window.removed_value(now).checked_as<T>());
+                        }
                     }
                     else
                     {
                         for (std::size_t index = 0; index < size; ++index)
                         {
-                            total += window.at(index).checked_as<T>();
+                            total = lifted_kernel_detail::wrapping_add(total, window.at(index).checked_as<T>());
                         }
                     }
                     auto mutation = output.begin_mutation(now);
@@ -671,7 +675,7 @@ namespace hgraph::stdlib
             Value change;
 
             explicit BufferedDelta(const TSInputView &input)
-                : source_time(input.evaluation_time()), change(capture_delta(input)) {}
+                : source_time(input.evaluation_time()), change(capture_change_to_forward(input)) {}
         };
 
         // One window delta can add at most one observation. Fold a group on
@@ -826,16 +830,6 @@ namespace hgraph::stdlib
             if (value <= TimeDelta{}) { throw std::invalid_argument(std::string{name} + " must be positive"); }
         }
 
-        /** Take the members of a set or dictionary source that has no value out
-            of the output. The delta of the loss names only what the source
-            still held then: after a skipped tick, the output can hold more. */
-        inline void clear_lost_members(const TSOutputView &out, const TSInputView &in)
-        {
-            const auto kind = in.schema()->kind;
-            if (in.valid() || !out.valid() || (kind != TSTypeKind::TSS && kind != TSTypeKind::TSD)) { return; }
-            static_cast<void>(out.data_view().clear_collection(out.evaluation_time()));
-        }
-
         /** Whether the output holds all that its source has reported. False
             before the first forwarded tick of a run, and after a tick that was
             not forwarded or a source that lost its value. */
@@ -854,7 +848,7 @@ namespace hgraph::stdlib
             const bool in_step = std::exchange(state.modify().in_step, in.valid());
             if (in_step && out.valid() && !in.delta_is_sampled_rebind()) { forward_delta(out, in); }
             else if (in.valid()) { reconcile_current_state(out, in, {TSCurrentReconcileScope::Sample}); }
-            else { clear_lost_members(out, in); }
+            else { forward_change(out, in); }
         }
 
         /** Record a tick that is not forwarded. */
@@ -1101,11 +1095,12 @@ namespace hgraph::stdlib
                     apply_delta(out, delta.view());
                 }
             }
-            else if (condition_true && !was_true)
+            else if (condition_true && !ts.valid() && (!was_true || has_change_to_forward(ts.base())))
             {
-                // The source went while the filter was shut. The next one
-                // lists its members as added and removes none (hgraph#2466).
-                stream_impl_detail::clear_lost_members(out, ts.base());
+                // The source went while the filter was shut, or a bundle or
+                // list lost it now and reads unmodified. The next one lists its
+                // members as added and removes none (hgraph#2466, hgraph#2490).
+                forward_change(out, ts.base());
             }
             last_condition.set(condition_true);
         }
@@ -1127,7 +1122,7 @@ namespace hgraph::stdlib
         {
             if (!has_change_to_forward(ts.base())) { return; }
             auto &current = state.modify();
-            current.buffer.push_back(capture_delta(ts.base()));
+            current.buffer.push_back(capture_change_to_forward(ts.base()));
 
             const auto delay = static_cast<std::size_t>(period.value());
             if (current.buffer.size() > delay)
@@ -1156,7 +1151,10 @@ namespace hgraph::stdlib
                          Out<TsVar<"S">> out)
         {
             auto &current = state.modify();
-            if (has_change_to_forward(ts.base())) { current.buffer.emplace_back(scheduler.now(), capture_delta(ts.base())); }
+            if (has_change_to_forward(ts.base()))
+            {
+                current.buffer.emplace_back(scheduler.now(), capture_change_to_forward(ts.base()));
+            }
             if (current.buffer.empty() || !period.valid()) { return; }
 
             stream_impl_detail::require_positive(period.value(), "period");
@@ -1383,7 +1381,7 @@ namespace hgraph::stdlib
             {
                 // The wait is measured on the requested clock. A late real-time
                 // graph can find several changes due in one cycle.
-                current.buffer.emplace_back(scheduler.scheduling_time(on_wall_clock.value()), capture_delta(ts.base()));
+                current.buffer.emplace_back(scheduler.scheduling_time(on_wall_clock.value()), capture_change_to_forward(ts.base()));
             }
             current.release_next(out, scheduler, period.value());
         }
@@ -1518,13 +1516,13 @@ namespace hgraph::stdlib
             if (predicate.value())
             {
                 if (ts.valid()) { reconcile_current_state(out, ts.base(), {TSCurrentReconcileScope::Sample}); }
-                else if (has_change_to_forward(ts.base())) { forward_delta(out, ts.base()); }
+                else if (has_change_to_forward(ts.base())) { forward_change(out, ts.base()); }
                 predicate.make_passive();
                 ts.make_passive();
                 return;
             }
 
-            if (has_change_to_forward(ts.base())) { forward_delta(out, ts.base()); }
+            if (has_change_to_forward(ts.base())) { forward_change(out, ts.base()); }
         }
     };
 
@@ -1804,6 +1802,24 @@ namespace hgraph::stdlib
             };
         }
 
+        /** Refuse a negative window period while wiring. Zero is a window of the current value alone
+            (duration form) or of nothing (tick form). */
+        template <typename Period>
+        inline void require_window_period(OperatorCallContext context)
+        {
+            const auto *period = context.scalar_as<Period>("period");
+            if (period != nullptr && *period < Period{})
+            {
+                throw std::invalid_argument("window: period must not be negative");
+            }
+        }
+
+        /** ``min_window_period`` of a ``window`` call that does not give one: the
+            window then waits for the full period. Any given minimum is used as it
+            is, so zero is ready on the first tick (hgraph#2494). */
+        inline constexpr Int       omitted_window_minimum_ticks = std::numeric_limits<Int>::min();
+        inline constexpr TimeDelta omitted_window_minimum_span  = TimeDelta::min();
+
         /** Emit the {buffer, index} bundle for the queued (time, value) entries. */
         inline void emit_window_result(const TSOutputView &out, const WindowState &state)
         {
@@ -1833,6 +1849,7 @@ namespace hgraph::stdlib
 
         static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
         {
+            stream_impl_detail::require_window_period<Int>(context);
             if (output_bound(resolution)) { return; }
             const auto *schema = time_series_schema_at_as<AnyTS>(context, 0);
             if (schema == nullptr || context.scalar_as<Int>("period") == nullptr) { return; }
@@ -1856,9 +1873,10 @@ namespace hgraph::stdlib
             {
                 current.buffer.pop_front();
             }
-            const auto minimum = static_cast<std::size_t>(
-                min_window_period.value() > 0 ? min_window_period.value() : period.value());
-            if (current.buffer.size() >= minimum)
+            const Int minimum = min_window_period.value() == stream_impl_detail::omitted_window_minimum_ticks
+                                    ? period.value()
+                                    : min_window_period.value();
+            if (std::cmp_greater_equal(current.buffer.size(), minimum))
             {
                 stream_impl_detail::emit_window_result(static_cast<const TSOutputView &>(out), current);
             }
@@ -1866,7 +1884,7 @@ namespace hgraph::stdlib
 
         static auto defaults()
         {
-            return std::tuple{arg<"min_window_period">(Int{0})};
+            return std::tuple{arg<"min_window_period">(stream_impl_detail::omitted_window_minimum_ticks)};
         }
     };
 
@@ -1877,6 +1895,7 @@ namespace hgraph::stdlib
 
         static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
         {
+            stream_impl_detail::require_window_period<TimeDelta>(context);
             if (output_bound(resolution)) { return; }
             const auto *schema = time_series_schema_at_as<AnyTS>(context, 0);
             if (schema == nullptr || context.scalar_as<TimeDelta>("period") == nullptr) { return; }
@@ -1901,7 +1920,9 @@ namespace hgraph::stdlib
                 current.buffer.pop_front();
             }
             const TimeDelta minimum =
-                min_window_period.value() > TimeDelta{0} ? min_window_period.value() : period.value();
+                min_window_period.value() == stream_impl_detail::omitted_window_minimum_span
+                    ? period.value()
+                    : min_window_period.value();
             if (now - current.buffer.front().first >= minimum)
             {
                 stream_impl_detail::emit_window_result(static_cast<const TSOutputView &>(out), current);
@@ -1910,7 +1931,7 @@ namespace hgraph::stdlib
 
         static auto defaults()
         {
-            return std::tuple{arg<"min_window_period">(TimeDelta{0})};
+            return std::tuple{arg<"min_window_period">(stream_impl_detail::omitted_window_minimum_span)};
         }
     };
 
@@ -1945,7 +1966,7 @@ namespace hgraph::stdlib
             auto &current = state.modify();
             if (ts.modified() && ts.valid())
             {
-                if (current.buffer.size() >= static_cast<std::size_t>(buffer_length.value()))
+                if (std::cmp_greater_equal(current.buffer.size(), buffer_length.value()))
                 {
                     throw std::overflow_error("batch buffer length exceeded");
                 }
@@ -2103,7 +2124,8 @@ namespace hgraph::stdlib
         void take_time_eval(TsSelector &ts, TimeDelta span,
                             RecordableState<TS<DateTime>> &opened, Forward &&forward)
         {
-            const DateTime now = ts.base().last_modified_time();
+            // A source that is gone has no time of its own (hgraph#2608).
+            const DateTime now = ts.valid() ? ts.base().last_modified_time() : ts.base().evaluation_time();
             if (!opened.valid()) { opened.set(now); }
             if (now - opened.value().template checked_as<DateTime>() > span)
             {
@@ -2141,6 +2163,11 @@ namespace hgraph::stdlib
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "take_by_time_delta";
 
+        // The validity that checkpoints sign (component_recovery_plan.md,
+        // hgraph#2608). ``eval`` applies its own.
+        using signature_args = std::tuple<In<"ts", TsVar<"S">>, Scalar<"count", TimeDelta>,
+                                          RecordableState<TS<DateTime>>, Out<TsVar<"S">>>;
+
         static bool requires_(const ResolutionMap &, OperatorCallContext context)
         {
             return context.scalar_as<TimeDelta>("count") != nullptr;
@@ -2152,7 +2179,7 @@ namespace hgraph::stdlib
             if (!has_change_to_forward(ts.base())) { return; }
             stream_impl_detail::take_time_eval(
                 ts, count.value(), opened,
-                [&] { forward_delta(out, ts.base()); });
+                [&] { forward_change(out, ts.base()); });
         }
     };
 
@@ -2186,6 +2213,10 @@ namespace hgraph::stdlib
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "take_delta";
 
+        // As for take_by_time_impl.
+        using signature_args = std::tuple<In<"ts", TsVar<"S">>, Scalar<"count", Int>,
+                                          RecordableState<TS<Int>>, Out<TsVar<"S">>>;
+
         static auto defaults() { return std::tuple{arg<"count">(Int{1})}; }
 
         static void start(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts,
@@ -2200,7 +2231,7 @@ namespace hgraph::stdlib
             if (!has_change_to_forward(ts.base())) { return; }
             stream_impl_detail::take_eval(
                 ts, count.value(), seen,
-                [&] { forward_delta(out, ts.base()); });
+                [&] { forward_change(out, ts.base()); });
         }
     };
 
@@ -2227,6 +2258,10 @@ namespace hgraph::stdlib
         static constexpr bool replays_output_events = true;
         static constexpr auto name = "drop_delta";
 
+        // As for take_by_time_impl.
+        using signature_args = std::tuple<In<"ts", TsVar<"S">>, Scalar<"count", Int>,
+                                          RecordableState<TS<Int>>, Out<TsVar<"S">>>;
+
         static auto defaults() { return std::tuple{arg<"count">(Int{1})}; }
 
         static void eval(In<"ts", TsVar<"S">, InputValidity::Unchecked> ts, Scalar<"count", Int> count,
@@ -2234,7 +2269,7 @@ namespace hgraph::stdlib
         {
             if (!has_change_to_forward(ts.base())) { return; }
             const Int index = stream_impl_detail::recorded_index(seen);
-            if (index > count.value()) { forward_delta(out, ts.base()); }
+            if (index > count.value()) { forward_change(out, ts.base()); }
             // A source lost at this point leaves nothing to publish; the next
             // one lists all its members as added.
             else if (index == count.value() && ts.valid())
@@ -2527,12 +2562,15 @@ namespace hgraph::stdlib
      */
     struct dedup_tss_impl
     {
+        // As for take_by_time_impl.
+        using signature_args = std::tuple<In<"ts", TSS<ScalarVar<"K">>>, Out<TSS<ScalarVar<"K">>>>;
+
         static void eval(In<"ts", TSS<ScalarVar<"K">>, InputValidity::Unchecked> ts,
                          Out<TSS<ScalarVar<"K">>> out)
         {
             if (!ts.valid())
             {
-                stream_impl_detail::clear_lost_members(out.base(), ts.base());
+                forward_change(out.base(), ts.base());
                 return;
             }
             const TSSInputView &set = ts;

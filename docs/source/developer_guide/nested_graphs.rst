@@ -231,9 +231,11 @@ This implements the removal-cycle readability and subsequent expiry in
 Map normally mirrors the authoritative key-set slots directly. If the bound
 key-set handle itself is replaced, the replacement may reuse the same slot ids
 before the old handle can emit erase callbacks. Map therefore alternates two
-``InPlaceGraphSlotStore`` banks for that case: it stops and retires the old
-bank, builds the replacement in the inactive bank, and destroys the retired
-bank only on a later evaluation time. This is the dynamic counterpart of the
+``InPlaceGraphSlotStore`` banks for that case: it stops the children whose key
+left, retires the old bank, moves the children whose key stays into the inactive
+bank, and destroys the retired bank only on a later evaluation time. After such
+a move either bank can hold an entry in the other's memory, so the node destroys
+the entries of both before it releases either. This is the dynamic counterpart of the
 switch A/B protocol and does not introduce per-entry graph payload allocations.
 
 Steady-state nested evaluation avoids temporary pointer bookkeeping. Boundary
@@ -378,6 +380,18 @@ that notification to the parent's current time before recording it in either
 graph.  This makes the newly sampled target visible in the current cycle and
 prevents a stale child clock from attempting to schedule the parent in the
 past.
+
+A child gets one pass in a cycle. A notification for now can still reach a node
+that this pass has already gone by: the child has completed, or it is paused and
+the node is behind its cursor, or the child did not run and the graph of its host
+has gone by the host. The notification is then recorded for the next
+cycle, as feedback is (:doc:`mesh`, "pause / resume"). Recorded for now, it would
+take the place of the child's later wake and be discarded with the parent's
+completed pass, and an alarm set for a later cycle would never fire
+(hgraph#2432). A node that is still ahead of the pause keeps its notification
+for now, because the resumed pass reaches it. A child paused at its first node
+has gone by none (hgraph#2613). That does not change the child's
+next wake, which holds later times only.
 
 Rejected explicitly at compilation, with a clear error:
 
@@ -860,9 +874,10 @@ graph ops (no separate engine/clock object; see the recorded decision):
   map is idle, and the heap cost two ``O(log n)`` operations per child per
   cycle (plus a clock lookup per push in ``mesh``) for a set whose order is
   irrelevant. Future deadlines keep using the heap; the bit set is drained
-  into the evaluation candidates at the start of the next map evaluation,
-  bits raised during an evaluation are dropped exactly as the heap's stale
-  due entries were, and removal of an entry clears its bit.
+  into the evaluation candidates at the start of the next map evaluation, and
+  removal of an entry clears its bit. A bit raised while the map is evaluating
+  names a child that this pass has not run (one that has run is due in the next
+  cycle), so the map runs it before the pass ends (hgraph#2334).
 
 The push tells a keyed parent *when* but not *which child*. For ``map_`` and
 ``mesh_`` that identity matters: both operators keep sparse child worklists,
@@ -935,6 +950,55 @@ child is due instead:
   had cleared its future-schedule flag. ``ordered_reduce`` re-admits the link
   that was evaluating, which had left its due heap. In every case a recheck of
   a child that is not due only queues it again at its deadline.
+
+A retired wake also takes the cycle's deltas with it: a key added, a source
+moved or a list resized in the abandoned cycle is not reported again. Before it
+retires a node's wake, the cleanup therefore calls the node's optional
+``NodeOps::pass_abandoned_impl`` if that node was still due, whether it raised,
+was paused or was never reached. Every keyed host implements it by setting one
+flag and dropping the position at which a paused pass would have resumed. The
+hook runs ``noexcept`` and only sets plain state. The host's next pass consumes
+the flag and compares whole state instead of deltas (hgraph#2376, hgraph#2377):
+
+- ``map_`` and ``mesh_`` compare the key set with their children, rebind every
+  child, and publish the removals they missed. ``map_`` also erases published
+  elements whose key has left, because the source may since have erased the
+  slot.
+- ``reduce`` reconciles every leaf and rebuilds its structure. Ordered
+  ``reduce`` checks its size again and rebinds from the first link.
+- the dynamic-TSL ``map_`` rebinds every child.
+- ``mesh_`` also ends every wait: a parked requester is offered again, and a
+  link that was not answered is asked for again (:doc:`mesh`).
+
+**A first evaluation is kept** (hgraph#2434, hgraph#2454). The first pass of a
+nested graph after its start is the exception to all of this. A node that was due
+in that cycle and that the failed pass did not reach has never observed anything,
+and nothing would ask for it again. The cleanup makes it due one step (``MIN_TD``)
+later instead, tagged alarms included, whatever made it due: the graph's start,
+the sampling of its inputs, a tick from outside or an earlier node of the same
+graph. The graph wakes its host then through its ordinary registration. The rule
+applies at every depth and to every host, whether the pass never came to the graph
+or stopped inside it:
+
+- A node that ran, also one that raised, has had its evaluation and loses its wake
+  as above. A paused node has not finished, so it is kept.
+- A node that was not due gains nothing.
+- Before the kept nodes run, their valid inputs are sampled in that cycle, so they
+  read what they would if the graph had started then: ``modified`` is true, and a
+  set or dictionary lists every member as added, also when its source has moved or
+  is an earlier node of the graph.
+- If that pass fails too, the nodes that no pass has reached are kept again.
+- A graph that has completed a pass is not covered.
+- Nor is a graph that started in an earlier cycle and that no pass has come to
+  yet: what an alarm or a tick made due there is retired as above.
+
+The graph header's ``first_pass_from`` holds the first node that no pass has
+reached yet, taken from the evaluation cursor when a pass fails, and is cleared when
+a pass completes.
+
+That pass costs one walk of the host's children, once per abandoned pass. A
+host that was not due keeps its incremental path. The flag is not part of a
+component checkpoint.
 
 Each keyed host also records the child it is evaluating, in one store before the
 child runs and one clear after it returns or pauses (``evaluating_slot_plus_one``
@@ -1161,7 +1225,12 @@ input(s) — an operator like the rest of the family
 - **Key lifecycle is driven by ``__keys__: TSS[K]``**. Wiring supplies either
   the explicit ``__keys__`` argument or an inferred key set from the
   multiplexed inputs. The runtime treats the key-set slot layout as
-  authoritative: first bind and source re-point rebuild from live key slots;
+  authoritative: first bind builds from live key slots. When the source is
+  re-pointed, a key that both sources hold keeps its child, with its state, its
+  deadline and its output element, and the entry takes the slot the new source
+  gives the key. The other children stop, and new keys get new children. The
+  kept child's input reads the move (TS-15), so its result reports the net
+  change (hgraph#2483);
   ordinary key ticks create or destroy children from ``slot_added`` /
   ``slot_removed``. Multiplexed TSD membership only affects element binding,
   not child existence. An invalid or unbound ``__keys__`` source stops all
@@ -1176,7 +1245,12 @@ input(s) — an operator like the rest of the family
   load-bearing: the child graph (subscriber) tears down before the key source
   it observes. A direct key-source handle replacement alternates two stores so
   the stopped old generation survives the replacement cycle even when the new
-  source reuses its slot ids immediately.
+  source reuses its slot ids immediately. A kept entry moves back from the
+  retired store by exchanging slot memory (``move_entry_to``), so neither it nor
+  its graph is relocated. Schedules name children by slot, so the move drops
+  them and the next evaluation looks at every child once. It binds them all to
+  the new source before the first one runs. The move costs one key lookup per
+  child.
 - **Child boundary args** are sourced per ordinal (``MapArgSource``): the
   **element** binds to the parent TSD input's bound output child *at the
   entry's key*; if that key is absent from a multiplexed TSD, the child input

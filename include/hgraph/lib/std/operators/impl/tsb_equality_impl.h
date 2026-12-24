@@ -10,9 +10,12 @@
 #include <hgraph/types/static_node.h>
 #include <hgraph/types/subgraph_wiring.h>
 
+#include <ankerl/unordered_dense.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -47,6 +50,12 @@ namespace hgraph::stdlib::tsb_equality_detail
         Kind kind{Kind::Value};
         /// One plan per member, or the one plan of a dictionary's elements.
         std::vector<PairPlan> members{};
+        /// The position on the right of each member, where the two bundles have
+        /// their fields in different orders; empty where the positions agree.
+        std::vector<std::size_t> rhs_positions{};
+        /// The members stand for one whole value: a member that is missing on
+        /// both sides is equal.
+        bool whole{false};
     };
 
     [[nodiscard]] inline bool is_fixed_list(const TSValueTypeMetaData &schema) noexcept
@@ -106,6 +115,74 @@ namespace hgraph::stdlib::tsb_equality_detail
         }
     }
 
+    /** For each field of ``lhs`` the position of the field of that name in
+        ``rhs``, empty when they are the same positions. */
+    [[nodiscard]] inline std::vector<std::size_t> positions_by_name(const TSValueTypeMetaData &lhs,
+                                                                    const TSValueTypeMetaData &rhs)
+    {
+        if (lhs.field_count() != rhs.field_count())
+        {
+            throw std::invalid_argument("eq_: two bundles of one declared type have different fields");
+        }
+        ankerl::unordered_dense::map<std::string_view, std::size_t> by_name;
+        for (std::size_t index = 0; index < rhs.field_count(); ++index)
+        {
+            by_name.emplace(rhs.fields()[index].name, index);
+        }
+        std::vector<std::size_t> positions;
+        positions.reserve(lhs.field_count());
+        bool same = true;
+        for (std::size_t index = 0; index < lhs.field_count(); ++index)
+        {
+            const auto found = by_name.find(lhs.fields()[index].name);
+            if (found == by_name.end())
+            {
+                throw std::invalid_argument("eq_: two bundles of one declared type have different fields");
+            }
+            positions.push_back(found->second);
+            same = same && found->second == index;
+        }
+        if (same) { positions.clear(); }
+        return positions;
+    }
+
+    /** The plan for two schemas that a declaration makes one type. They can
+        differ in the names of their bundles and the order of the fields, which
+        pair by name. ``whole``: inside a value that is compared whole. */
+    [[nodiscard]] inline PairPlan make_plan_by_name(const TSValueTypeMetaData &lhs, const TSValueTypeMetaData &rhs,
+                                                    bool whole = false)
+    {
+        if (&lhs == &rhs) { return whole ? PairPlan{} : make_plan(lhs); }
+        PairPlan plan;
+        switch (lhs.kind)
+        {
+            case TSTypeKind::TSB:
+                plan.kind          = PairPlan::Kind::Members;
+                plan.whole         = whole || !compares_by_member(lhs);
+                plan.rhs_positions = positions_by_name(lhs, rhs);
+                plan.members.reserve(lhs.field_count());
+                for (std::size_t index = 0; index < lhs.field_count(); ++index)
+                {
+                    const auto position = plan.rhs_positions.empty() ? index : plan.rhs_positions[index];
+                    plan.members.push_back(
+                        make_plan_by_name(*lhs.fields()[index].type, *rhs.fields()[position].type, plan.whole));
+                }
+                return plan;
+            case TSTypeKind::TSL:
+                if (!is_fixed_list(lhs)) { return plan; }
+                plan.kind  = PairPlan::Kind::Members;
+                plan.whole = whole || !has_equality(lhs);
+                plan.members.assign(lhs.fixed_size(),
+                                    make_plan_by_name(*lhs.element_ts(), *rhs.element_ts(), plan.whole));
+                return plan;
+            case TSTypeKind::TSD:
+                plan.kind = PairPlan::Kind::Dictionary;
+                plan.members.push_back(make_plan_by_name(*lhs.element_ts(), *rhs.element_ts(), whole));
+                return plan;
+            default: return whole ? plan : make_plan(lhs);
+        }
+    }
+
     [[nodiscard]] inline std::optional<bool> compare(const PairPlan &plan, const TSInputView &lhs,
                                                      const TSInputView &rhs);
 
@@ -127,7 +204,8 @@ namespace hgraph::stdlib::tsb_equality_detail
     }
 
     /** The answer for one pair, empty when it has none: a side is unbound or
-        has no value, or no member pair has both sides. Once one member pair has
+        has no value, or no member pair has both sides. A pair without members,
+        such as two zero-length lists, is equal. Once one member pair has
         an answer, a pair without one, on one side or on both, is a difference
         (hgraph#2473). */
     [[nodiscard]] inline std::optional<bool> compare(const PairPlan &plan, const TSInputView &lhs,
@@ -140,11 +218,17 @@ namespace hgraph::stdlib::tsb_equality_detail
             {
                 // An unbound side has no members to read (hgraph#2561).
                 if (!lhs.bound() || !rhs.bound()) { return std::nullopt; }
-                bool answered = false, equal = true;
+                // No member can be missing or differ: two published ones are equal (hgraph#2600).
+                if (plan.members.empty()) { return left && right ? std::optional{true} : std::nullopt; }
+                if (plan.whole && (!left || !right)) { return std::nullopt; }
+                bool answered = plan.whole, equal = true;
                 for (std::size_t index = 0; index < plan.members.size(); ++index)
                 {
-                    const auto member = compare(plan.members[index], lhs.indexed_child_at(index),
-                                                rhs.indexed_child_at(index));
+                    const auto lhs_member = lhs.indexed_child_at(index);
+                    const auto rhs_member =
+                        rhs.indexed_child_at(plan.rhs_positions.empty() ? index : plan.rhs_positions[index]);
+                    if (plan.whole && !lhs_member.valid() && !rhs_member.valid()) { continue; }
+                    const auto member = compare(plan.members[index], lhs_member, rhs_member);
                     answered = answered || member.has_value();
                     equal    = equal && member.value_or(false);
                     if (answered && !equal) { return false; }
@@ -227,6 +311,33 @@ namespace hgraph::stdlib::tsb_equality_detail
                 return;
             }
             if (const auto equal = compare(plan.get(), left, right)) { out.set(*equal); }
+        }
+    };
+
+    /**
+     * ``eq_`` over two TSBs that a list declares as one type, such as an unnamed
+     * bundle beside a named one (hgraph#2549). It binds each bundle as the type
+     * it has and pairs the fields by name. Checkpoints sign a node's name and
+     * the types it binds, so with those of ``eq_tsb`` an image of 0.9.41, which
+     * had ``eq_tsb`` here, still loads (hgraph#2634): do not change either.
+     */
+    struct eq_tsb_by_name
+    {
+        static constexpr auto name = eq_tsb::name;
+
+        static const NodeCheckpointOps &checkpoint_ops() noexcept { return eq_tsb::checkpoint_ops(); }
+
+        static void start(In<"lhs", TsVar<"L">, InputValidity::Unchecked> lhs,
+                          In<"rhs", TsVar<"R">, InputValidity::Unchecked> rhs, State<PairPlan> plan)
+        {
+            const TSInputView &left  = lhs;
+            const TSInputView &right = rhs;
+            plan.set(make_plan_by_name(*left.schema(), *right.schema()));
+        }
+
+        static void eval(In<"lhs", TsVar<"L">> lhs, In<"rhs", TsVar<"R">> rhs, State<PairPlan> plan, Out<TS<Bool>> out)
+        {
+            if (const auto equal = compare(plan.get(), lhs, rhs)) { out.set(*equal); }
         }
     };
 

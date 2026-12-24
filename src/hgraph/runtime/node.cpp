@@ -212,6 +212,21 @@ namespace hgraph
         update_graph_wake(next_scheduled_time());
     }
 
+    void NodeScheduler::defer_due(DateTime when) const noexcept
+    {
+        if (state_ == nullptr) { return; }
+        auto &events = state_->events;
+        const auto first = events.begin() + static_cast<std::ptrdiff_t>(state_->events_head);
+        for (auto event = first; event != events.end() && event->first <= now_; ++event)
+        {
+            event->first = when;
+            if (!event->second.has_value()) { continue; }
+            if (const auto tag = state_->tags.find(*event->second); tag != state_->tags.end()) { tag->second = when; }
+        }
+        std::sort(first, events.end());
+        events.erase(std::unique(first, events.end()), events.end());
+    }
+
     NodeSchedulerState NodeScheduler::checkpoint_state(const NodeSchedulerCheckpoint &image, DateTime restart)
     {
         NodeSchedulerState restored;

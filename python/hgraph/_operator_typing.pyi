@@ -91,7 +91,7 @@ class _add__Operator(_Protocol):
        Policy used when adding a calendar period to a date whose day does not exist in the target month. Optional in overloads that show ``= ...``.
 
     ``__strict__`` : scalar; ``bool``
-       When true, wait until both operands are valid. Non-strict overloads may forward the valid operand when the other is absent. Optional in overloads that show ``= ...``.
+       Accepted by the tuple overload only. When true, the default, wait until both tuples are valid; when false, forward the valid one while the other is absent. Optional in overloads that show ``= ...``.
 
     Returns
     ~~~~~~~
@@ -465,7 +465,7 @@ class _at_zone_Operator(_Protocol):
 at_zone: _at_zone_Operator
 
 class _batch_Operator(_Protocol):
-    """Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if a positive ``buffer_length`` is exceeded.
+    """Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if ``buffer_length`` is exceeded; zero or less leaves no room.
 
     Parameters
     ~~~~~~~~~~
@@ -1542,6 +1542,9 @@ class _divmod__Operator(_Protocol):
     ``rhs`` : time-series; ``TS[int]``, ``TS[float]``
        Divisor.
 
+    ``divide_by_zero`` : scalar; ``DivideByZero``
+       Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick.
+
     Returns
     ~~~~~~~
 
@@ -1560,6 +1563,10 @@ class _divmod__Operator(_Protocol):
     - ``divmod_(lhs: TS[float], rhs: TS[float]) -> TSL[TS[float], 2]``
     - ``divmod_(lhs: TS[int], rhs: TS[float]) -> TSL[TS[float], 2]``
     - ``divmod_(lhs: TS[float], rhs: TS[int]) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero) -> TSL[TS[int], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]``
 
     Time-series parameters accept wiring ports and compatible plain
     values that can be lifted to constant sources. Generic names use
@@ -1574,6 +1581,14 @@ class _divmod__Operator(_Protocol):
     def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | float) -> _WiringPort: ...
     @_overload
     def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | int) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | int, divide_by_zero: _DivideByZero) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | float, divide_by_zero: _DivideByZero) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | float, divide_by_zero: _DivideByZero) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | int, divide_by_zero: _DivideByZero) -> _WiringPort: ...
     def __getitem__(self, item: _Any, /) -> _Self: ...
 
 divmod_: _divmod__Operator
@@ -1628,7 +1643,7 @@ class _drop_Operator(_Protocol):
 drop: _drop_Operator
 
 class _eq__Operator(_Protocol):
-    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections. Fixed lists and bundles compare element by element once an element has a value on both sides. An element without a value, on one side or on both, then makes them unequal. Two dictionaries are equal when they have the same keys and the elements under each key compare equal by these rules; elements with nothing to compare are unequal. A dictionary that has never ticked compares as an empty one.
+    """Compare two current values for equality. Python's ``lhs == rhs`` syntax wires this operator, including structural overloads for hgraph collections. Fixed lists and bundles compare element by element once an element has a value on both sides. An element without a value, on one side or on both, then makes them unequal. Two dictionaries are equal when they have the same keys and the elements under each key compare equal by these rules; elements with nothing to compare are unequal, except that two zero-length lists are equal. A dictionary that has never ticked compares as an empty one.
 
     Parameters
     ~~~~~~~~~~
@@ -1707,7 +1722,7 @@ class _eq__Operator(_Protocol):
 eq_: _eq__Operator
 
 class _evaluation_time_in_range_Operator(_Protocol):
-    """``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads).
+    """``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads). A daily window whose start is after its end crosses midnight.
 
     Parameters
     ~~~~~~~~~~
@@ -2192,7 +2207,7 @@ class _from_data_frame_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``, and raises if there is none. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -2242,7 +2257,7 @@ class _from_data_frame_batches_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``, and raises if there is none. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -3574,7 +3589,7 @@ class _keys__Operator(_Protocol):
 keys_: _keys__Operator
 
 class _lag_Operator(_Protocol):
-    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. Duration lag loses no value and keeps arrival order: at most one value comes out in each cycle, and overdue values follow in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the new period. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
+    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. Duration lag loses no value and keeps arrival order: at most one value comes out in each cycle, and overdue values follow in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the new period. @note Cost: O(delta) per tick. Tick-count lag retains up to ``period`` pending deltas. Duration lag retains every arrival that has not come out yet: those of the last ``period``, those before a ``TS[timedelta]`` period is valid, and the overdue ones that follow one in each cycle.
 
     Parameters
     ~~~~~~~~~~
@@ -4357,7 +4372,7 @@ class _mean_Operator(_Protocol):
 mean: _mean_Operator
 
 class _merge_Operator(_Protocol):
-    """Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
+    """Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do. A checkpoint records when each source last changed, so the choice is the same after a restart.
 
     Parameters
     ~~~~~~~~~~
@@ -4832,7 +4847,7 @@ class _month_of_year_Operator(_Protocol):
 month_of_year: _month_of_year_Operator
 
 class _mul__Operator(_Protocol):
-    """Multiply two values, including numeric promotion and collection broadcasting. Python's ``lhs * rhs`` syntax uses the normal strict overload. Call ``mul_`` directly to select non-strict validity behaviour where it is supported.
+    """Multiply two values, including numeric promotion and collection broadcasting. Python's ``lhs * rhs`` syntax wires this operator.
 
     Parameters
     ~~~~~~~~~~
@@ -4856,7 +4871,7 @@ class _mul__Operator(_Protocol):
 
     .. code-block:: python
 
-       scaled = hg.mul_(price, quantity, __strict__=True)
+       scaled = price * quantity  # equivalent to hg.mul_(price, quantity)
 
     Accepted native overloads:
 
@@ -5334,7 +5349,7 @@ class _pow__Operator(_Protocol):
        Exponent.
 
     ``divide_by_zero`` : scalar; ``DivideByZero``
-       Policy used by overloads where a negative exponent would divide by a zero base.
+       Policy used when a zero base has a negative exponent. An integer result has no NaN or infinity, so those two raise.
 
     Returns
     ~~~~~~~
@@ -8365,10 +8380,10 @@ class _window_Operator(_Protocol):
        Values to retain.
 
     ``period`` : scalar; ``int``, ``timedelta``
-       Maximum tick count or elapsed horizon.
+       Maximum tick count or elapsed horizon. Wiring rejects a negative period.
 
     ``min_window_period`` : scalar; ``int``, ``timedelta``
-       Optional minimum population before output becomes valid. Optional in overloads that show ``= ...``.
+       Minimum tick count or elapsed span before output becomes valid. Omission waits for the full period; an explicit zero is ready on the first tick. Optional in overloads that show ``= ...``.
 
     Returns
     ~~~~~~~

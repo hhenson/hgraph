@@ -390,7 +390,7 @@ same policies for float/mixed numeric overloads; ``Int // Int`` accepts ``Error`
 ``NoTick``, ``Zero`` and ``One``. ``mod_`` accepts ``Nan`` / ``Inf`` / ``NoTick`` for
 float/mixed numeric overloads, while ``Int % Int`` only treats ``NoTick`` specially;
 the other zero-divisor cases throw. ``pow_`` applies the policy only for
-``0 ** negative``.
+``0 ** negative``; ``Int ** Int`` accepts ``Error``, ``NoTick``, ``Zero`` and ``One``.
 
 Comparison
 ~~~~~~~~~~

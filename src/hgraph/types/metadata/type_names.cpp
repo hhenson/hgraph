@@ -132,6 +132,27 @@ namespace hgraph
 
         const TSValueTypeMetaData *parse_ts(std::string_view name, int depth);
 
+        /** The schema that earlier releases called ``name``, or null. A name is
+            all there is to go by, so two such schemas cannot be told apart. */
+        template <typename Find>
+        [[nodiscard]] auto find_by_released_name(std::string_view name, Find &&find) -> decltype(find(name))
+        {
+            decltype(find(name)) result = nullptr;
+            for (const std::string &candidate : TypeRegistry::instance().names_released_as(name))
+            {
+                const auto *meta = find(candidate);
+                if (meta == nullptr) { continue; }
+                if (result != nullptr)
+                {
+                    throw std::invalid_argument(fmt::format(
+                        "type name: '{}' was the name of both '{}' and '{}' in earlier releases", name,
+                        result->name(), meta->name()));
+                }
+                result = meta;
+            }
+            return result;
+        }
+
         const ValueTypeMetaData *parse_value(std::string_view name, int depth)
         {
             enter(name, depth);
@@ -144,6 +165,12 @@ namespace hgraph
             if (const auto *meta = registry.named_enum(name); meta != nullptr) { return meta; }
             if (const auto *meta = registry.named_opaque_python(name); meta != nullptr) { return meta; }
             if (const auto *any = registry.any(); name == any->name()) { return any; }
+            if (const auto *meta = find_by_released_name(
+                    name, [&](std::string_view now) { return registry.value_type(now); });
+                meta != nullptr)
+            {
+                return meta;
+            }
 
             std::string_view family;
             std::string_view args;
@@ -244,6 +271,12 @@ namespace hgraph
             auto &registry = TypeRegistry::instance();
             name           = trim(name);
             if (const auto *meta = registry.time_series_type(name); meta != nullptr) { return meta; }
+            if (const auto *meta = find_by_released_name(
+                    name, [&](std::string_view now) { return registry.time_series_type(now); });
+                meta != nullptr)
+            {
+                return meta;
+            }
 
             std::string_view family;
             std::string_view args;
@@ -371,13 +404,19 @@ namespace hgraph
                 fmt::format("type value: '{}' is not a serialised type (ts:, scalar: or size:)", serialised));
         }
 
-        if (const auto canonical = serialise_type_value(type); canonical != serialised)
+        // An earlier release wrote the name the type had then.
+        const auto canonical = serialise_type_value(type);
+        const auto colon     = canonical.find(':') + 1;
+        if (canonical != serialised &&
+            canonical.substr(0, colon) + registry.released_name(std::string_view{canonical}.substr(colon)) != serialised)
         {
             throw std::invalid_argument(fmt::format(
                 "type value: '{}' is not the canonical spelling of its type ('{}')", serialised, canonical));
         }
         const std::lock_guard lock(cache.mutex);
-        if (cache.generation == generation) { cache.entries.emplace(std::string{serialised}, type); }
+        // Under its present name only: what a released name stands for can
+        // change with the next declaration.
+        if (cache.generation == generation) { cache.entries.emplace(canonical, type); }
         return type;
     }
 }  // namespace hgraph

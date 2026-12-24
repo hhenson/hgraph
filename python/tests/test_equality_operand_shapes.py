@@ -34,7 +34,9 @@ from hgraph import (
     TimeSeriesSchema,
     WindowSize,
     WiringError,
+    component,
     compute_node,
+    const,
     eq_,
     graph,
     map_,
@@ -363,11 +365,18 @@ def test_missing_members(row, kind, op):
 
 
 IntList = TSL[TS[int], Size[2]]
+EmptyList = TSL[TS[int], Size[0]]
+
+
+class WithEmptyList(TimeSeriesSchema):
+    x: EmptyList
+    b: TS[int]
 
 
 class DictionaryRow(NamedTuple):
     """``eq_`` over two ``TSD[int, element]``. ``expected`` is the result of
-    0.5.41 too, except for ``other_key``; before hgraph#2489 a gap on both sides compared equal."""
+    0.5.41 too, except for ``other_key``; before hgraph#2489 a gap on both sides compared equal.
+    The ``empty_list`` rows were not run on 0.5.41."""
 
     element: object
     left: list
@@ -405,6 +414,21 @@ DICTIONARY_ROWS = {
     "float": DictionaryRow(TS[float], [{7: 1.0}, {7: 2.0}], [{7: 1.0 + 1e-12}, None], [True, False]),
     "float_in_list": DictionaryRow(
         TSL[TS[float], Size[2]], [{7: {0: 1.0, 1: 1.0}}, {7: {1: 2.0}}], [{7: {0: 1.0, 1: 1.0 + 1e-12}}, None], [True, False]
+    ),
+    # Two published zero-length lists are equal (hgraph#2600); the second cycle adds a key on one side.
+    "empty_list": DictionaryRow(EmptyList, [{7: ()}, {8: ()}], [{7: ()}, None], [True, False]),
+    "empty_list_in_list": DictionaryRow(
+        TSL[EmptyList, Size[2]], [{7: {0: (), 1: ()}}, {8: {0: (), 1: ()}}], [{7: {0: (), 1: ()}}, None], [True, False]
+    ),
+    "empty_list_in_bundle": DictionaryRow(
+        TSB[WithEmptyList], [{7: {"x": (), "b": 1}}, {7: {"b": 2}}], [{7: {"x": (), "b": 1}}, None], [True, False]
+    ),
+    "empty_list_in_dictionary": DictionaryRow(
+        TSD[int, EmptyList], [{7: {1: ()}}, {7: {2: ()}}], [{7: {1: ()}}, None], [True, False]
+    ),
+    # Published on one side only: still a difference.
+    "empty_list_left": DictionaryRow(
+        TSB[WithEmptyList], [{7: {"x": (), "b": 1}}, None], [{7: {"b": 1}}, {7: {"x": ()}}], [False, True]
     ),
 }
 
@@ -487,6 +511,7 @@ ELEMENTS = {
     "nested": (TSB[Deep], {"x": {"a": 1, "b": 2}, "b": 3}),
     "with_dictionary": (TSB[WithDictionary], {"d": {1: 1}, "b": 2}),
     "with_list": (TSB[WithList], {"x": {0: 1, 1: 2}, "b": 3}),
+    "with_empty_list": (TSB[WithEmptyList], {"x": (), "b": 3}),
 }
 
 
@@ -578,3 +603,179 @@ def test_an_operand_that_never_ticked_has_no_result(kind, op, equal):
     assert not eval_node(g, [None, None], [value, value])
     assert eval_node(g, [None, value], [value, None]) == [None, equal]
     assert eval_node(g, [value, None], [None, value]) == [None, equal]
+
+
+@compute_node
+def _named(a: TS[int]) -> Named:
+    return {"a": a.value, "b": 2}
+
+
+@compute_node
+def _unnamed(a: TS[int]) -> Unnamed:
+    return {"a": a.value, "b": 2}
+
+
+@compute_node
+def _reordered(a: TS[int]) -> Reordered:
+    return {"b": 2, "a": a.value}
+
+
+@pytest.mark.parametrize("lhs, rhs", list(itertools.product([_named, _unnamed, _reordered], repeat=2)))
+def test_list_elements_compare_as_the_declared_bundle(lhs, rhs):
+    """The list names the bundle, whatever node supplies the element (hgraph#2549)."""
+    declared = TSL[Named, Size[1]]
+
+    def compare(operator):
+        @graph
+        def g(a: TS[int], b: TS[int]) -> TS[bool]:
+            return operator(declared.from_ts(lhs(a)), declared.from_ts(rhs(b)))
+
+        return eval_node(g, [2, 2, 3], [2, 3, 3])
+
+    assert compare(eq_) == [True, False, True]
+    assert compare(ne_) == [False, True, False]
+
+
+@pytest.mark.parametrize("op, equal", [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("swapped", [False, True], ids=["reordered_right", "reordered_left"])
+def test_list_elements_with_a_window_compare_whole(op, equal, swapped):
+    """The fields pair by name, and one missing on both sides is equal, as for
+    two bundles of the declared type (hgraph#2634)."""
+    declared, other = TSB[WithWindow], TSB[ts_schema(w=Window, b=TS[int])]
+
+    @compute_node
+    def through_ref(ts: REF[other]) -> REF[other]:
+        return ts.value
+
+    @graph
+    def g(a: TS[int], b: TS[int], a_field: TS[int], b_field: TS[int]) -> TS[bool]:
+        sides = [
+            declared.from_ts(b=a_field, w=to_window(a, 2, 1)),
+            through_ref(other.from_ts(w=to_window(b, 2, 1), b=b_field)),
+        ]
+        lists = [TSL[declared, Size[1]].from_ts(side) for side in sides]
+        return op(*(reversed(lists) if swapped else lists))
+
+    results = eval_node(g, [1, None, 2, None], [1, None, 3, None], [None, 5, None, None], [None, None, None, 5])
+    assert results[:3] == [equal, not equal, not equal]
+    results = eval_node(g, [1, 2, None], [1, 2, None], [None, None, 5], [None, None, 5])
+    assert results == [equal, equal, equal]
+
+
+def test_list_elements_of_nested_bundles_compare_by_name():
+    """At every depth: the fields of a bundle in a bundle can be in another order too."""
+    other = TSB[ts_schema(b=TS[int], x=Reordered)]
+
+    @compute_node
+    def deep(a: TS[int]) -> TSB[Deep]:
+        return {"x": {"a": a.value, "b": 2}, "b": 3}
+
+    @compute_node
+    def reordered_deep(a: TS[int]) -> other:
+        return {"b": 3, "x": {"b": 2, "a": a.value}}
+
+    declared = TSL[TSB[Deep], Size[2]]
+
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        return eq_(declared.from_ts(deep(a), deep(a)), declared.from_ts(reordered_deep(b), deep(a)))
+
+    assert eval_node(g, [2, 3, None], [2, None, 3]) == [True, False, True]
+
+
+class Parity(TimeSeriesSchema):
+    parity_of: TS[int]
+
+
+class Listed(TimeSeriesSchema):
+    listed_parity_of: TS[int]
+
+
+ParityList = TSL[TSB[Listed], Size[1]]
+
+
+@compute_node(overloads=eq_)
+def eq_parity(lhs: TSB[Parity], rhs: TSB[Parity]) -> TS[bool]:
+    return lhs.parity_of.value % 2 == rhs.parity_of.value % 2
+
+
+@compute_node(overloads=eq_)
+def eq_parity_list(lhs: ParityList, rhs: ParityList) -> TS[bool]:
+    return lhs[0].listed_parity_of.value % 2 == rhs[0].listed_parity_of.value % 2
+
+
+@compute_node
+def _parity(a: TS[int]) -> TSB[Parity]:
+    return {"parity_of": a.value}
+
+
+@compute_node
+def _unnamed_parity(a: TS[int]) -> TSB[ts_schema(parity_of=TS[int])]:
+    return {"parity_of": a.value}
+
+
+@compute_node
+def _parity_list(a: TS[int]) -> ParityList:
+    return {0: {"listed_parity_of": a.value}}
+
+
+@compute_node
+def _unnamed_parity_list(a: TS[int]) -> TSL[TSB[ts_schema(listed_parity_of=TS[int])], Size[1]]:
+    return {0: {"listed_parity_of": a.value}}
+
+
+@pytest.mark.parametrize("op, equal", [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("declared, named, unnamed", [
+    (TSB[Parity], _parity, _unnamed_parity),
+    (ParityList, _parity_list, _unnamed_parity_list),
+], ids=["bundle", "list"])
+def test_an_overload_compares_list_elements_of_another_type(op, equal, declared, named, unnamed):
+    """An application's own ``eq_`` over a bundle, or over a list, also takes
+    the elements that a list declares as that type (hgraph#2634)."""
+
+    @graph
+    def g(a: TS[int], b: TS[int], swapped: bool) -> TS[bool]:
+        lists = [TSL[declared, Size[1]].from_ts(named(a)), TSL[declared, Size[1]].from_ts(unnamed(b))]
+        return op(*(reversed(lists) if swapped else lists))
+
+    for swapped in (False, True):
+        assert eval_node(g, [2, 3, 5], [4, None, 7], swapped) == [equal, not equal, equal]
+
+
+class WithComponent(TimeSeriesSchema):
+    component_parity_of: TS[int]
+
+
+@component
+def _parity_of(ts: TS[int]) -> TS[int]:
+    return ts % const(2)
+
+
+@graph(overloads=eq_)
+def eq_parity_component(lhs: TSB[WithComponent], rhs: TSB[WithComponent]) -> TS[bool]:
+    return _parity_of(lhs.component_parity_of) == rhs.component_parity_of % const(2)
+
+
+@compute_node
+def _with_component(a: TS[int]) -> TSB[WithComponent]:
+    return {"component_parity_of": a.value}
+
+
+@compute_node
+def _unnamed_with_component(a: TS[int]) -> TSB[ts_schema(component_parity_of=TS[int])]:
+    return {"component_parity_of": a.value}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_an_overload_with_a_component_compares_every_element(nested):
+    """The element pairs share the component, as the indices of a ``map_`` do."""
+
+    def listed(make, ts):
+        elements = TSL[TSB[WithComponent], Size[2]].from_ts(make(ts), make(ts + const(2)))
+        return TSL[TSL[TSB[WithComponent], Size[2]], Size[2]].from_ts(elements, elements) if nested else elements
+
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        return eq_(listed(_with_component, a), listed(_unnamed_with_component, b))
+
+    assert eval_node(g, [2, 3, 5], [4, None, 7]) == [True, False, True]

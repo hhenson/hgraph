@@ -6,7 +6,20 @@ import pyarrow.compute as pc
 import pytest
 from frozendict import frozendict
 
-from hgraph import CompoundScalar, Frame, Series, TS, TSD, compound_scalar, const, filter_, graph
+from hgraph import (
+    MIN_ST,
+    TS,
+    TSD,
+    CompoundScalar,
+    Frame,
+    Series,
+    combine,
+    compound_scalar,
+    const,
+    filter_,
+    from_data_frame,
+    graph,
+)
 from hgraph._frame import as_arrow_table
 from hgraph.adaptors.data_frame import (
     concat,
@@ -370,3 +383,40 @@ def test_with_columns_keeps_projects_and_accepts_a_column_named_tp_out():
         assert projected.column_names == ["k", "c"] and projected.to_pylist()[0] == {"k": "a", "c": 7}
     [named] = eval_node(named_tp_out, [pa.table({"k": ["a"], "_tp_out": [1]})], [5])
     assert named.column_names == ["k", "_tp_out"] and named.to_pylist() == [{"k": "a", "_tp_out": 5}]
+
+
+@pytest.mark.parametrize(
+    ("numbers", "names", "expected"),
+    [
+        ((1,), ("x", "y", "z"), [(1, "x"), (None, "y"), (None, "z")]),
+        ((1, 2, 3), ("x",), [(1, "x"), (2, None), (3, None)]),
+        (None, ("x", "y"), [(None, "x"), (None, "y")]),
+        ((1,), None, [(1, None)]),
+    ],
+)
+def test_combine_keeps_every_row_of_the_longest_column(numbers, names, expected):
+    """hgraph#2365: the first column set the length, and the others were cut or padded to it."""
+
+    @dataclass(frozen=True)
+    class Columns(CompoundScalar):
+        number: int
+        text: str
+
+    @graph
+    def g(number: TS[tuple[int, ...]], text: TS[tuple[str, ...]]) -> TS[Frame[Columns]]:
+        return combine[TS[Frame[Columns]]](number=number, text=text)
+
+    [frame] = eval_node(g, number=[numbers], text=[names])
+    rows = as_arrow_table(frame).to_pylist()
+    assert [(row["number"], row["text"]) for row in rows] == expected
+
+
+def test_keyed_from_data_frame_needs_a_value_column():
+    """hgraph#2501: the key column was read as the value too."""
+
+    @graph
+    def g() -> TSD[str, TS[str]]:
+        return from_data_frame[TSD[str, TS[str]]](pa.table({"date": [MIN_ST], "value": ["A"]}), key_col="value")
+
+    with pytest.raises(Exception, match="the frame has no value column"):
+        eval_node(g)

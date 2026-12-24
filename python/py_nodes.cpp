@@ -164,6 +164,16 @@ bool py_wiring_input_is_active(const NodeBuilder &builder, std::span<const std::
   throw std::out_of_range("Python input activity path is out of range");
 }
 
+/** The call shape a checkpoint signs: the node's own, unless its function names
+ * the layout that earlier releases signed (``__checkpoint_layout__``). Then the
+ * images of those releases still load after the node's markers change. */
+[[nodiscard]] std::string py_signed_config(const PyNodeRef &function, std::string config) {
+  constexpr const char *attribute = "__checkpoint_layout__";
+  if (function.record == nullptr || !nb::hasattr(function.record->fn, attribute)) { return config; }
+  const auto layout_size = std::min(config.find_first_of("|;"), config.size());
+  return config.replace(0, layout_size, nb::cast<std::string>(function.record->fn.attr(attribute)));
+}
+
 /** Python adapter state consists only of call leases and caches when the
  * actual user signatures do not request runtime services or semantic local
  * state. Beside RECORDABLE_STATE, STATE is a reconstructible cache. Validate
@@ -195,8 +205,8 @@ bool py_wiring_input_is_active(const NodeBuilder &builder, std::span<const std::
             std::string{marker} + "')");
       }
     }
-    writer.string_field(config);
     const auto function = scalars[prefix + "fn"].checked_as<PyNodeRef>();
+    writer.string_field(prefix.empty() ? py_signed_config(function, config) : std::string{config});
     if (function.record != nullptr &&
         nb::hasattr(function.record->fn, "__closure__") &&
         !function.record->fn.attr("__closure__").is_none()) {

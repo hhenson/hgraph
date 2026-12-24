@@ -288,6 +288,9 @@ namespace hgraph::stdlib
         }
     };
 
+    /** ``divmod_`` without a policy raises on a zero divisor. These nodes have
+        no scalar, because a checkpoint signs a node's scalars and 0.9.41 had
+        none here: its images load only while this stays so (hgraph#2634). */
     struct divmod_ints
     {
         static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TSL<TS<Int>, 2>> out)
@@ -309,6 +312,31 @@ namespace hgraph::stdlib
         }
     };
 
+    /** ``divmod_`` with a given policy for a zero divisor, as released hgraph
+        has it: ``NoTick`` leaves the result as it was. The two parts have no one
+        value that the other policies could give, so for integers those raise as
+        ``Error`` does, and for floats they publish nothing (hgraph#2494). */
+    struct divmod_ints_with_policy
+    {
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs,
+                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TSL<TS<Int>, 2>> out)
+        {
+            if (rhs.value() == 0 && on_zero.value() == DivideByZero::NoTick) { return; }
+            divmod_ints::eval(std::move(lhs), std::move(rhs), std::move(out));
+        }
+    };
+
+    template <typename L, typename R>
+    struct divmod_numbers_with_policy
+    {
+        static void eval(In<"lhs", TS<L>> lhs, In<"rhs", TS<R>> rhs,
+                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TSL<TS<Float>, 2>> out)
+        {
+            if (static_cast<Float>(rhs.value()) == Float{0} && on_zero.value() != DivideByZero::Error) { return; }
+            divmod_numbers<L, R>::eval(std::move(lhs), std::move(rhs), std::move(out));
+        }
+    };
+
     template <typename L, typename R>
     struct pow_numbers
     {
@@ -323,12 +351,20 @@ namespace hgraph::stdlib
                 const Int exponent = rhs.value();
                 if (exponent < 0)
                 {
-                    if (base == 0 && on_zero.value() == DivideByZero::NoTick) { return; }
-                    if (base == 0)
+                    if (base != 0)
                     {
-                        throw std::domain_error("pow_: zero cannot be raised to a negative power");
+                        throw std::domain_error("pow_: negative exponent cannot produce an integer result");
                     }
-                    throw std::domain_error("pow_: negative exponent cannot produce an integer result");
+                    switch (on_zero.value())
+                    {
+                        case DivideByZero::Zero: out.set(Int{0}); return;
+                        case DivideByZero::One: out.set(Int{1}); return;
+                        case DivideByZero::NoTick: return;
+                        case DivideByZero::Error:
+                        case DivideByZero::Nan:
+                        case DivideByZero::Inf:
+                        default: throw std::domain_error("pow_: zero cannot be raised to a negative power");
+                    }
                 }
                 out.set(lifted_kernel_detail::integer_power(base, exponent));
             }
@@ -402,7 +438,7 @@ namespace hgraph::stdlib
             static void eval(In<"ts", TS<T>> ts, Out<TS<T>> out)
             {
                 const T prior = out.valid() ? out.value().template checked_as<T>() : T{};
-                out.set(prior + ts.value());
+                out.set(lifted_kernel_detail::wrapping_add(prior, ts.value()));
             }
         };
 
@@ -421,7 +457,7 @@ namespace hgraph::stdlib
                 }
                 if (!ts.modified()) { return; }
                 const T prior = out.valid() ? out.value().template checked_as<T>() : T{};
-                out.set(prior + ts.value());
+                out.set(lifted_kernel_detail::wrapping_add(prior, ts.value()));
             }
         };
 
@@ -1113,7 +1149,7 @@ namespace hgraph::stdlib
                 numeric_container_stats stats;
                 for_each_container_element<Kind>(container, [&](const ValueView &item) {
                     const Element value = item.checked_as<Element>();
-                    if constexpr (Agg == ContainerAgg::Sum) { stats.sum += value; }
+                    if constexpr (Agg == ContainerAgg::Sum) { stats.sum = lifted_kernel_detail::wrapping_add(stats.sum, value); }
                     else if constexpr (Agg == ContainerAgg::Mean)
                     {
                         stats.mean_sum += numeric_as_float(value);

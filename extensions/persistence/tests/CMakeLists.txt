@@ -48,6 +48,23 @@ if(HGRAPH_PERSISTENCE_WITH_S3)
 endif()
 
 add_test(NAME hgraph_persistence.tests COMMAND hgraph_persistence_tests)
+
+# Integration tier: cases that join the recorder to another operator family or
+# to ``replay``. ``ctest -LE integration`` leaves them out.
+add_executable(hgraph_persistence_integration_tests
+    registry_test_listener.cpp
+    test_empty_frame_recording.cpp
+)
+target_link_libraries(hgraph_persistence_integration_tests
+    PRIVATE
+        hgraph::persistence
+        Catch2::Catch2WithMain
+)
+target_compile_features(hgraph_persistence_integration_tests PRIVATE cxx_std_23)
+add_test(NAME hgraph_persistence.integration_tests COMMAND hgraph_persistence_integration_tests)
+set_tests_properties(hgraph_persistence.integration_tests PROPERTIES LABELS integration)
+
 if(COMMAND hgraph_configure_test_runtime_paths)
     hgraph_configure_test_runtime_paths(hgraph_persistence.tests)
+    hgraph_configure_test_runtime_paths(hgraph_persistence.integration_tests)
 endif()

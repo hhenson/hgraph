@@ -31,7 +31,6 @@ namespace hgraph::stdlib
         clears running state before admitting a same-cycle source tick.
         @param ts Value, collection, or variadic inputs to sum.
         @param reset Optional signal that resets a running sum to its identity.
-        @param __strict__ When true, require every variadic input to be valid.
         @return The running, reduced, or element-wise sum selected by overload resolution.
         @par Python example
         @code{.py}
@@ -487,8 +486,11 @@ namespace hgraph::stdlib
             using Traits = collection_detail::tsl_schema_traits<OutOrElementSchema>;
             static_assert(!Traits::fixed_size_concrete || Traits::fixed_size == unbounded_tsl_size || Traits::fixed_size == size,
                           "to_tsl explicit fixed TSL output size must match the input count");
+            // A size variable names no size, so the inputs give it, as they do for an unbounded list.
             using Result = TSL<typename Traits::element_schema,
-                               Traits::fixed_size == unbounded_tsl_size ? size : Traits::fixed_size>;
+                               !Traits::fixed_size_concrete || Traits::fixed_size == unbounded_tsl_size
+                                   ? size
+                                   : Traits::fixed_size>;
 
             const auto *output_schema = schema_descriptor<Result>::ts_meta();
             collection_detail::validate_to_tsl_inputs(*output_schema->element_ts(), refs);

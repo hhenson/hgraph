@@ -21,7 +21,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <iostream>
+#include <map>
 #include <chrono>
 #include <array>
 #include <map>
@@ -618,6 +620,20 @@ struct ExprFn {
   }
 };
 
+// val + what each of two links reads.
+struct TwoLinkFn {
+  static constexpr auto name = "mesh_two_link_fn";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val, Port<TS<Int>> a,
+                               Port<TS<Int>> b) {
+    using namespace hgraph::stdlib::syntax;
+    Port<TS<Int>> zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+    const auto read = [&](Port<TS<Int>> link) {
+      return wire<stdlib::default_>(w, stdlib::mesh_ref<TS<Int>>(w, link), zero).as<TS<Int>>();
+    };
+    return ((val + read(a)).as<TS<Int>>() + read(b)).as<TS<Int>>();
+  }
+};
+
 // ``ExprFn`` whose output does not tick when the result is unchanged.
 struct DedupExprFn {
   static constexpr auto name = "mesh_dedup_expr_fn";
@@ -845,6 +861,228 @@ struct MeshSetReplayG {
                     .as<MeshSets>();
     return wire<CompareMeshSets>(w, live, wire<ReplayMeshSets>(w, live));
   }
+};
+
+// What instance 1 of a mesh sees, by cycle (from 1): its alarms, and, as
+// cycle * 100 + size, the mesh's key set each time a reader of it runs.
+struct LateKeyTrace {
+  static inline std::vector<Int> alarms{};
+  static inline std::vector<Int> sizes{};
+  static Int cycle(DateTime now) { return (now - MIN_ST) / MIN_TD + 1; }
+};
+
+struct LateKeyAlarm {
+  static constexpr auto name = "mesh_late_key_alarm";
+  static void eval(In<"key", TS<Int>> key, In<"link", TS<Int>> link, NodeScheduler scheduler, DateTime now) {
+    if (key.value() != 1) { return; }
+    if (scheduler.is_scheduled_now()) { LateKeyTrace::alarms.push_back(LateKeyTrace::cycle(now)); }
+    if (link.modified()) { scheduler.schedule(MIN_TD * 3); }
+  }
+};
+
+struct LateKeySize {
+  static constexpr auto name = "mesh_late_key_size";
+  static void eval(In<"key", TS<Int>> key, In<"keys", TSS<Int>> keys,
+                   In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, DateTime now) {
+    if (key.value() != 1) { return; }
+    LateKeyTrace::sizes.push_back(LateKeyTrace::cycle(now) * 100 + static_cast<Int>(keys.values().size()));
+  }
+};
+
+struct LateKeyNoneG {
+  static constexpr auto name = "mesh_late_key_none_g";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>) { return wire<stdlib::const_, TS<Int>>(w, Int{0}); }
+};
+
+struct LateKeyPeerG {
+  static constexpr auto name = "mesh_late_key_peer_g";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> link) { return stdlib::mesh_ref<TS<Int>>(w, link); }
+};
+
+// The key-set reader ranks before the peer reference, or after it.
+template <bool ReaderLast>
+struct LateKeyFn {
+  static constexpr auto name = ReaderLast ? "mesh_late_key_reader_last_fn" : "mesh_late_key_reader_first_fn";
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> link) {
+    using namespace hgraph::stdlib::syntax;
+    auto keys = stdlib::mesh_keys_ref<Int>(w, "late_key_mesh");
+    wire<LateKeyAlarm>(w, key, link);
+    // The two sums put the switch at a higher rank than a reader without ``after``.
+    auto to   = ((link + Int{0}).template as<TS<Int>>() + Int{0}).template as<TS<Int>>();
+    auto peer = wire<stdlib::switch_, TS<Int>>(
+                    w, to, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), to)
+                    .template as<TS<Int>>();
+    if constexpr (ReaderLast) { wire<LateKeySize>(w, key, keys, peer); }
+    else { wire<LateKeySize>(w, key, keys, link); }
+    return peer;
+  }
+};
+
+// What the readers of the mesh's own key set see. An entry of ``log`` is named
+// for its reader and instance ("early 1") and reads "cycle +added -removed".
+struct MissedKeys {
+  static inline std::map<std::string, std::vector<std::string>> log{};
+
+  template <typename Keys>
+  static std::string join(const Keys &keys) {
+    std::vector<Int> sorted;
+    for (const auto &key : keys) { sorted.push_back(key.template checked_as<Int>()); }
+    std::ranges::sort(sorted);
+    std::string text;
+    for (const Int key : sorted) { text += (text.empty() ? "" : ",") + std::to_string(key); }
+    return text;
+  }
+  static void add(std::string_view reader, Int instance, DateTime now, const std::string &text) {
+    log[std::string{reader} + " " + std::to_string(instance)].push_back(
+        std::to_string(LateKeyTrace::cycle(now)) + " " + text);
+  }
+};
+
+template <int Reader>
+struct MissedKeysRead {
+  static constexpr auto name = "mesh_missed_keys_read";
+  static constexpr std::array labels{"early", "late", "passed", "own"};
+  static void eval(In<"key", TS<Int>> key, In<"keys", TSS<Int>> keys,
+                   In<"after", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, DateTime now) {
+    MissedKeys::add(labels[Reader], key.value(), now,
+                    "+" + MissedKeys::join(keys.base().as_set().added()) + " -" +
+                        MissedKeys::join(keys.base().as_set().removed()));
+  }
+};
+
+// Its key ticks once for each time a child is started for it.
+struct MissedKeysChildStart {
+  static constexpr auto name = "mesh_missed_keys_child_start";
+  static void eval(In<"key", TS<Int>> key, In<"owner", TS<Int>, InputActivity::Passive> owner, DateTime now,
+                   Out<TS<Int>> out) {
+    MissedKeys::add("start", owner.value(), now, std::to_string(key.value()));
+    out.set(key.value());
+  }
+};
+
+struct MissedKeysChildG {
+  static constexpr auto name = "mesh_missed_keys_child_g";
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> owner) {
+    return wire<MissedKeysChildStart>(w, key, owner);
+  }
+};
+
+struct MissedKeysMapped {
+  static constexpr auto name = "mesh_missed_keys_mapped";
+  static void eval(In<"key", TS<Int>> key, In<"mapped", TSD<Int, TS<Int>>> mapped, DateTime now) {
+    const auto dict = mapped.base().as_dict();
+    MissedKeys::add("mapped", key.value(), now, MissedKeys::join(dict.keys()));
+  }
+};
+
+template <bool Nested>
+struct MissedKeysFn {
+  static constexpr auto name = Nested ? "mesh_missed_keys_nested_fn" : "mesh_missed_keys_fn";
+
+  // Reads the key set it is given, and the one it asks the mesh for.
+  struct ReaderChildG {
+    static constexpr auto name = "mesh_missed_keys_reader_child_g";
+    static void compose(Wiring &w, Port<TS<Int>> owner, Port<TSS<Int>> given) {
+      wire<MissedKeysRead<2>>(w, owner, given, owner);
+      wire<MissedKeysRead<3>>(w, owner, stdlib::mesh_keys_ref<Int>(w, "late_key_mesh"), owner);
+    }
+  };
+
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> link) {
+    using namespace hgraph::stdlib::syntax;
+    auto keys = stdlib::mesh_keys_ref<Int>(w, "late_key_mesh");
+    wire<LateKeyAlarm>(w, key, link);
+    wire<MissedKeysRead<0>>(w, key, keys, link);
+    if constexpr (Nested) {
+      auto only = wire<stdlib::const_, TSS<Int>>(w, stdlib::make_set<Int>({0}));
+      wire<stdlib::map_sink_>(w, fn<ReaderChildG>(), key, stdlib::pass_through(keys), arg<"__keys__">(only));
+    } else {
+      auto mapped = wire<stdlib::map_>(w, fn<MissedKeysChildG>(), key, arg<"__keys__">(keys));
+      wire<MissedKeysMapped>(w, key, mapped.template as<TSD<Int, TS<Int>>>());
+    }
+    auto to   = ((link + Int{0}).template as<TS<Int>>() + Int{0}).template as<TS<Int>>();
+    auto peer = wire<stdlib::switch_, TS<Int>>(
+                    w, to, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), to)
+                    .template as<TS<Int>>();
+    wire<MissedKeysRead<1>>(w, key, keys, peer);
+    return peer;
+  }
+};
+
+// One child per group entry. It reads the key set, then its peer in the mesh.
+struct MissedKeysGroupFn {
+  static constexpr auto name = "mesh_missed_keys_group_fn";
+  struct ChildG {
+    static constexpr auto name = "mesh_missed_keys_group_child_g";
+    static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> link) {
+      using namespace hgraph::stdlib::syntax;
+      wire<MissedKeysRead<3>>(w, key, stdlib::mesh_keys_ref<Int>(w, "late_key_mesh"), link);
+      auto to = ((link + Int{0}).template as<TS<Int>>() + Int{0}).template as<TS<Int>>();
+      return wire<stdlib::switch_, TS<Int>>(
+                 w, to, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), to)
+          .template as<TS<Int>>();
+    }
+  };
+  static Port<TS<Int>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> group) {
+    auto mapped = wire<stdlib::map_>(w, fn<ChildG>(), group).template as<TSD<Int, TS<Int>>>();
+    return wire<stdlib::len_>(w, mapped).template as<TS<Int>>();
+  }
+};
+
+// The first node of the instance waits for a peer. The reader of the mesh's key
+// set comes after it, and is also due when ``group`` ticks.
+struct FirstNodeReader {
+  static constexpr auto name = "mesh_first_node_reader";
+  static void eval(In<"key", TS<Int>> key, In<"group", TSD<Int, TS<Int>>> group, In<"keys", TSS<Int>> keys,
+                   DateTime now) {
+    MissedKeys::add("reader", key.value(), now,
+                    "+" + MissedKeys::join(keys.base().as_set().added()) + (group.modified() ? " group" : ""));
+  }
+};
+
+template <bool Map>
+struct FirstNodeWaitsFn {
+  static constexpr auto name = Map ? "mesh_first_node_map_fn" : "mesh_first_node_switch_fn";
+  struct ChildG {
+    static constexpr auto name = "mesh_first_node_child_g";
+    static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> link) {
+      return wire<stdlib::switch_, TS<Int>>(
+                 w, link, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), link)
+          .template as<TS<Int>>();
+    }
+  };
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TSD<Int, TS<Int>>> group,
+                               Port<TS<Int>> link) {
+    const auto read = [&] {
+      wire<FirstNodeReader>(w, key, group, stdlib::mesh_keys_ref<Int>(w, "late_key_mesh"));
+    };
+    if constexpr (Map) {
+      auto mapped = wire<stdlib::map_>(w, fn<ChildG>(), group).template as<TSD<Int, TS<Int>>>();
+      read();
+      return wire<stdlib::len_>(w, mapped).template as<TS<Int>>();
+    } else {
+      auto peer = ChildG::compose(w, link);
+      read();
+      return peer;
+    }
+  }
+};
+
+template <bool Map>
+struct FirstNodeWaitsG {
+  static constexpr auto name = "mesh_first_node_waits_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TSD<Int, TS<Int>>>> group,
+                                         Port<TSD<Int, TS<Int>>> link) {
+    return wire<stdlib::mesh_>(w, fn<FirstNodeWaitsFn<Map>>(), group, link, arg<"__name__">(Str{"late_key_mesh"}))
+        .template as<TSD<Int, TS<Int>>>();
+  }
+};
+
+// Graph evaluations begun and not yet ended.
+struct GraphEvaluationBalance : LifecycleObserver {
+  int open{0};
+  void on_before_graph_evaluation(const GraphView &) override { ++open; }
+  void on_after_graph_evaluation(const GraphView &) override { --open; }
 };
 
 // Only ``keys`` are requested; every other link of the chain is created on
@@ -1383,6 +1621,176 @@ TEST_CASE("mesh_: named key-set access forwards the mesh output key set") {
       values<Value>(dict_delta<Str, TS<Bool>>({{"a"s, true}, {"b"s, false}})));
 }
 
+TEST_CASE("mesh_: a key created after an instance has run does not cost it an alarm", "[hgraph#2432]") {
+  using namespace hgraph;
+  using Cycles = std::vector<Int>;
+  stdlib::register_standard_operators();
+  const auto run = []<bool ReaderLast>(std::bool_constant<ReaderLast>, std::vector<std::optional<Value>> links) {
+    LateKeyTrace::alarms.clear();
+    LateKeyTrace::sizes.clear();
+    static_cast<void>(eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(
+        fn<LateKeyFn<ReaderLast>>(), links, arg<"__name__">(Str{"late_key_mesh"})));
+  };
+  const auto links = [](std::initializer_list<std::pair<Int, Int>> changes) {
+    return std::optional<Value>{dict_delta<Int, TS<Int>>(changes)};
+  };
+  constexpr std::bool_constant<false> reader_first{};
+  constexpr std::bool_constant<true>  reader_last{};
+
+  SECTION("the instance has finished, and ticks again later") {
+    // Cycle 7: 1 re-arms its alarm for 10 and finishes; then 2 creates 3.
+    run(reader_first, {none, links({{1, 0}, {2, 0}}), none, none, none, none, links({{1, 0}, {2, 3}}), none, none, none,
+                       none, none, none, links({{1, 0}})});
+    CHECK(LateKeyTrace::alarms == Cycles{5, 10, 17});
+    CHECK(LateKeyTrace::sizes == Cycles{202, 803});
+  }
+  SECTION("the instance is paused past the reader") {
+    // Cycle 7: 1 waits for 5, and 5 creates 6.
+    run(reader_first, {none, links({{1, 0}, {5, 0}}), none, none, none, none, links({{1, 5}, {5, 6}})});
+    CHECK(LateKeyTrace::alarms == Cycles{5, 10});
+    CHECK(LateKeyTrace::sizes == Cycles{202, 803});
+  }
+  SECTION("the instance is paused before the reader") {
+    run(reader_last, {none, links({{1, 0}, {5, 0}}), none, none, none, none, links({{1, 5}, {5, 6}})});
+    CHECK(LateKeyTrace::alarms == Cycles{5, 10});
+    CHECK(LateKeyTrace::sizes == Cycles{202, 703});
+  }
+}
+
+TEST_CASE("mesh_: an instance that has run sees a later key change in the next cycle", "[hgraph#2334]") {
+  using namespace hgraph;
+  using Log = std::vector<std::string>;
+  stdlib::register_standard_operators();
+  auto &log = MissedKeys::log;
+  const auto run = []<typename Fn>(std::type_identity<Fn>, std::vector<std::optional<Value>> links) {
+    MissedKeys::log.clear();
+    LateKeyTrace::alarms.clear();
+    static_cast<void>(eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(
+        fn<Fn>(), links, arg<"__name__">(Str{"late_key_mesh"})));
+  };
+  const auto links = [](std::initializer_list<std::pair<Int, Int>> changes) {
+    return std::optional<Value>{dict_delta<Int, TS<Int>>(changes)};
+  };
+  constexpr std::type_identity<MissedKeysFn<false>> plain{};
+  constexpr std::type_identity<MissedKeysFn<true>>  nested{};
+
+  SECTION("the key set had already ticked in the cycle") {
+    // Cycle 2: 1 runs, then 2 creates 3.
+    run(plain, {none, links({{1, 0}, {2, 3}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    CHECK(log["late 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    CHECK(log["early 2"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    // These two run after the change, so they have nothing to catch up on.
+    CHECK(log["late 2"] == Log{"2 +1,2,3 -"});
+    CHECK(log["early 3"] == Log{"2 +1,2,3 -"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "3 1,2,3"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5});
+  }
+  SECTION("the instance has finished") {
+    run(plain, {none, links({{1, 0}, {2, 0}}), none, none, none, none, links({{1, 0}, {2, 3}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "8 +1,2,3 -"});
+    CHECK(log["late 2"] == Log{"2 +1,2 -", "7 +3 -"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "8 1,2,3"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "8 3"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5, 10});
+  }
+  SECTION("the instance is paused between its readers") {
+    // Cycle 7: 1 waits for 5, and 5 creates 6.
+    run(plain, {none, links({{1, 0}, {5, 0}}), none, none, none, none, links({{1, 5}, {5, 6}})});
+    CHECK(log["early 1"] == Log{"2 +1,5 -", "8 +1,5,6 -"});
+    CHECK(log["late 1"] == Log{"2 +1,5 -", "7 +6 -"});
+    CHECK(log["start 1"] == Log{"2 1", "2 5", "8 6"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5, 10});
+  }
+  SECTION("several keys are created after it has run") {
+    // Cycle 2: 2 creates 3, and 4 creates 5.
+    run(plain, {none, links({{1, 0}, {2, 3}, {4, 5}})});
+    CHECK(log["early 1"] == Log{"2 +1,2,4 -", "3 +1,2,3,4,5 -"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "2 4", "3 3", "3 5"});
+  }
+  SECTION("a key is removed after it has run") {
+    // Cycle 5: 2 drops 3, which goes once every instance has settled.
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, links({{1, 0}, {2, 0}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -", "6 +1,2 -"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "3 1,2,3", "6 1,2"});
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3"});
+  }
+  SECTION("a key is removed and the instance has not run") {
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, none, links({{2, 0}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -", "6 + -3"});
+    CHECK(log["mapped 1"] == Log{"2 1,2", "3 1,2,3", "6 1,2"});
+  }
+  SECTION("a key is removed, and added again before the reader runs") {
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, links({{1, 0}, {2, 0}}), links({{3, 0}})});
+    CHECK(log["early 1"] == Log{"2 +1,2 -", "3 +1,2,3 -", "6 +1,2,3 -"});
+    CHECK(log["mapped 1"].back() == "6 1,2,3");
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3", "6 3"});
+  }
+  SECTION("a key is removed, and another takes its place before the reader runs") {
+    run(plain, {none, links({{1, 0}, {2, 3}}), none, none, links({{1, 0}, {2, 0}}), links({{9, 0}})});
+    CHECK(log["early 1"].back() == "6 +1,2,9 -");
+    CHECK(log["mapped 1"].back() == "6 1,2,9");
+    CHECK(log["start 1"] == Log{"2 1", "2 2", "3 3", "6 9"});
+  }
+  SECTION("the reader is in a graph nested in the instance") {
+    run(nested, {none, links({{1, 0}, {2, 0}}), none, none, none, none, links({{1, 0}, {2, 3}})});
+    CHECK(log["passed 1"] == Log{"2 +1,2 -", "8 +1,2,3 -"});
+    CHECK(log["own 1"] == Log{"2 +1,2 -", "8 +1,2,3 -"});
+    CHECK(LateKeyTrace::alarms == std::vector<Int>{5, 10});
+    run(nested, {none, links({{1, 0}, {2, 3}})});
+    CHECK(log["passed 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+    CHECK(log["own 1"] == Log{"2 +1,2 -", "3 +1,2,3 -"});
+  }
+}
+
+TEST_CASE("mesh_: a key asked for by one map_ child reaches its siblings", "[hgraph#2334]") {
+  using namespace hgraph;
+  using Log = std::vector<std::string>;
+  stdlib::register_standard_operators();
+  const auto group = [](std::initializer_list<std::pair<Int, Int>> links) {
+    return std::optional<Value>{dict_delta<Int, TSD<Int, TS<Int>>>({{Int{7}, dict_delta<Int, TS<Int>>(links)}})};
+  };
+  // Cycle 4: one child asks for key 9. Its sibling has nothing else to do.
+  for (const Int asking : {Int{1}, Int{2}}) {
+    CAPTURE(asking);
+    MissedKeys::log.clear();
+    static_cast<void>(eval_node<stdlib::mesh_, TSD<Int, TSD<Int, TS<Int>>>>(
+        fn<MissedKeysGroupFn>(),
+        std::vector<std::optional<Value>>{none, group({{1, 0}, {2, 0}}), none, group({{asking, 9}})},
+        arg<"__name__">(Str{"late_key_mesh"})));
+    CHECK(MissedKeys::log["own " + std::to_string(asking)] == Log{"2 +7 -", "5 +7,9 -"});
+    CHECK(MissedKeys::log["own " + std::to_string(3 - asking)] == Log{"2 +7 -", "4 +9 -"});
+  }
+}
+
+TEST_CASE("mesh_: an instance paused at its first node keeps what is due after it", "[hgraph#2613]") {
+  using namespace hgraph;
+  using Log = std::vector<std::string>;
+  stdlib::register_standard_operators();
+  const auto run = []<bool Map>(std::bool_constant<Map>) {
+    const auto group = [](Int one, Int five) {
+      return std::optional<Value>{dict_delta<Int, TSD<Int, TS<Int>>>(
+          {{Int{1}, dict_delta<Int, TS<Int>>({{Int{1}, one}})}, {Int{5}, dict_delta<Int, TS<Int>>({{Int{1}, five}})}})};
+    };
+    const auto link = [](Int one, Int five) {
+      return std::optional<Value>{dict_delta<Int, TS<Int>>({{Int{1}, one}, {Int{5}, five}})};
+    };
+    MissedKeys::log.clear();
+    GraphEvaluationBalance evaluations;
+    // Cycle 4: 1 waits for 5, and 5 creates 6. That is the cycle's first key change.
+    static_cast<void>(eval_node_with_options<FirstNodeWaitsG<Map>>(
+        EvalNodeRunOptions{.observer = &evaluations},
+        std::vector<std::optional<Value>>{none, group(0, 0), none, group(5, 6)},
+        std::vector<std::optional<Value>>{none, link(0, 0), none, link(5, 6)}));
+    CHECK(MissedKeys::log["reader 1"] == Log{"2 +1,5 group", "4 +6 group"});
+    // A resumed pass is the same pass: it does not begin again.
+    CHECK(evaluations.open == 0);
+  };
+  SECTION("a map_") { run(std::true_type{}); }
+  SECTION("a switch_") { run(std::false_type{}); }
+}
+
 TEST_CASE("mesh_: explicit keys can drive a key-only function") {
   using namespace hgraph;
   stdlib::register_standard_operators();
@@ -1484,6 +1892,70 @@ TEST_CASE("mesh_: a dependency cycle is a runtime error") {
   REQUIRE_THROWS((eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(
       fn<ChainFn>(),
       values<Value>(dict_delta<Int, TS<Int>>({{1, 2}, {2, 1}})))));
+}
+
+TEST_CASE("mesh_: links reversed in one cycle are not a dependency cycle", "[hgraph#2375]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  const auto run = [](std::initializer_list<std::pair<Int, Int>> before,
+                      std::initializer_list<std::pair<Int, Int>> after) {
+    return eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(
+        fn<ChainFn>(), values<Value>(dict_delta<Int, TS<Int>>(before), dict_delta<Int, TS<Int>>(after)));
+  };
+
+  SECTION("a pair, from either end") {
+    CHECK_OUTPUT(run({{1, 2}, {2, 0}}, {{1, 0}, {2, 1}}),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 3}, {2, 2}}),
+                               dict_delta<Int, TS<Int>>({{1, 1}, {2, 3}})));
+    CHECK_OUTPUT(run({{2, 1}, {1, 0}}, {{2, 0}, {1, 2}}),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 3}}),
+                               dict_delta<Int, TS<Int>>({{1, 3}, {2, 2}})));
+  }
+  SECTION("a chain of three") {
+    CHECK_OUTPUT(run({{1, 2}, {2, 3}, {3, 0}}, {{1, 0}, {2, 1}, {3, 2}}),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 6}, {2, 5}, {3, 3}}),
+                               dict_delta<Int, TS<Int>>({{1, 1}, {2, 3}, {3, 6}})));
+  }
+  SECTION("both links of one instance, each from its other end") {
+    // 1 reads 2 and 3; then 2 and 3 both read 1.
+    CHECK_OUTPUT((eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+                     fn<TwoLinkFn>(),
+                     values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 20}, {3, 300}}), none),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 2}}),
+                                   dict_delta<Int, TS<Int>>({{1, 0}, {2, 1}, {3, 1}})),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 3}}), dict_delta<Int, TS<Int>>({{1, 0}})))),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 321}, {2, 20}, {3, 300}}),
+                               dict_delta<Int, TS<Int>>({{1, 1}, {2, 21}, {3, 301}})));
+  }
+  SECTION("an old link that stays is still waited for") {
+    // 1 -> 2 -> 3 becomes 3 -> 1 -> 2 -> 0. The link 1 -> 2 is on the old path
+    // from 1 to 3 and stays, while 1's own value ticks.
+    CHECK_OUTPUT((eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+                     fn<ExprFn>(),
+                     values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 2}, {3, 3}}),
+                                   dict_delta<Int, TS<Int>>({{1, 10}})),
+                     values<Value>(dict_delta<Int, TS<Int>>({{1, 2}, {2, 3}}),
+                                   dict_delta<Int, TS<Int>>({{2, 0}, {3, 1}})))),
+                 values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 6}, {2, 5}, {3, 3}}),
+                               dict_delta<Int, TS<Int>>({{1, 12}, {2, 2}, {3, 15}})));
+  }
+}
+
+TEST_CASE("mesh_: an old link that stays still closes a dependency cycle", "[hgraph#2375]") {
+  using namespace hgraph;
+  using Catch::Matchers::ContainsSubstring;
+  stdlib::register_standard_operators();
+  const auto run = [](std::initializer_list<std::pair<Int, Int>> val, std::initializer_list<std::pair<Int, Int>> link) {
+    return eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+        fn<ExprFn>(),
+        values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 2}}), dict_delta<Int, TS<Int>>(val)),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 2}, {2, 0}}), dict_delta<Int, TS<Int>>(link)));
+  };
+  // 1 reads 2 throughout: with nothing to do, with only its value ticking, and
+  // asking for 2 again.
+  CHECK_THROWS_WITH(run({}, {{2, 1}}), ContainsSubstring("mesh_ has a dependency cycle"));
+  CHECK_THROWS_WITH(run({{1, 10}}, {{2, 1}}), ContainsSubstring("mesh_ has a dependency cycle"));
+  CHECK_THROWS_WITH(run({}, {{1, 2}, {2, 1}}), ContainsSubstring("mesh_ has a dependency cycle"));
 }
 
 TEST_CASE("mesh_: removing a key tears its instance down") {
@@ -2076,6 +2548,44 @@ TEST_CASE("mesh_: a chain created and removed from its top scales linearly",
     std::cout << "mesh_chain_create_and_remove depth=" << depth
               << " run_ms=" << elapsed_ms << " us_per_instance="
               << elapsed_ms * 1000.0 / static_cast<double>(depth) << '\n';
+  }
+}
+
+// A chain n deep whose links are all reversed in cycle 2 (hgraph#2375). Each
+// instance asks for the one that still reads it. ``us_per_instance`` is the cost
+// of cycle 2 alone.
+TEST_CASE("mesh_: a chain reversed in one cycle settles in linear time",
+          "[.][mesh-scaling]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  const auto chain = [](Int depth, bool down) {
+    MapBuilder modified{TypeRegistry::instance().scalar_type<Int>(),
+                        TypeRegistry::instance().scalar_type<Int>()};
+    for (Int key = 1; key <= depth; ++key) {
+      modified.set_item(key, down ? key - 1 : (key == depth ? 0 : key + 1));
+    }
+    const auto empty_delta = dict_delta<Int, TS<Int>>({});
+    BundleBuilder delta{ValuePlanFactory::instance().type_for(empty_delta.schema())};
+    delta.set("removed", Value{empty_delta.as_bundle().at("removed")});
+    delta.set("modified", modified.build());
+    return delta.build();
+  };
+  for (const bool down : {true, false}) {
+    for (const Int depth : {Int{125}, Int{250}, Int{500}, Int{1000}}) {
+      double elapsed_ms[2];
+      for (const bool reverse : {false, true}) {
+        std::vector<std::optional<Value>> links{chain(depth, down)};
+        if (reverse) { links.emplace_back(chain(depth, !down)); }
+        const auto started = std::chrono::steady_clock::now();
+        const auto result = eval_node<stdlib::mesh_, TSD<Int, TS<Int>>>(fn<ChainFn>(), links);
+        elapsed_ms[reverse] = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
+        REQUIRE(result.size() == links.size());
+      }
+      std::cout << "mesh_chain_reversed down=" << down << " depth=" << depth << " us_per_instance="
+                << (elapsed_ms[1] - elapsed_ms[0]) * 1000.0 / static_cast<double>(depth) << '\n';
+    }
   }
 }
 

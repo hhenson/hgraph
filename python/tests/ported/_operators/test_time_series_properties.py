@@ -110,3 +110,24 @@ def test_engine_time_in_range():
                      __end_time__=MIN_ST + timedelta(days=2),
                      __elide__=True
                      ) == [CmpResult.EQ, CmpResult.LT] * 2 + [CmpResult.EQ]
+
+
+@pytest.mark.parametrize(
+    ("start", "expected"),
+    [
+        (time(1, 59, 59, 999999), [CmpResult.EQ]),
+        (time(2), [CmpResult.EQ, CmpResult.LT]),
+        (time(2, 0, 0, 1), [CmpResult.LT]),
+        (time(21, 59, 59, 999999), [CmpResult.LT, CmpResult.EQ]),
+    ],
+)
+def test_daily_range_across_midnight_includes_its_end(start, expected):
+    start_time = datetime.combine(MIN_ST.date() + timedelta(days=1), start)
+    assert eval_node(
+        evaluation_time_in_range,
+        [time(22)],
+        [time(2)],
+        __start_time__=start_time,
+        __end_time__=start_time + 2 * MIN_TD,
+        __elide__=True,
+    ) == expected

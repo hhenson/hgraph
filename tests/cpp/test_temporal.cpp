@@ -540,6 +540,18 @@ TEST_CASE("date tz provider covers non-hour transitions, skipped days, history, 
           canonical_value.offset_seconds());
 }
 
+TEST_CASE("the text of a zoned datetime has the seconds of its offset where there are some (hgraph#2542)")
+{
+    const auto provider = make_time_zone_provider();
+    const auto text = [&](const char *zone, Instant when) {
+        return format_zoned_datetime(at_zone(when, ZoneId{zone}, *provider));
+    };
+    // London kept its own mean time, 75 seconds behind, until 1847.
+    CHECK(text("Europe/London", instant(date(1836, 4, 24))) == "1836-04-23T23:58:45-00:01:15[Europe/London]");
+    CHECK(text("Europe/Paris", instant(date(1900, 1, 1))) == "1900-01-01T00:09:21+00:09:21[Europe/Paris]");
+    CHECK(text("America/New_York", instant(date(2025, 1, 15))) == "2025-01-14T19:00:00-05:00[America/New_York]");
+}
+
 TEST_CASE("provider applies a zone's closing rule after its last listed change")
 {
     // hgraph#2541: compiled zone files list changes up to 2037 and end with
@@ -742,6 +754,16 @@ TEST_CASE("tzdata.zi yields the release its first line states")
     CHECK_FALSE(read("# version\n"));
     CHECK_FALSE(read("# version unknown\n"));
     CHECK_FALSE(read(""));
+}
+
+TEST_CASE("a localtime link names the directory of its zone data")
+{
+    using hgraph::detail::zone_directory_of;
+    CHECK(zone_directory_of("/var/db/timezone/zoneinfo/Asia/Dubai") == "/var/db/timezone/zoneinfo");
+    CHECK(zone_directory_of("/usr/share/zoneinfo.default/UTC") == "/usr/share/zoneinfo.default");
+    CHECK_FALSE(zone_directory_of("/etc/zone"));
+    CHECK_FALSE(zone_directory_of("/usr/share/zoneinfo"));
+    CHECK_FALSE(zone_directory_of(""));
 }
 
 TEST_CASE("provider reports the release where the host's tzdata.zi states one")

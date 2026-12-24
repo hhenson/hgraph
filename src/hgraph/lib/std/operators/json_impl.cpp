@@ -178,6 +178,8 @@ namespace hgraph::stdlib::json_tree
 
     Value to_node(const ValueView &value)
     {
+        // A part that is not set, such as a ``None`` in a mapping or a tuple.
+        if (!value.has_value()) { return box(Value{}); }
         const auto *meta = value.schema();
         if (meta == json_meta()) { return Value{value}; }
 
@@ -551,6 +553,45 @@ namespace hgraph::stdlib::json_tree
         throw std::invalid_argument("JSON tree: unsupported simdjson element");
     }
 
+    [[nodiscard]] bool simdjson_equal(simdjson::dom::element lhs, simdjson::dom::element rhs);
+
+    /** Linear in the members. The value of a key that appears twice is its
+        last one, as in the materialised tree. */
+    [[nodiscard]] bool simdjson_objects_equal(const simdjson::dom::object &lhs, const simdjson::dom::object &rhs)
+    {
+        // Keys first and values after, so that no value is compared twice:
+        // that would double the work at every level of nesting.
+        auto lhs_key = lhs.begin();
+        auto rhs_key = rhs.begin();
+        while (lhs_key != lhs.end() && rhs_key != rhs.end() && lhs_key.key() == rhs_key.key())
+        {
+            ++lhs_key;
+            ++rhs_key;
+        }
+        // In step only when both ended: either side may have members left over.
+        if (lhs_key == lhs.end() && rhs_key == rhs.end())
+        {
+            for (auto lhs_it = lhs.begin(), rhs_it = rhs.begin(); lhs_it != lhs.end(); ++lhs_it, ++rhs_it)
+            {
+                if (!simdjson_equal(lhs_it.value(), rhs_it.value())) { return false; }
+            }
+            return true;
+        }
+        const auto index = [](const simdjson::dom::object &object) {
+            ankerl::unordered_dense::map<std::string_view, simdjson::dom::element> members;
+            members.reserve(object.size());
+            for (simdjson::dom::key_value_pair field : object) { members.insert_or_assign(field.key, field.value); }
+            return members;
+        };
+        const auto lhs_members = index(lhs);
+        const auto rhs_members = index(rhs);
+        return lhs_members.size() == rhs_members.size() &&
+               std::ranges::all_of(lhs_members, [&](const auto &member) {
+                   const auto found = rhs_members.find(member.first);
+                   return found != rhs_members.end() && simdjson_equal(member.second, found->second);
+               });
+    }
+
     [[nodiscard]] bool simdjson_equal(simdjson::dom::element lhs, simdjson::dom::element rhs)
     {
         const auto lhs_type = lhs.type();
@@ -580,28 +621,11 @@ namespace hgraph::stdlib::json_tree
                     if (!simdjson_equal(lhs_child, *rhs_it)) { return false; }
                     ++rhs_it;
                 }
-                return true;
+                // size() saturates at 0xFFFFFF, so two long arrays can differ in length here.
+                return rhs_it == rhs_array.end();
             }
-            case simdjson::dom::element_type::OBJECT: {
-                auto lhs_object = simdjson::dom::object(lhs);
-                auto rhs_object = simdjson::dom::object(rhs);
-                if (lhs_object.size() != rhs_object.size()) { return false; }
-                for (simdjson::dom::key_value_pair lhs_field : lhs_object)
-                {
-                    bool found = false;
-                    for (simdjson::dom::key_value_pair rhs_field : rhs_object)
-                    {
-                        if (std::string_view(lhs_field.key) == std::string_view(rhs_field.key))
-                        {
-                            if (!simdjson_equal(lhs_field.value, rhs_field.value)) { return false; }
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) { return false; }
-                }
-                return true;
-            }
+            case simdjson::dom::element_type::OBJECT:
+                return simdjson_objects_equal(simdjson::dom::object(lhs), simdjson::dom::object(rhs));
             case simdjson::dom::element_type::BIGINT:
                 return false;
         }
@@ -644,7 +668,9 @@ namespace hgraph::stdlib::json_tree
 
     std::optional<JsonValue> JsonValue::child(Str key) const
     {
-        if (!document_) { return std::nullopt; }
+        // A JSON Pointer names members and elements alike, so ask what this is.
+        const auto current = Access::try_element(*this);
+        if (!current.has_value() || !current->is_object()) { return std::nullopt; }
         JsonValue candidate = Access::make(document_, append_key(pointer_, key));
         return Access::try_element(candidate).has_value() ? std::optional<JsonValue>{std::move(candidate)}
                                                           : std::nullopt;
@@ -652,13 +678,11 @@ namespace hgraph::stdlib::json_tree
 
     std::optional<JsonValue> JsonValue::child(Int index) const
     {
-        if (!document_) { return std::nullopt; }
+        const auto current = Access::try_element(*this);
+        if (!current.has_value() || !current->is_array()) { return std::nullopt; }
         Int resolved = index;
         if (resolved < 0)
         {
-            auto current = Access::try_element(*this);
-            if (!current.has_value()) { return std::nullopt; }
-            if (current->type() != simdjson::dom::element_type::ARRAY) { return std::nullopt; }
             const auto size = simdjson::dom::array(*current).size();
             resolved += static_cast<Int>(size);
         }
@@ -1393,6 +1417,12 @@ namespace hgraph::stdlib
                     if (dynamic && (count == 0 || count < list.size())) { list.resize(count); }
                 },
                 [&](TSBOutputView bundle) {
+                    // An empty patch makes a bundle valid once, with no field
+                    // ticked, as an empty bundle delta does.
+                    if (parsed.changes.empty() && !out.valid())
+                    {
+                        out.data_view().begin_mutation(out.evaluation_time()).mark_empty_delta();
+                    }
                     for (const ParsedChange &change : parsed.changes)
                     {
                         apply_parsed(bundle.at(change.field), change.delta);

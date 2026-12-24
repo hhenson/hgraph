@@ -179,18 +179,6 @@ def with_filter_defaults(
     return frozendict({**options.value, **defaults})
 
 
-def _adjust_collected(item: Scope, values: list) -> object:
-    """The scope's rendering of the values that share a query.
-
-    A scope without an ``adjust`` of its own cannot render several, but one
-    value is what it is.
-    """
-    if type(item).adjust is Scope.adjust and all(
-            value == values[0] for value in values):
-        return values[0]
-    return item.adjust(values)
-
-
 def _format_names(field: str, spec: str) -> set[str]:
     """The options one replacement field reads, those of a nested format
     specification such as ``{value:{width}}`` among them."""
@@ -237,6 +225,9 @@ def render_batch_query(
     built from that text, since formatting again can give another. A request
     whose text cannot be compared gets a query of its own, and so does one with
     no value for a filter: the rows of the others are not its answer.
+
+    A filter's ``adjust`` is given the list of the values that share the query,
+    also when there is only one, so a template can rely on getting a list.
     """
     source = ds.value
     parts = _query_parts(source)
@@ -283,7 +274,7 @@ def render_batch_query(
                 values = [requests[request_id][1][name]
                           for request_id in request_ids
                           if name in requests[request_id][1]]
-                adjusted[name] = _adjust_collected(item, values) if values else None
+                adjusted[name] = item.adjust(values) if values else None
         if any(value is None for value in adjusted.values()):
             logger.error(
                 "Collected None values for a batch query: %s, incoming options: %s",

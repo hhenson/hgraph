@@ -45,7 +45,9 @@ namespace hgraph::detail
             }
             const auto set = prior.as_set();
             if (!set.slot_occupied(slot)) { return false; }
-            const bool changed = prior.modified(move.time);
+            // A set that lost its value in the cycle reads unmodified, and its
+            // slots still name the members that went.
+            const bool changed = prior.modified(move.time) || prior.tracking().cleared_at(move.time);
             return set.slot_live(slot) ? !(changed && set.slot_added(slot)) : changed && set.slot_removed(slot);
         }
 
@@ -118,16 +120,6 @@ namespace hgraph::detail
             return data.ops().kind == TSTypeKind::TSB ? data.as_bundle().size() : data.as_list().size();
         }
 
-        /** The positions the prior producer had before the cycle. A growing list
-            that shrinks in the cycle keeps the ones it dropped until the cycle
-            ends. One it adds in the cycle was never shown. */
-        [[nodiscard]] std::size_t child_count_before(const SampledMove &move)
-        {
-            const auto &prior = move.prior;
-            return prior.ops().kind == TSTypeKind::TSB ? prior.as_bundle().size()
-                                                       : prior.as_list().previous_size(move.time);
-        }
-
         [[nodiscard]] TSDataView child_before(const TSDataView &prior, std::size_t index)
         {
             // Input-shaped storage keeps a link per child, which knows whether
@@ -165,12 +157,19 @@ namespace hgraph::detail
         return result;
     }
 
+    std::size_t positions_before(const SampledMove &move)
+    {
+        const auto &prior = move.prior;
+        return prior.ops().kind == TSTypeKind::TSB ? prior.as_bundle().size()
+                                                   : prior.as_list().previous_size(move.time);
+    }
+
     SampledMove indexed_child_move(const SampledMove &parent, std::size_t index, TSDataView child)
     {
         SampledMove result{.current = std::move(child), .prior = {}, .time = parent.time};
         const auto &prior = parent.prior;
         if (vacant_structure(parent.current) || !prior.valid() || (prior.ops().kind != TSTypeKind::TSB && prior.ops().kind != TSTypeKind::TSL) ||
-            index >= child_count_before(parent))
+            index >= positions_before(parent))
         {
             return result;
         }
@@ -249,7 +248,7 @@ namespace hgraph::detail
             {
                 if (vacant_structure(move.current)) { return false; }
                 const auto shared = move.current.valid() ? child_count(move.current) : 0;
-                for (std::size_t index = 0, count = std::min(child_count_before(move), shared); index < count; ++index)
+                for (std::size_t index = 0, count = std::min(positions_before(move), shared); index < count; ++index)
                 {
                     if (owes_removals(indexed_child_move(move, index, move.current.indexed_child_at(index))))
                     {

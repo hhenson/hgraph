@@ -272,6 +272,18 @@ namespace hgraph::detail
             if constexpr (Model == StableSlotStateModel::ConstructedAndLive) { live_.reset(); }
         }
 
+        void exchange_slot(std::size_t slot, BitmapStableSlotStoreImpl &other, std::size_t other_slot) noexcept
+        {
+            const auto exchange_state = [slot, other_slot](SlotBitmap &mine, SlotBitmap &theirs) {
+                const bool held = mine.test(slot);
+                if (theirs.test(other_slot)) { mine.set(slot); } else { mine.reset(slot); }
+                if (held) { theirs.set(other_slot); } else { theirs.reset(other_slot); }
+            };
+            std::swap(slots_[slot], other.slots_[other_slot]);
+            exchange_state(constructed_, other.constructed_);
+            if constexpr (Model == StableSlotStateModel::ConstructedAndLive) { exchange_state(live_, other.live_); }
+        }
+
         [[nodiscard]] std::size_t constructed_count() const noexcept { return constructed_.count(); }
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept
         {
@@ -452,6 +464,11 @@ namespace hgraph::detail
         void reset_states() noexcept
         {
             for (std::size_t slot = 0; slot < slot_count_; ++slot) { mark_free(slot); }
+        }
+        void exchange_slot(std::size_t slot, TaggedPointerStableSlotStoreImpl &other,
+                           std::size_t other_slot) noexcept
+        {
+            std::swap(slots_[slot], other.slots_[other_slot]);
         }
 
         [[nodiscard]] std::size_t constructed_count() const noexcept

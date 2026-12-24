@@ -251,7 +251,12 @@ A scalar **variable** parameter binds to the argument's own schema. A scalar
 schema, and the chosen candidate writes the converted ``Value`` into the scalar
 bundle. This mirrors the ordinary ``wire<>`` scalar path: standard numeric
 arguments can be supplied as narrower explicit C++ types and are coerced into the
-implementation's declared scalar type.
+implementation's declared scalar type. No conversion may lose the value: an
+integer parameter accepts no floating-point argument, whatever its value, and no
+integer outside its range. Such an argument is an ordinary candidate mismatch, so
+another overload can still take it; ``step(ts, 2.9)`` and ``step(ts, 2.0)`` are
+both refused at wiring (hgraph#2442). An integer still converts to a
+floating-point parameter and a ``bool`` to a numeric one.
 
 When a candidate expects a time-series input and the call supplies a scalar value,
 the matcher tries the Python-style auto-const rule: the scalar value must match the
@@ -273,8 +278,8 @@ base schema after overload selection. Inheritance distance ranks an exact or
 nearer overload ahead of a wider base. Unrelated Python classes remain
 incompatible. Existing structural current-value compatibility, including
 declared bundle inheritance, is also preserved. Scalar (configuration)
-parameters are unaffected and keep the standard numeric conversions of the
-ordinary ``wire<>`` scalar path.
+parameters are unaffected and keep the numeric conversions of the ordinary
+``wire<>`` scalar path described above.
 
 Pattern matching refuses, as an ordinary candidate mismatch, every scalar shape
 the selected candidate could not wire as a const (hgraph#2224): a ``TSWAny``
@@ -985,7 +990,12 @@ under ``include/hgraph/lib/std/operators/``, grouped by family and pulled togeth
   registered numerical transforms, statistical estimators, rolling means,
   resampling, and shaped-array analytics;
 - ``control.h`` — ``merge`` / ``race`` / ``all_`` / ``any_`` / ``if_`` / ``if_then_else`` /
-  ``if_cmp`` / ``route_by_index`` / ``if_true``;
+  ``if_cmp`` / ``route_by_index`` / ``if_true``. When its source loses its value,
+  ``merge`` falls back to the valid source that changed last. A checkpoint of
+  ``merge`` records when each source changed, because a restored input that was
+  re-pointed does not report it (hgraph#2550). After a checkpoint without that
+  record, such as one of 0.9.39, the times are those the restored inputs report,
+  until each source changes again;
 - ``temporal.h`` — date components (``year`` / ``month_of_year`` / …) and time-series
   introspection (``valid`` / ``modified`` / ``last_modified_time`` / …);
 - ``io.h`` — sinks and record/replay (``debug_print`` / ``null_sink`` / ``print_`` /
@@ -1107,15 +1117,18 @@ give (hgraph#2466, hgraph#2461).
   ``throttle`` / ``take`` / ``drop`` / ``step`` / ``slice_`` / ``freeze`` /
   ``feedback`` / ``pass_through_node`` / ``make_tsd``. The loss is one tick for
   an operator that counts ticks. It is no tick when the source held nothing.
+- A bundle or list that loses its source reads unmodified and reports nothing
+  for the sets and dictionaries in it (TS-17). ``capture_change_to_forward()``
+  therefore reads their members from what the input showed before the cycle, and
+  ``forward_change()`` empties them in the output. A scalar beside them keeps
+  its last value (hgraph#2490). Use this pair in place of ``capture_delta()``
+  and ``forward_delta()`` in a node that passes changes on.
 - A node that skips ticks can hold members that the loss does not name, so it
   empties its output: ``take`` with a reset, ``drop`` by time, ``step``,
   ``slice_``, and ``filter_`` when it opens after the loss.
 - ``dedup`` of a set, a set plus or minus an item, and ``difference_`` of two
   dictionaries take an operand without a source as empty once they have a
   result. The first result still waits for every operand (OP-6).
-
-A set inside a bundle or list that loses its source is not covered
-(hgraph#2490).
 
 Registration translation units
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

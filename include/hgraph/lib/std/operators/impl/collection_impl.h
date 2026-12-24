@@ -591,7 +591,7 @@ namespace hgraph::stdlib
             static void eval(In<"ts", TSS<T>> ts, Out<TS<T>> out)
             {
                 T total{};
-                for (const T &key : ts.values()) { total += key; }
+                for (const T &key : ts.values()) { total = lifted_kernel_detail::wrapping_add(total, key); }
                 out.set(total);
             }
         };
@@ -625,7 +625,7 @@ namespace hgraph::stdlib
                 for (std::size_t i = 0; i < ts.size(); ++i)
                 {
                     auto child = ts[i];
-                    if (child.valid()) { total += child.value(); }
+                    if (child.valid()) { total = lifted_kernel_detail::wrapping_add(total, child.value()); }
                 }
                 out.set(total);
             }
@@ -791,7 +791,10 @@ namespace hgraph::stdlib
             static void eval(In<"ts", TSD<ScalarVar<"K">, TS<T>>> ts, Out<TS<T>> out)
             {
                 T total{};
-                for (const auto child : ts.valid_values()) { total += child.value(); }
+                for (const auto child : ts.valid_values())
+                {
+                    total = lifted_kernel_detail::wrapping_add(total, child.value());
+                }
                 out.set(total);
             }
         };
@@ -1023,6 +1026,12 @@ namespace hgraph::stdlib
         struct tss_scalar_adjust
         {
             static constexpr auto name = Add ? "add_tss_scalar" : "sub_tss_scalar";
+
+            // The validity that checkpoints sign (component_recovery_plan.md,
+            // hgraph#2608). ``eval`` applies its own.
+            using signature_args = std::tuple<In<"lhs", TSS<ScalarVar<"K">>>, In<"rhs", TS<ScalarVar<"K">>>,
+                                              State<OperandSources>, RecordableState<TSS<ScalarVar<"K">>>,
+                                              Out<TSS<ScalarVar<"K">>>>;
 
             // ``source`` is derived: a restored node starts without it and
             // reconciles with a passive lhs in full once.
@@ -4480,7 +4489,7 @@ namespace hgraph::stdlib
             }
             else
             {
-                const Value delta = capture_delta(value);
+                const Value delta = capture_change_to_forward(value);
                 apply_delta(child, delta.view());
             }
         }
@@ -4740,7 +4749,7 @@ namespace hgraph::stdlib
                 {
                     auto child = bundle.indexed_child_at(index);
                     if (!child.valid()) { continue; }
-                    total += child.value().checked_as<T>();
+                    total = lifted_kernel_detail::wrapping_add(total, child.value().checked_as<T>());
                     ++valid_count;
                 }
                 if (valid_count == 0) { return; }

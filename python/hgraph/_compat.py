@@ -195,15 +195,35 @@ def _window_result():
     return WindowResult
 
 
+def _result_schema(name, arguments, fields):
+    """Build the schema class of a generic result, such as ``TryExceptResult[TS[int]]``.
+
+    ``TSB`` registers a schema by name for the whole process, so the arguments
+    must be part of that name: a second specialization would otherwise be
+    refused as a changed schema. They go in the namespace, because the text
+    form of a value shows only what follows the last ``::``.
+    """
+    from ._types import _compound_specialization_token
+
+    schema = type(name, (), {})
+    tokens = ",".join(map(_compound_specialization_token, arguments))
+    schema.__time_series_namespace__ = f"python::tsb::{__name__}::[{tokens}]"
+    # Up to 0.9.41 the name had no arguments; checkpoints still use that one.
+    schema.__released_time_series_name__ = f"python::tsb::{__name__}::{name}"
+    schema.__annotations__ = fields
+    return schema
+
+
 class BoolResult:
     """hgraph's if_ result schema: {true: REF[T], false: REF[T]}."""
 
     def __class_getitem__(cls, ts_type):
         from ._types import REF
 
-        schema = type("BoolResult", (), {})
-        schema.__annotations__ = {"true": REF[ts_type], "false": REF[ts_type]}
-        return schema
+        # The argument is the field type: ``REF[REF[T]]`` is ``REF[T]``, so
+        # both spellings are one schema.
+        field = REF[ts_type]
+        return _result_schema("BoolResult", (field,), {"true": field, "false": field})
 
 
 _COMPOUND_SCALAR_CLASSES = []
@@ -346,9 +366,8 @@ class TryExceptResult:
     def __class_getitem__(cls, output_type):
         from ._types import TS
 
-        schema = type("TryExceptResult", (), {})
-        schema.__annotations__ = {"exception": TS[NodeError], "out": output_type}
-        return schema
+        return _result_schema(
+            "TryExceptResult", (output_type,), {"exception": TS[NodeError], "out": output_type})
 
 
 class TryExceptTsdMapResult:
@@ -358,12 +377,11 @@ class TryExceptTsdMapResult:
         from ._types import TSD, TS
 
         key_type, output_type = parameters
-        schema = type("TryExceptTsdMapResult", (), {})
-        schema.__annotations__ = {
-            "exception": TSD[key_type, TS[NodeError]],
-            "out": output_type,
-        }
-        return schema
+        errors = TSD[key_type, TS[NodeError]]
+        # The error dictionary names the key type with its module; the key
+        # class alone would give two classes called ``Key`` one name.
+        return _result_schema(
+            "TryExceptTsdMapResult", (errors, output_type), {"exception": errors, "out": output_type})
 
 
 def try_except(

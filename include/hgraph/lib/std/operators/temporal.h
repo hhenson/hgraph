@@ -116,7 +116,8 @@ namespace hgraph::stdlib
 
     /** ``evaluation_time_in_range`` — where the evaluation time sits
         relative to [start, end]: LT / EQ / GT, self-scheduling at the
-        boundaries (datetime / date / daily-recurring time overloads). */
+        boundaries (datetime / date / daily-recurring time overloads). A
+        daily window whose start is after its end crosses midnight. */
     struct evaluation_time_in_range
         : Operator<"evaluation_time_in_range", In<"start_time", TsVar<"A">>, In<"end_time", TsVar<"B">>,
                    Out<TS<CmpResult>>>

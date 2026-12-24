@@ -30,6 +30,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -129,6 +130,12 @@ namespace
         {
             out.set(in.value() * factor.value());
         }
+    };
+
+    struct scale_int_by_float
+    {
+        static constexpr auto name = "scale_int_by_float";
+        static void           eval(In<"in", TS<Int>>, Scalar<"factor", Float>, Out<TS<Int>> out) { out.set(Int{-1}); }
     };
 
     struct accept_any_scalar_
@@ -1017,6 +1024,53 @@ TEST_CASE("operators: a scalar argument is coerced and forwarded to the resolved
 
     // The int32 factor is a wiring-time scalar argument; the resolved node coerces it to Int.
     CHECK_OUTPUT(eval_node<scale_>(values<Int>(1, 2, 3), std::int32_t{3}), values<Int>(3, 6, 9));
+}
+
+TEST_CASE("operators: a number is converted to an integer parameter only when it is an integer that fits")
+{
+    const auto coerced = [](const Value &source, const ValueTypeMetaData *target) {
+        return operator_dispatch_detail::coerce_scalar_value_to_meta(source, target);
+    };
+    const auto *int8 = scalar_descriptor<std::int8_t>::value_meta();
+    const auto *wide = scalar_descriptor<Int>::value_meta();
+    const auto *real = scalar_descriptor<Float>::value_meta();
+
+    for (const Int given : {Int{127}, Int{-128}, Int{0}})
+    {
+        const auto fitted = coerced(Value{given}, int8);
+        REQUIRE(fitted.has_value());
+        CHECK(fitted->view().checked_as<std::int8_t>() == given);
+    }
+    for (const Int given : {Int{128}, Int{300}, Int{-129}}) { CHECK_FALSE(coerced(Value{given}, int8).has_value()); }
+    CHECK_FALSE(coerced(Value{std::numeric_limits<std::uint64_t>::max()}, wide).has_value());
+    CHECK_FALSE(coerced(Value{Int{-1}}, scalar_descriptor<std::uint64_t>::value_meta()).has_value());
+    for (const Float given : {2.9, 2.0, -0.0, 9223372036854775808.0, std::numeric_limits<Float>::quiet_NaN()})
+    {
+        CHECK_FALSE(coerced(Value{given}, wide).has_value());
+        CHECK_FALSE(coerced(Value{given}, int8).has_value());
+    }
+    // Not part of the rule: an integer for a float, and a bool for an integer.
+    CHECK(coerced(Value{Int{2}}, real).has_value());
+    CHECK(coerced(Value{Bool{true}}, wide).has_value());
+
+    // The same rule where C++ wires a node directly.
+    using graph_wiring_detail::coerce_scalar_value;
+    CHECK(coerce_scalar_value<std::int8_t>(Int{100}) == 100);
+    CHECK(coerce_scalar_value<Float>(Int{2}) == 2.0);
+    CHECK_THROWS_AS(coerce_scalar_value<Int>(2.9), std::invalid_argument);
+    CHECK_THROWS_AS(coerce_scalar_value<Int>(2.0), std::invalid_argument);
+    CHECK_THROWS_AS(coerce_scalar_value<std::int8_t>(Int{300}), std::invalid_argument);
+}
+
+TEST_CASE("operators: a float selects the candidate that takes a float")
+{
+    (void)TypeRegistry::instance().register_scalar<Int>("int");
+    (void)TypeRegistry::instance().register_scalar<Float>("float");
+    register_overload<scale_, scale_int>();
+    register_overload<scale_, scale_int_by_float>();
+
+    CHECK_OUTPUT(eval_node<scale_>(values<Int>(2), Int{3}), values<Int>(6));
+    CHECK_OUTPUT(eval_node<scale_>(values<Int>(2), Float{2.0}), values<Int>(-1));
 }
 
 TEST_CASE("operators: an unconstrained scalar accepts concrete and absent values")

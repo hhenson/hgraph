@@ -733,17 +733,6 @@ namespace
         }
     };
 
-    struct UngroupTableRoundTripGraph
-    {
-        static constexpr auto name = "ungroup_table_round_trip_graph";
-
-        static Port<TS<FrameOf<Row>>> compose(Wiring &w, Port<TSD<Str, TS<FrameOf<Row>>>> ts)
-        {
-            auto rows = wire<stdlib::to_table>(w, UngroupFrameGraph::compose(w, ts));
-            return wire<stdlib::from_table, TS<FrameOf<Row>>>(w, rows).as<TS<FrameOf<Row>>>();
-        }
-    };
-
     struct ProjectSeriesColumnGraph
     {
         static constexpr auto name = "project_series_column_graph";
@@ -811,6 +800,52 @@ namespace
             auto b = wire<stdlib::getattr_>(w, ts, Str{"b"}).as<TS<SeriesOf<Int>>>();
             auto columns = stdlib::to_tsb<FrameSeriesColumnsTSB>(w, a, b);
             return wire<stdlib::combine, TS<FrameOf<RecombinedRow>>>(w, columns);
+        }
+    };
+
+    struct CombineSeriesColumnsGraph
+    {
+        static constexpr auto name = "combine_series_columns_graph";
+
+        static Port<TS<FrameOf<RecombinedRow>>> compose(Wiring &w, Port<TS<SeriesOf<Int>>> a,
+                                                        Port<TS<SeriesOf<Int>>> b)
+        {
+            auto columns = stdlib::to_tsb<FrameSeriesColumnsTSB>(w, a, b);
+            return wire<stdlib::combine, TS<FrameOf<RecombinedRow>>>(w, columns);
+        }
+    };
+
+    using OneColumnKey = Tuple<Str>;
+
+    [[nodiscard]] Value one_column_key(std::string_view text)
+    {
+        BundleBuilder key{ValuePlanFactory::instance().type_for(scalar_descriptor<OneColumnKey>::value_meta())};
+        key.set(0, Value{Str{text}});
+        return key.build();
+    }
+
+    /** One frame under the key ``(p,)``. */
+    struct OneColumnKeyFrames
+    {
+        static constexpr auto name = "one_column_key_frames";
+
+        static void eval(In<"ts", TS<FrameOf<Row>>> ts, Out<TSD<OneColumnKey, TS<FrameOf<Row>>>> out)
+        {
+            const Value key     = one_column_key("p");
+            auto        changes = out.begin_mutation(out.evaluation_time());
+            auto        element = changes.at(key.view());
+            apply_current_value(TSOutputView{out.base().output(), element, out.evaluation_time()}, ts.base().value());
+        }
+    };
+
+    struct UngroupOneColumnKeyGraph
+    {
+        static constexpr auto name = "ungroup_one_column_key_graph";
+
+        static Port<TS<FrameOf<KeyedRow>>> compose(Wiring &w, Port<TS<FrameOf<Row>>> ts)
+        {
+            return wire<stdlib::data_frame::ungroup_with_keys, TS<FrameOf<KeyedRow>>>(
+                w, wire<OneColumnKeyFrames>(w, ts), Str{"key"});
         }
     };
 
@@ -1420,6 +1455,26 @@ TEST_CASE("data frame operators: a keyed from_data_frame reads the column value_
     check(int_columns_frame({{"value", 1}, {"bid", 10}, {"ask", 20}}), "value", 10, "value");
 }
 
+TEST_CASE("data frame operators: a keyed from_data_frame with no value column is an error (hgraph#2501)")
+{
+    stdlib::register_standard_operators();
+    using Catch::Matchers::ContainsSubstring;
+    // Only the date and the key are left: the keys are not the values.
+    for (const auto &[key_col, value_col] : {std::pair{"value", "value"}, std::pair{"key", "value"},
+                                             std::pair{"key", "missing"}, std::pair{"key", "key"}})
+    {
+        CAPTURE(key_col, value_col);
+        const Frame input = int_columns_frame({{key_col, 1}});
+        CHECK_THROWS_WITH((eval_node<stdlib::from_data_frame, TSD<Int, TS<Int>>>(
+                              input, Str{"date"}, Str{key_col}, Str{value_col}, TimeDelta{})),
+                          ContainsSubstring("from_data_frame: the frame has no value column '" +
+                                            std::string{value_col} + "'"));
+        CHECK_THROWS_WITH(
+            eval_node<KeyedFromDataFrameBatchesGraph>(values<Frame>(input), Str{key_col}, Str{value_col}),
+            ContainsSubstring("has no value column"));
+    }
+}
+
 TEST_CASE("data frame operators: SQL-width integers feed native bundle outputs")
 {
     stdlib::register_standard_operators();
@@ -1592,6 +1647,112 @@ TEST_CASE("data frame operators: combine rebuilds a frame from projected Series 
     CHECK(equals(*result[0], input));
 }
 
+TEST_CASE("data frame operators: combine has a row for each value of its longest column (hgraph#2365)")
+{
+    stdlib::register_standard_operators();
+    const auto column = [](const Frame &result, const char *name) {
+        std::vector<std::optional<Int>> cells;
+        for (std::int64_t row = 0; row < frame_rows(result); ++row)
+        {
+            const Value cell = frame_cell(result, name, scalar_descriptor<Int>::value_meta(), row);
+            cells.push_back(cell.has_value() ? std::optional<Int>{cell.view().checked_as<Int>()} : std::nullopt);
+        }
+        return cells;
+    };
+    using Cells = std::vector<std::optional<Int>>;
+    const auto check = [&](const auto &a, const auto &b, const Cells &expected_a, const Cells &expected_b) {
+        const auto result = eval_node<CombineSeriesColumnsGraph>(a, b);
+        REQUIRE(result.size() == 1);
+        REQUIRE(result[0].has_value());
+        CHECK(column(*result[0], "a") == expected_a);
+        CHECK(column(*result[0], "b") == expected_b);
+    };
+    const auto one   = values<Series>(int_series({1}));
+    const auto three = values<Series>(int_series({10, 20, 30}));
+    check(one, three, {1, std::nullopt, std::nullopt}, {10, 20, 30});
+    check(three, one, {10, 20, 30}, {1, std::nullopt, std::nullopt});
+    check(three, three, {10, 20, 30}, {10, 20, 30});
+    // A column that has not ticked is null, whichever it is.
+    check(values<Series>(none), three, {std::nullopt, std::nullopt, std::nullopt}, {10, 20, 30});
+    check(three, values<Series>(none), {10, 20, 30}, {std::nullopt, std::nullopt, std::nullopt});
+}
+
+TEST_CASE("data frame operators: ungroup reads a tuple key of one column (hgraph#2365)")
+{
+    stdlib::register_standard_operators();
+    const auto out = eval_node<UngroupOneColumnKeyGraph>(values<Frame>(frame({1, 2}, {10, 20})));
+    REQUIRE(out.size() == 1);
+    REQUIRE(out[0].has_value());
+    CHECK(equals(*out[0], keyed_frame({1, 2}, {10, 20}, {"p", "p"})));
+}
+
+TEST_CASE("data frame operators: concat and join take a side with no rows of other Arrow types (hgraph#2534)")
+{
+    stdlib::register_standard_operators();
+    using stdlib::data_frame_detail::concat_frames;
+    using stdlib::data_frame_detail::join_frames;
+    const auto *row     = scalar_descriptor<Row>::value_meta();
+    const Frame nothing = frame_without_rows(row);
+    const auto  retype  = [](const Frame &source, const std::shared_ptr<arrow::DataType> &type) {
+        auto cast = arrow::compute::Cast(arrow::Datum{source.table->column(0)}, type);
+        require_arrow(cast.status());
+        auto table = source.table->SetColumn(0, arrow::field("a", type), cast->chunked_array());
+        require_arrow(table.status());
+        return Frame{*table};
+    };
+
+    // The metadata of the side with rows is the result's.
+    const Frame revision = metadata_frame({1, 2}, {10, 20}, 7);
+    for (const Frame &joined : {concat_frames(revision, nothing, row), concat_frames(nothing, revision, row)})
+    {
+        CHECK(equals(joined, revision));
+        CHECK(frame_metadata_equal(joined, revision));
+    }
+    // Two frames that both state their metadata must still agree.
+    const Frame other_revision{metadata_frame({3}, {30}, 8).table->Slice(0, 0)};
+    CHECK_THROWS_AS(concat_frames(revision, other_revision, row), std::invalid_argument);
+    CHECK_THROWS_AS(concat_frames(other_revision, revision, row), std::invalid_argument);
+    CHECK(frame_rows(concat_frames(nothing, nothing, row)) == 0);
+
+    // The codec does not read a large list, so the column must not be cast.
+    arrow::Int64Builder a;
+    require_arrow(a.Append(1));
+    arrow::LargeListBuilder tags{arrow::default_memory_pool(), std::make_shared<arrow::StringBuilder>()};
+    require_arrow(tags.Append());
+    require_arrow(static_cast<arrow::StringBuilder *>(tags.value_builder())->Append("x"));
+    std::shared_ptr<arrow::Array> a_column, tags_column;
+    require_arrow(a.Finish(&a_column));
+    require_arrow(tags.Finish(&tags_column));
+    const Frame tagged{arrow::Table::Make(
+        arrow::schema({arrow::field("a", arrow::int64()), arrow::field("tags", arrow::large_list(arrow::utf8()))}),
+        {a_column, tags_column})};
+    const auto *tagged_row = scalar_descriptor<TaggedRow>::value_meta();
+    CHECK(equals(concat_frames(tagged, frame_without_rows(tagged_row), tagged_row), tagged));
+    CHECK(equals(concat_frames(frame_without_rows(tagged_row), tagged, tagged_row), tagged));
+
+    // int32 keys against the int64 keys of the side with no rows.
+    const Frame narrow = retype(frame({1, 2}, {10, 20}), arrow::int32());
+    const Value on{Str{"a"}};
+    const auto  rows = [&](const Frame &lhs, const Frame &rhs, const char *how) {
+        CAPTURE(how);
+        const Frame joined = join_frames(lhs, rhs, on.view(), how, "_right");
+        CHECK(joined.table->GetColumnByName("a")->type()->id() == arrow::Type::INT32);
+        return frame_rows(joined);
+    };
+    for (const char *how : {"inner", "right", "semi", "right semi", "right anti"})
+    {
+        CHECK(rows(narrow, nothing, how) == 0);
+    }
+    for (const char *how : {"left", "full", "anti"}) { CHECK(rows(narrow, nothing, how) == 2); }
+    for (const char *how : {"inner", "left", "semi", "anti", "right semi"})
+    {
+        CHECK(rows(nothing, narrow, how) == 0);
+    }
+    for (const char *how : {"right", "full", "right anti"}) { CHECK(rows(nothing, narrow, how) == 2); }
+    // Two sides with rows keep the rule they had.
+    CHECK_THROWS(join_frames(narrow, frame({1}, {10}), on.view(), "inner", "_right"));
+}
+
 TEST_CASE("data frame operators: ungroup concatenates keyed frames and materializes keys natively")
 {
     stdlib::register_standard_operators();
@@ -1636,10 +1797,17 @@ TEST_CASE("data frame operators: ungroup with nothing left publishes its row sch
         check(eval_node<UngroupFrameGraph>(input), full, empty);
         check(eval_node<UngroupKeyedFrameGraph>(input), keyed_frame({1, 2}, {10, 20}, {"p", "p"}),
               keyed_frame({}, {}, {}));
-        check(eval_node<UngroupTableRoundTripGraph>(input), full, empty);
     }
 
     check(eval_node<UngroupItemsGraph>(values<Int>(1, 0)), frame({1}, {10}), empty);
+
+    // Groups that all hold no rows still say what their Arrow types and metadata are.
+    const Frame revision = metadata_frame({1}, {10}, 7);
+    const Frame slice{revision.table->Slice(0, 0)};
+    const auto  sliced = eval_node<UngroupFrameGraph>(values<Value>(
+        dict_delta<Str, Frames>({{Str{"p"}, revision}}), dict_delta<Str, Frames>({{Str{"p"}, slice}})));
+    check(sliced, revision, slice);
+    CHECK(frame_metadata_equal(*sliced[1], revision));
 
     // A list column has no row converter, but it does have an Arrow type.
     arrow::Int64Builder a;

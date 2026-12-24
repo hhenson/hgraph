@@ -1270,6 +1270,12 @@ namespace hgraph
                       magnitude / 3600, (magnitude / 60) % 60);
         std::string text = format_civil_datetime(value.civil());
         text += suffix;
+        // An offset from before a zone took up standard time has seconds.
+        if (magnitude % 60 != 0)
+        {
+            std::snprintf(suffix, sizeof suffix, ":%02d", magnitude % 60);
+            text += suffix;
+        }
         text += '[';
         text += value.zone().name();
         text += ']';

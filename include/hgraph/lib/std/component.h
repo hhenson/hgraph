@@ -281,7 +281,9 @@ namespace hgraph::stdlib
      *   recovering pass-through that publishes the last recorded value at
      *   or before the start time from its own ``start`` (the P7 seed — no
      *   merge nodes, no graph-level state); live ticks override thereafter.
-     *   Combine with ``Record`` to continue recording the recovered stream.
+     *   Combine with ``Record`` to continue recording the recovered stream;
+     *   combining it with a mode that reads a recording back (``Replay``,
+     *   ``ReplayOutput``, ``Compare``) throws.
      *
      */
     template <typename Compose>
@@ -307,7 +309,9 @@ namespace hgraph::stdlib
             throw std::invalid_argument(
                 "component: a recordable id is required under an active record/replay mode");
         }
-        if (has_mode(mode, Mode::Recover) && (has_mode(mode, Mode::Replay) || has_mode(mode, Mode::ReplayOutput)))
+        // Compare replaces the inputs by their recordings, as Replay does.
+        if (has_mode(mode, Mode::Recover) &&
+            (has_mode(mode, Mode::Replay) || has_mode(mode, Mode::ReplayOutput) || has_mode(mode, Mode::Compare)))
         {
             throw std::invalid_argument("component: cannot recover and replay at the same time");
         }

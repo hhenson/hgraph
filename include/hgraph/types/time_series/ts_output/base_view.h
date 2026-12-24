@@ -150,6 +150,11 @@ namespace hgraph
         void bind_forwarding_target_sampled(const TSOutputView &source) const;
         /** Sample the keyed producer this endpoint already follows, again. */
         bool resample_forwarding_target() const;
+        /** The same at ``when``, only for the active inputs reading through this
+            endpoint whose node ``selected`` accepts at the view's evaluation
+            time. No other reader, and not the producer, sees a change. Returns
+            whether an active input was refused. */
+        bool resample_forwarding_readers(DateTime when, bool (*selected)(const NodeView &, DateTime)) const;
         void clear_forwarding_target() const;
         void clear_forwarding_target_sampled() const;
 

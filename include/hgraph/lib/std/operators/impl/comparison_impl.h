@@ -9,15 +9,20 @@
 #include <hgraph/lib/std/operators/conversion.h>
 #include <hgraph/lib/std/operators/higher_order.h>
 #include <hgraph/lib/std/operators/json.h>
+#include <hgraph/lib/std/operators/impl/tsb_equality_impl.h>
 #include <hgraph/lib/std/operators/impl/tsb_itemwise_impl.h>
 #include <hgraph/lib/std/operators/impl/tsl_itemwise_impl.h>
 #include <hgraph/lib/std/operators/logical.h>
 #include <hgraph/types/operator_dispatch.h>
 #include <hgraph/types/lift.h>
 #include <hgraph/types/subgraph_wiring.h>
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <string_view>
+#include <typeindex>
 #include <utility>
 #include <vector>
 
@@ -95,6 +100,143 @@ namespace hgraph::stdlib
                 .output.template as<TS<Bool>>();
         }
 
+        /** The answer for two lists of ``element`` from those of their element pairs. */
+        [[nodiscard]] inline Port<TS<Bool>> all_pairs_equal(Wiring &w, const std::vector<Port<TS<Bool>>> &pairs,
+                                                            const TSValueTypeMetaData *element)
+        {
+            std::vector<WiringArg> equalities;
+            equalities.reserve(pairs.size());
+            for (const auto &equal : pairs) { equalities.push_back(element_equality(w, equal, element)); }
+            return all_elements_equal(w, equalities);
+        }
+
+        /** Whether ``list``, or a list inside it, was assembled from an element
+            of another type than it declares, such as an unnamed bundle. */
+        [[nodiscard]] inline bool has_undeclared_element(const WiringPortRef &list)
+        {
+            const auto *schema = time_series_schema(list);
+            if (!list.is_structural_source() || schema == nullptr || schema->kind != TSTypeKind::TSL) { return false; }
+            const auto *declared = TypeRegistry::instance().value_element_ts(schema);
+            return std::ranges::any_of(list.structural_children(), [&](const WiringPortRef &element) {
+                return time_series_schema(element) != declared || has_undeclared_element(element);
+            });
+        }
+
+        /** The ``eq_`` that a call over the two ports would wire. */
+        [[nodiscard]] inline ResolvedOperatorCall resolve_equality(const WiringPortRef &lhs, const WiringPortRef &rhs,
+                                                                   GlobalStateView state, Wiring *w = nullptr)
+        {
+            std::array<WiringArg, 2> args{};
+            args[0].kind = args[1].kind = WiringArg::Kind::TimeSeries;
+            args[0].port = lhs;
+            args[1].port = rhs;
+            return OperatorRegistry::instance().resolve(eq_::name, args, true, nullptr, {}, state, w);
+        }
+
+        /** Whether an overload resolution chose hgraph's own ``eq_`` over two
+            bundles, not an application's. The registry keeps no implementation
+            type, but the wiring function reflected from each has its own. */
+        [[nodiscard]] inline bool is_eq_tsb(const OperatorImpl &chosen)
+        {
+            static const std::type_index own{
+                make_operator_impl<tsb_equality_detail::eq_tsb>(std::string{eq_::name}).wire.target_type()};
+            return std::type_index{chosen.wire.target_type()} == own;
+        }
+
+        /** The same for ``eq_`` over two fixed lists. */
+        [[nodiscard]] inline bool is_eq_tsl(const OperatorImpl &chosen);
+
+        /** Whether each element pair of two lists of one type has an ``eq_``
+            over the ports it came from. The declared type can be what makes the
+            two comparable, as ``TS[Optional[T]]`` does for ``T``. */
+        [[nodiscard]] inline bool elements_have_equality(const WiringPortRef &lhs, const WiringPortRef &rhs,
+                                                         GlobalStateView state)
+        {
+            const auto *left  = time_series_schema(lhs);
+            const auto *right = time_series_schema(rhs);
+            if (left == nullptr || right == nullptr) { return false; }
+            for (std::size_t index = 0; index < left->fixed_size(); ++index)
+            {
+                const auto a = subgraph_wiring_detail::tsl_element_ref(lhs, index, left->element_ts());
+                const auto b = subgraph_wiring_detail::tsl_element_ref(rhs, index, right->element_ts());
+                const bool compares = fallback_on_exception(false, [&] {
+                    return !is_eq_tsl(*resolve_equality(a, b, state).impl) || elements_have_equality(a, b, state);
+                });
+                if (!compares) { return false; }
+            }
+            return true;
+        }
+
+        /** Whether two bundles are one type apart from its name and the order of
+            its fields, so that one could bind as the other. The elements of a
+            list are, unless it declares ``SIGNAL``, which takes any bundle. */
+        [[nodiscard]] inline bool bind_as_one_type(const WiringPortRef &lhs, const WiringPortRef &rhs)
+        {
+            const auto *left  = time_series_schema(lhs);
+            const auto *right = time_series_schema(rhs);
+            return graph_wiring_detail::input_accepts_output_schema(left, right) ||
+                   graph_wiring_detail::input_accepts_output_schema(right, left);
+        }
+
+        /** Two lists of one type compared in one node, for elements that only
+            the declared type makes comparable. Binding a list whole gives its
+            elements the type it declares, as for the fields of a bundle. */
+        struct eq_declared_tsl : tsb_equality_detail::eq_tsb
+        {
+            static constexpr auto name = "eq_declared_tsl";
+
+            static bool requires_(const ResolutionMap &, OperatorCallContext) { return true; }
+        };
+
+        /** Compare two fixed lists that declare one type, or lie inside such
+            lists, by element pair. An element can have another type than the
+            other side's, such as an unnamed bundle beside a named one
+            (hgraph#2549). A checkpoint signs the nodes, so this wires what
+            0.9.41 did for the two lists, node for node (hgraph#2634): one
+            ``eq_`` per pair, in order, and then ``all_``. An application's own
+            ``eq_`` over the elements applies as anywhere else; only hgraph's
+            comparisons of bundles and lists give way to the ones by name. Two
+            unrelated bundles stay unequal, as ``eq_tsb`` has them. */
+        [[nodiscard]] inline Port<TS<Bool>> declared_lists_equal(Wiring &w, const WiringPortRef &lhs,
+                                                                 const WiringPortRef &rhs)
+        {
+            const auto *left  = time_series_schema(lhs);
+            const auto *right = time_series_schema(rhs);
+            const auto  equal = [&](std::size_t index) {
+                const Port<void> a{w, subgraph_wiring_detail::tsl_element_ref(lhs, index, left->element_ts())};
+                const Port<void> b{w, subgraph_wiring_detail::tsl_element_ref(rhs, index, right->element_ts())};
+                const auto call = resolve_equality(a.erased(), b.erased(), w.operator_state(), &w);
+                if (time_series_schema(a.erased()) != time_series_schema(b.erased()))
+                {
+                    if (is_eq_tsb(*call.impl) && bind_as_one_type(a.erased(), b.erased()))
+                    {
+                        return wire<tsb_equality_detail::eq_tsb_by_name>(w, a, b).template as<TS<Bool>>();
+                    }
+                    if (is_eq_tsl(*call.impl) && time_series_schema(a.erased())->fixed_size() != 0)
+                    {
+                        return declared_lists_equal(w, a.erased(), b.erased());
+                    }
+                }
+                return call.impl->wire(w, call.map, call.args, call.kwargs).output.template as<TS<Bool>>();
+            };
+            std::vector<Port<TS<Bool>>> pairs;
+            pairs.reserve(left->fixed_size());
+            {
+                // As ``map_`` over the list: a component in an application's
+                // ``eq_`` is one component with an instance per pair.
+                Wiring::InlineRepeat unrolled{w};
+                for (std::size_t index = 0; index < left->fixed_size(); ++index)
+                {
+                    unrolled.next_index();
+                    pairs.push_back(equal(index));
+                }
+            }
+            return all_pairs_equal(w, pairs, left->element_ts());
+        }
+
+        /** One comparison per element pair, which also compares lists of two
+            types, each element as the port it came from. Two lists of one type
+            compare their elements as that type (hgraph#2549). */
         struct eq_tsl
         {
             static constexpr auto name = "eq_tsl";
@@ -109,19 +251,32 @@ namespace hgraph::stdlib
                                           NamedPort<"rhs", TSL<TsVar<"R">, SIZE<"N">>> rhs)
             {
                 const TSValueTypeMetaData *schema = time_series_schema(lhs.erased());
-                const WiringPortRef pairs = wire<map_>(w, fn<eq_>(), lhs, rhs).erased();
-                std::vector<WiringArg> equalities;
-                equalities.reserve(schema->fixed_size());
+                if ((has_undeclared_element(lhs.erased()) || has_undeclared_element(rhs.erased())) &&
+                    schema == time_series_schema(rhs.erased()))
+                {
+                    if (elements_have_equality(lhs.erased(), rhs.erased(), w.operator_state()))
+                    {
+                        return declared_lists_equal(w, lhs.erased(), rhs.erased());
+                    }
+                    return wire<eq_declared_tsl>(w, lhs, rhs).template as<TS<Bool>>();
+                }
+                const WiringPortRef results = wire<map_>(w, fn<eq_>(), lhs, rhs).erased();
+                std::vector<Port<TS<Bool>>> pairs;
+                pairs.reserve(schema->fixed_size());
                 for (std::size_t index = 0; index < schema->fixed_size(); ++index)
                 {
-                    equalities.push_back(element_equality(
-                        w,
-                        Port<TS<Bool>>{w, subgraph_wiring_detail::tsl_element_ref(pairs, index, ts_type<TS<Bool>>())},
-                        schema->element_ts()));
+                    pairs.emplace_back(w, subgraph_wiring_detail::tsl_element_ref(results, index, ts_type<TS<Bool>>()));
                 }
-                return all_elements_equal(w, equalities);
+                return all_pairs_equal(w, pairs, schema->element_ts());
             }
         };
+
+        inline bool is_eq_tsl(const OperatorImpl &chosen)
+        {
+            static const std::type_index own{
+                make_operator_graph_impl<eq_tsl>(std::string{eq_::name}).wire.target_type()};
+            return std::type_index{chosen.wire.target_type()} == own;
+        }
 
         struct ne_tsl
         {

@@ -58,6 +58,10 @@ namespace hgraph::stdlib
         register_overload<divmod_, divmod_numbers<Float, Float>>();
         register_overload<divmod_, divmod_numbers<Int, Float>>();
         register_overload<divmod_, divmod_numbers<Float, Int>>();
+        register_overload<divmod_, divmod_ints_with_policy>();
+        register_overload<divmod_, divmod_numbers_with_policy<Float, Float>>();
+        register_overload<divmod_, divmod_numbers_with_policy<Int, Float>>();
+        register_overload<divmod_, divmod_numbers_with_policy<Float, Int>>();
 
         // pow_ — homogeneous integer power remains Int; mixed/float power is Float.
         register_overload<pow_, lift<scalar_pow<Int>>>();

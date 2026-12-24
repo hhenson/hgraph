@@ -2,6 +2,7 @@
 import os
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Generic
 
 import pytest
 import hgraph as hg
@@ -226,3 +227,30 @@ def test_frame_limit_bounds_the_bootstrap_frame():
         return hg.dmap_(native_child, ts, __max_frame_bytes__=16)
     with pytest.raises(RuntimeError, match="frame size limit exceeded"):
         hg.eval_node(graph, [{"a": 1}])
+
+
+@hg.compute_node
+def echo_any(ts: hg.TIME_SERIES_TYPE) -> hg.TIME_SERIES_TYPE:
+    return ts.delta_value
+
+
+class Box(hg.TimeSeriesSchema, Generic[hg.TIME_SERIES_TYPE]):
+    item: hg.TIME_SERIES_TYPE
+
+
+@pytest.mark.parametrize("in_process", [False, True])
+@pytest.mark.parametrize("boxed", [False, True])
+def test_a_generic_child_takes_a_renamed_result(boxed, in_process):
+    """hgraph#2608: the worker knows the released name from its recipe only,
+    because this module does not name the result."""
+    result = hg.TSB[hg.TryExceptResult[TS[int]]]
+    schema = hg.TSB[Box[result]] if boxed else result
+    events = [{1: {"out": 1}, 2: {"out": 2}}, {1: {"out": 3}}]
+    if boxed:
+        events = [{key: {"item": value} for key, value in event.items()} for event in events]
+
+    @hg.graph
+    def app(ts: TSD[int, schema]) -> TSD[int, schema]:
+        return hg.dmap_(echo_any, ts, __workers__=2, in_process=in_process)
+
+    assert hg.eval_node(app, events) == events

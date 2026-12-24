@@ -150,6 +150,25 @@ TEST_CASE("lift: explicit identity overrides a function-provided identity")
     CHECK_FALSE(explicit_identity == function_identity);
 }
 
+// Integer arithmetic wraps. A constant expression may not overflow a signed
+// type, so these do not compile if a kernel computes in it.
+namespace
+{
+    constexpr Int int_low  = std::numeric_limits<Int>::min();
+    constexpr Int int_high = std::numeric_limits<Int>::max();
+    static_assert(stdlib::scalar_add<Int>::apply(int_high, Int{1}) == int_low);
+    static_assert(stdlib::scalar_add<Int>::apply(int_low, Int{-1}) == int_high);
+    static_assert(stdlib::scalar_sub<Int>::apply(int_low, Int{1}) == int_high);
+    static_assert(stdlib::scalar_mul<Int>::apply(int_high, Int{2}) == Int{-2});
+    static_assert(stdlib::scalar_mul<Int>::apply(int_low, Int{-1}) == int_low);
+    static_assert(stdlib::scalar_neg<Int>::apply(int_low) == int_low);
+    static_assert(stdlib::scalar_abs<Int>::apply(int_low) == int_low);
+    static_assert(stdlib::scalar_abs<Int>::apply(-int_high) == int_high);
+    // Operands of different types keep C++'s common type.
+    static_assert(stdlib::scalar_add<Int, Float, Float>::apply(Int{1}, Float{0.5}) == Float{1.5});
+    static_assert(std::is_same_v<decltype(stdlib::scalar_add<std::int32_t>::apply(1, 1)), std::int32_t>);
+}  // namespace
+
 TEST_CASE("lift: standard arithmetic kernels expose scalar operator semantics")
 {
     using namespace hgraph;

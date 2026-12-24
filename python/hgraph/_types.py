@@ -3397,7 +3397,7 @@ class _TSBMeta(type):
             # bundle, which matches any bundle with the same fields (WIR-15).
             native = _hgraph.un_named_tsb(fields)
         else:
-            native = _hgraph.tsb(name, fields)
+            native = _hgraph.tsb(name, fields, origin.__dict__.get("__released_time_series_name__", ""))
         expression = _TsExpr(native, f"TSB[{origin.__name__}]")
         _TSB_SCHEMA_CLASSES[expression.handle] = origin
         if compound_meta is not None:

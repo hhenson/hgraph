@@ -134,6 +134,19 @@ TEST_CASE("json: temporal version 2 scalar and range forms round-trip")
             "\"2025-11-02T01:30:00-03:00[America/New_York]\""),
         std::invalid_argument);
 
+    // An offset from before a zone took up standard time has seconds.
+    const ZonedDateTime historical = at_zone(
+        Instant{sys_days{CivilDate{year{1836}, month{4}, std::chrono::day{24}}}}, ZoneId{"Europe/London"}, *provider);
+    CHECK(round_trip(historical) == "\"1836-04-23T23:58:45-00:01:15[Europe/London]\"");
+    for (const std::string offset : {"-00:01", "-00:01:14", "-00:01:1", "-00:01:155", "-00:01.15", "-00:0115",
+                                     "-00:01:1x", "-0:01:15", ""})
+    {
+        CAPTURE(offset);
+        CHECK_THROWS_AS(from_json_string(scalar_descriptor<ZonedDateTime>::value_meta(),
+                                         "\"1836-04-23T23:58:45" + offset + "[Europe/London]\""),
+                        std::invalid_argument);
+    }
+
     const InstantRange range = InstantRange::bounded(
         Instant{microseconds{0}}, Instant{microseconds{10}},
         Boundary::Closed, Boundary::Open);

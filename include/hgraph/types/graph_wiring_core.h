@@ -9,7 +9,9 @@
 #include <optional>
 #include <span>
 #include <tuple>
+#include <type_traits>
 #include <typeindex>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -539,6 +541,16 @@ namespace hgraph
         /** Process-unique identity for associating wiring-lifetime adapter
             state across owned and borrowed language wrappers. */
         [[nodiscard]] std::uint64_t identity() const noexcept;
+
+        /** Identity of the wiring this composition started from: the
+            ``TopLevel`` wiring of a run, a lowered graph or a worker, or the
+            ``live_subgraph`` of a child composed during evaluation. A child
+            wiring has the root of its parent. */
+        [[nodiscard]] std::uint64_t root_identity() const noexcept;
+
+        /** Give a detached wiring, such as an output probe, the root of the
+            wiring it is composed for. Nothing else is shared. */
+        void share_root(const Wiring &wiring) noexcept;
 
         /**
          * Retain extension-owned state until this Wiring is destroyed.
@@ -1353,6 +1365,42 @@ namespace hgraph
         template <typename Tuple> struct drop_first;
         template <typename A0, typename... As> struct drop_first<std::tuple<A0, As...>> { using type = std::tuple<As...>; };
 
+        /** The integer types that hold numbers: not ``bool`` nor a character type. */
+        template <typename T>
+        inline constexpr bool number_integer_v =
+            std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, char> &&
+            !std::is_same_v<T, wchar_t> && !std::is_same_v<T, char8_t> && !std::is_same_v<T, char16_t> &&
+            !std::is_same_v<T, char32_t>;
+
+        /** Whether a wiring-time number may stand for a ``Scalar`` declared
+            ``Target``. An integer parameter takes an integer in its range and no
+            floating-point value, whatever that value is: the type of an argument
+            decides, not its value (hgraph#2442). */
+        template <typename Target, typename Source>
+        [[nodiscard]] constexpr bool scalar_argument_accepted(const Source &value) noexcept
+        {
+            if constexpr (number_integer_v<Target> && std::is_floating_point_v<Source>) { return false; }
+            else if constexpr (number_integer_v<Target> && number_integer_v<Source>)
+            {
+                return std::in_range<Target>(value);
+            }
+            else { return true; }
+        }
+
+        /** Convert an argument that has the wrong C++ type, or throw. */
+        template <typename V, typename Source>
+        [[nodiscard]] V accepted_scalar_argument(Source &&value)
+        {
+            if (!scalar_argument_accepted<V>(value))
+            {
+                throw std::invalid_argument(
+                    std::is_floating_point_v<std::remove_cvref_t<Source>>
+                        ? "wire/build_graph: an integer Scalar<> parameter does not take a floating-point argument"
+                        : "wire/build_graph: the argument is outside the range of the integer Scalar<> parameter");
+            }
+            return static_cast<V>(std::forward<Source>(value));
+        }
+
         // Coerce a wiring-time scalar argument to its underlying value of type V.
         // The argument may be a plain value (used directly) or a ``Scalar<Name, T>``
         // selector (its value is unpacked) — so a scalar received as a node/graph
@@ -1367,13 +1415,13 @@ namespace hgraph
                 static_assert(std::is_convertible_v<typename A::value_type, V>,
                               "wire/build_graph: the Scalar<> argument's value type does not match the target "
                               "Scalar<> type");
-                return static_cast<V>(arg.value());
+                return accepted_scalar_argument<V>(arg.value());
             }
             else
             {
                 static_assert(std::is_convertible_v<A, V>,
                               "wire/build_graph: scalar argument is not convertible to the target Scalar<> type");
-                return static_cast<V>(std::forward<Arg>(arg));
+                return accepted_scalar_argument<V>(std::forward<Arg>(arg));
             }
         }
         // Build a graph ``compose`` ``Scalar<Name, T>`` parameter from a wiring

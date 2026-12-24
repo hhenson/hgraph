@@ -270,7 +270,7 @@ def test_operator_catalogue_exposes_every_operator_signature_and_documentation()
     assert source.count("\nParameters\n~~~~~~~~~~\n") >= len(inventory["operators"]) - 1
     assert "Left-hand value. A tick triggers a new result" in source
     assert "total = lhs + rhs  # equivalent to hg.add_(lhs, rhs)" in source
-    assert "When true, wait until both operands are valid" in source
+    assert "When true, the default, wait until both tuples are valid" in source
     assert "``var_`` —" not in source
     assert "``zero_`` —" not in source
     assert "``union_`` —" not in source

@@ -1,5 +1,6 @@
 #include <hgraph/lib/std/operators/impl/table_impl.h>
 #include <hgraph/lib/std/operators/conversion.h>
+#include <hgraph/runtime/logger.h>
 
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -16,6 +17,7 @@
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
 
+#include <fmt/chrono.h>
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -348,9 +350,17 @@ namespace hgraph::stdlib
                 layout.child_plans.push_back(std::move(child_plan));
             }
 
-            void describe_tsd(TableLayout &layout, const TSValueTypeMetaData *schema, std::string,
-                              std::vector<std::size_t>, std::size_t           level_no)
+            void describe_tsd(TableLayout &layout, const TSValueTypeMetaData *schema, std::string prefix,
+                              std::vector<std::size_t> ts_path, std::size_t level_no)
             {
+                // A key makes a row of its own, which the fields beside the
+                // TSD could not share (hgraph#2365).
+                if (!prefix.empty() || !ts_path.empty())
+                {
+                    throw std::invalid_argument(fmt::format(
+                        "to_table: the TSD field '{}' of a bundle has no table form; a TSD must be the "
+                        "complete value or lie directly below another TSD", prefix));
+                }
                 TableLayout::Level level;
                 level.key_meta = schema->key_type();
                 level.removed_col = layout.keys.size();
@@ -1252,8 +1262,21 @@ namespace hgraph::stdlib
                           DateTime now, DateTime as_of, bool emit_removals, const RowSink &sink,
                           bool reject_empty_frames)
         {
-            layout.ops->emit(layout, ts, mode, now, as_of, emit_removals, sink,
-                             reject_empty_frames);
+            // A persistence extension built before 0.9.38 asks for this, and drops
+            // every row it holds when it is refused. It does not look for the
+            // empty frame itself, so the warning is given here (hgraph#2534).
+            if (reject_empty_frames && layout.frame_converter != nullptr)
+            {
+                if (const auto key = find_empty_frame(layout, 0, ts, mode, nullptr))
+                {
+                    log::logger().warn(
+                        "record: at {:%Y-%m-%d %H:%M:%S}: the empty frame{} was not written, and a replay keeps "
+                        "the rows before it. hgraph-persistence 0.9.38 or newer names the recording and reports "
+                        "this once.",
+                        now, *key);
+                }
+            }
+            layout.ops->emit(layout, ts, mode, now, as_of, emit_removals, sink, false);
         }
 
         bool has_empty_frame(const TsTableLayout &layout, const TSInputView &ts, Int mode)

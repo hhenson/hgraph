@@ -49,7 +49,10 @@ namespace hgraph::stdlib
         previous = hg.lag(price, 1)
         delayed = hg.lag(price, timedelta(seconds=5))
         @endcode
-        @note Cost: O(delta) per tick; retains up to ``period`` pending deltas. */
+        @note Cost: O(delta) per tick. Tick-count lag retains up to ``period`` pending deltas.
+              Duration lag retains every arrival that has not come out yet: those of the last
+              ``period``, those before a ``TS[timedelta]`` period is valid, and the overdue ones
+              that follow one in each cycle. */
     struct lag : Operator<"lag", In<"ts", TsVar<"S">>, In<"period", TS<ScalarVar<"P", Int, TimeDelta>>>, Out<TsVar<"S">>>
     {
     };
@@ -203,8 +206,8 @@ namespace hgraph::stdlib
         their evaluation timestamps. Tick windows use a circular buffer; duration windows
         evict entries older than the requested horizon.
         @param ts Values to retain.
-        @param period Maximum tick count or elapsed horizon.
-        @param min_window_period Optional minimum population before output becomes valid.
+        @param period Maximum tick count or elapsed horizon. Wiring rejects a negative period.
+        @param min_window_period Minimum tick count or elapsed span before output becomes valid. Omission waits for the full period; an explicit zero is ready on the first tick.
         @return A bundle containing the trailing values and corresponding timestamps.
         @par Python example
         @code{.py}
@@ -253,7 +256,7 @@ namespace hgraph::stdlib
     };
 
     /** Queue ticks while ``condition`` is false, then drain them in batches separated
-        by ``delay``. Raises if a positive ``buffer_length`` is exceeded.
+        by ``delay``. Raises if ``buffer_length`` is exceeded; zero or less leaves no room.
         @param condition False to buffer and true to begin draining.
         @param ts Stream to buffer.
         @param delay Interval between released batches.

@@ -377,8 +377,8 @@ whose curated signatures remain authoritative.
      - ``15 overloads``
      - 15 native overloads; lazy operator
    * - :ref:`divmod_ <python-operator-divmod_>`
-     - ``4 overloads``
-     - 4 native overloads; lazy operator
+     - ``8 overloads``
+     - 8 native overloads; lazy operator
    * - :ref:`downcast_ <python-operator-downcast_>`
      - ``2 overloads``
      - 2 native overloads; explicit helper

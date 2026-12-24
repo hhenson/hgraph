@@ -1,7 +1,9 @@
-from hgraph import (MIN_ST, MIN_TD, REMOVE, SCHEDULER, EvaluationClock, NodeError,
+import pytest
+
+from hgraph import (MIN_ST, MIN_TD, REMOVE, SCHEDULER, BoolResult, EvaluationClock, NodeError,
                     Removed, TSD, TS, TSB, TSS, TimeSeriesSchema,
                     TryExceptResult, TryExceptTsdMapResult, compute_node, exception_time_series,
-                    combine, graph, if_, map_, sink_node, switch_, try_except)
+                    combine, format_, graph, if_, map_, sink_node, switch_, try_except)
 from hgraph.test import eval_node
 
 
@@ -301,3 +303,39 @@ def test_try_except_forwards_boundary_tsd_key_set():
     assert result[1]["out"] == {"b"}
     assert "negative trigger" in result[1]["exception"].error_msg
     assert result[2] == {"out": {Removed("a")}}
+
+
+@pytest.mark.parametrize(("output", "value", "one", "result"), [
+    (TS[int], 1, 1, 2), (TS[float], 1.5, 1.0, 2.5), (TS[str], "a", "b", "ab"),
+], ids=["int", "float", "str"])
+def test_result_schemas_serve_several_output_types_in_one_process(output, value, one, result):
+    """The second output type raised "already registered with a different schema" (hgraph#2490)."""
+    @graph
+    def plus(ts: output) -> output:
+        return ts + one
+
+    @graph
+    def protected(ts: output) -> TSB[TryExceptResult[output]]:
+        return try_except(plus, ts)
+
+    @graph
+    def protected_map(ts: TSD[int, output]) -> TSB[TryExceptTsdMapResult[int, TSD[int, output]]]:
+        return try_except(map_, plus, ts)
+
+    @graph
+    def split(condition: TS[bool], ts: output) -> TSB[BoolResult[output]]:
+        return if_(condition, ts)
+
+    @compute_node
+    def node(ts: output) -> TSB[TryExceptResult[output]]:
+        return {"out": ts.value}
+
+    @graph
+    def text(ts: output) -> TS[str]:
+        return format_("{}", node(ts))
+
+    assert eval_node(protected, [value]) == [{"out": result}]
+    assert eval_node(protected_map, [{7: value}])[-1]["out"] == {7: result}
+    assert "true" in eval_node(split, [True], [value])[-1]
+    # The argument is part of the registered name, not of the text form.
+    assert eval_node(text, [value])[0].startswith("TryExceptResult(")

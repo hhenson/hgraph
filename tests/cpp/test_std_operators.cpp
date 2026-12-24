@@ -49,6 +49,7 @@
 #include <optional>
 #include <stdexcept>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 
 #include <string>
 #include <vector>
@@ -1459,6 +1460,81 @@ namespace
         static Port<S> compose(Wiring &w, Port<TSD<Int, S>> d)
         {
             return Op(w, wire<stdlib::getitem_>(w, d, Int{0})).template as<S>();
+        }
+    };
+
+    using HeldInner = UnNamedTSB<Field<"s", TSS<Int>>, Field<"d", TSD<Int, TS<Int>>>, Field<"v", TS<Int>>>;
+    using HeldOuter = UnNamedTSB<Field<"inner", HeldInner>, Field<"w", TS<Int>>>;
+
+    /** Phase 0 holds {1, 2}, phase 1 has no value, phase 2 holds {2, 3}. The
+        bundle is invalidated in place, so no link moves (hgraph#2490). */
+    struct WriteHeld
+    {
+        static constexpr auto name = "write_held";
+        static void eval(In<"phase", TS<Int>> phase, Out<HeldInner> out)
+        {
+            const auto &erased = out.base();
+            if (phase.value() == 1)
+            {
+                static_cast<void>(erased.begin_mutation(out.evaluation_time()).invalidate());
+                return;
+            }
+            const Int first = phase.value() == 0 ? 1 : 2;
+            const auto fields = erased.as_bundle();
+            apply_delta(fields.at(0), set_delta<Int>({first, first + 1}, {}).view());
+            apply_delta(fields.at(1), dict_delta<Int, TS<Int>>({{first, first}, {first + 1, first + 1}}).view());
+            if (phase.value() == 0) { out.field<"v">().set(Int{7}); }
+        }
+    };
+
+    struct ReadHeld
+    {
+        static constexpr auto name = "read_held";
+        static std::string text(const TSInputView &held)
+        {
+            const auto fields = held.as_bundle();
+            const auto s = fields.at(0), d = fields.at(1), v = fields.at(2);
+            std::vector<Int> members, keys;
+            if (s.valid()) { const auto set = s.as_set(); for (const auto m : set.values()) { members.push_back(m.checked_as<Int>()); } }
+            if (d.valid()) { const auto dict = d.as_dict(); for (const auto &[k, c] : dict.items()) { keys.push_back(k.checked_as<Int>()); } }
+            std::ranges::sort(members);
+            std::ranges::sort(keys);
+            return fmt::format("{} {} {}", s.valid() ? fmt::format("{}", fmt::join(members, ",")) : "-",
+                               d.valid() ? fmt::format("{}", fmt::join(keys, ",")) : "-",
+                               v.valid() ? std::to_string(v.value().checked_as<Int>()) : "-");
+        }
+        static void eval(In<"ts", HeldInner, InputValidity::Unchecked> ts, Out<TS<Str>> out) { out.set(text(ts.base())); }
+    };
+
+    struct ReadHeldOuter
+    {
+        static constexpr auto name = "read_held_outer";
+        static void eval(In<"ts", HeldOuter, InputValidity::Unchecked> ts, Out<TS<Str>> out)
+        {
+            const auto fields = ts.base().as_bundle();
+            out.set(ReadHeld::text(fields.at(0)));
+        }
+    };
+
+    template <auto Op>
+    struct InvalidatedHeldGraph
+    {
+        static constexpr auto name = "invalidated_held_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> phase)
+        {
+            return wire<ReadHeld>(w, Op(w, wire<WriteHeld>(w, phase)).template as<HeldInner>());
+        }
+    };
+
+    /** The same inside a bundle that stays valid. */
+    template <auto Op>
+    struct NestedHeldGraph
+    {
+        static constexpr auto name = "nested_held_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> phase)
+        {
+            auto outer = stdlib::to_tsb<HeldOuter>(w, wire<WriteHeld>(w, phase), wire<stdlib::const_>(w, Int{1}).as<TS<Int>>());
+            return wire<ReadHeldOuter>(w, Op(w, outer).template as<HeldOuter>());
         }
     };
 
@@ -3636,6 +3712,33 @@ namespace
         }
     };
 
+    /** The same window over the magnitudes of the samples. */
+    struct SumOfAbsoluteTickWindow
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            auto window = wire<stdlib::to_window>(w, ts, Int{2}, Int{2});
+            return wire<stdlib::sum_>(w, wire<stdlib::abs_>(w, window)).as<TS<Int>>();
+        }
+    };
+
+    struct RunningSumWithReset
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts, Port<TS<Bool>> reset)
+        {
+            return wire<stdlib::sum_>(w, ts, arg<"reset">(reset)).as<TS<Int>>();
+        }
+    };
+
+    struct SumOfIntPair
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            using Pair = TSB<"SumOfIntPairBundle", Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+            return wire<stdlib::sum_>(w, stdlib::to_tsb<Pair>(w, a, b)).as<TS<Int>>();
+        }
+    };
+
     /** The guard: mean over the same window still waits. */
     struct MeanOverMinWindowGraph
     {
@@ -4018,6 +4121,32 @@ TEST_CASE("std operators: eq_ resolves its TS<Bool> output independently of the 
                  values<Bool>(true, false, true));
 }
 
+TEST_CASE("std operators: eq_ of sequences and records of different lengths is false in both orders",
+          "[hgraph#2626]")
+{
+    stdlib::register_standard_operators();
+    using Items = std::vector<Int>;
+    const auto shorter = [] { return values<Items>(Items{1}, Items{}, Items{}, Items{1, 2}); };
+    const auto longer  = [] { return values<Items>(Items{1, 2}, Items{1}, Items{}, Items{1, 2}); };
+    CHECK_OUTPUT(eval_node<stdlib::eq_>(shorter(), longer()), values<Bool>(false, false, true, true));
+    CHECK_OUTPUT(eval_node<stdlib::eq_>(longer(), shorter()), values<Bool>(false, false, true, true));
+    CHECK_OUTPUT(eval_node<stdlib::ne_>(shorter(), longer()), values<Bool>(true, true, false, false));
+    CHECK_OUTPUT(eval_node<stdlib::ne_>(longer(), shorter()), values<Bool>(true, true, false, false));
+
+    using One = UnNamedTSB<Field<"a", TS<Int>>>;
+    using Two = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    const auto one = [] { return values<Value>(tsb_delta<One>(1)); };
+    const auto two = [] { return values<Value>(tsb_delta<Two>(1, 2)); };
+    CHECK_OUTPUT((eval_node<stdlib::eq_, One, Two>(one(), two())), values<Bool>(false));
+    CHECK_OUTPUT((eval_node<stdlib::eq_, Two, One>(two(), one())), values<Bool>(false));
+
+    // Fixed lists of two sizes have no eq_ at all.
+    const auto one_element  = [] { return values<Value>(list_delta<TS<Int>>({{0, 1}})); };
+    const auto two_elements = [] { return values<Value>(list_delta<TS<Int>>({{0, 1}, {1, 2}})); };
+    CHECK_THROWS((eval_node<stdlib::eq_, TSL<TS<Int>, 1>, TSL<TS<Int>, 2>>(one_element(), two_elements())));
+    CHECK_THROWS((eval_node<stdlib::eq_, TSL<TS<Int>, 2>, TSL<TS<Int>, 1>>(two_elements(), one_element())));
+}
+
 TEST_CASE("std operators: comparison operators support ordering and cmp_")
 {
     stdlib::register_standard_operators();
@@ -4320,8 +4449,55 @@ TEST_CASE("std operators: pow_ takes divide-by-zero policy for zero raised to a 
     CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Float>(0.0), values<Int>(-1), DBZ::Zero), values<Float>(0.0));
     CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Float>(0.0), values<Int>(-1), DBZ::One), values<Float>(1.0));
     CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Int>(0), values<Int>(-1), DBZ::NoTick), values<Int>(none));
+    CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Int>(0, 2), values<Int>(-1, 3), DBZ::Zero), values<Int>(0, 8));
+    CHECK_OUTPUT(eval_node<stdlib::pow_>(values<Int>(0, 2), values<Int>(-1, 3), DBZ::One), values<Int>(1, 8));
+    // An integer result has no NaN or infinity, and a base other than zero is no division by zero.
+    for (const DBZ policy : {DBZ::Error, DBZ::Nan, DBZ::Inf})
+    {
+        REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Int>(0), values<Int>(-1), policy));
+    }
+    for (const DBZ policy : {DBZ::Zero, DBZ::One})
+    {
+        REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Int>(2), values<Int>(-1), policy));
+    }
     REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Float>(0.0), values<Int>(-1)));
     REQUIRE_THROWS(eval_node<stdlib::pow_>(values<Int>(2), values<Int>(-1)));
+}
+
+TEST_CASE("std operators: integer arithmetic and sums wrap at the 64-bit limits")
+{
+    // A signed overflow is undefined in C++, so run this under
+    // -fsanitize=signed-integer-overflow to see one: the wrapped results alone
+    // do not show it.
+    constexpr Int low  = std::numeric_limits<Int>::min();
+    constexpr Int high = std::numeric_limits<Int>::max();
+    stdlib::register_standard_operators();
+
+    CHECK_OUTPUT(eval_node<stdlib::add_>(values<Int>(high, low), values<Int>(1, -1)), values<Int>(low, high));
+    CHECK_OUTPUT(eval_node<stdlib::sub_>(values<Int>(low, high), values<Int>(1, -1)), values<Int>(high, low));
+    CHECK_OUTPUT(eval_node<stdlib::mul_>(values<Int>(high, low), values<Int>(2, -1)), values<Int>(-2, low));
+    CHECK_OUTPUT(eval_node<stdlib::neg_>(values<Int>(low, high)), values<Int>(low, -high));
+    CHECK_OUTPUT(eval_node<stdlib::abs_>(values<Int>(low, -high)), values<Int>(low, high));
+
+    CHECK_OUTPUT(eval_node<stdlib::sum_>(values<Int>(high, 1, 1)), values<Int>(high, low, low + 1));
+    CHECK_OUTPUT((eval_node<RunningSumWithReset>(values<Int>(high, 1), values<Bool>(none, none))),
+                 values<Int>(high, low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TS<HomogeneousTuple<Int>>>(
+                     values<Value>(stdlib::make_list<Int>({high, Int{1}})))),
+                 values<Int>(low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TSS<Int>>(values<Value>(set_delta<Int>({high, Int{1}}, {})))),
+                 values<Int>(low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TSL<TS<Int>, 2>>(values<Value>(list_delta<TS<Int>>({{0, high}, {1, 1}})))),
+                 values<Int>(low));
+    CHECK_OUTPUT((eval_node<stdlib::sum_, TSD<Str, TS<Int>>>(
+                     values<Value>(dict_delta<Str, TS<Int>>({{"a", high}, {"b", 1}})))),
+                 values<Int>(low));
+    CHECK_OUTPUT(eval_node<SumOfIntPair>(values<Int>(high), values<Int>(1)), values<Int>(low));
+
+    // A window sums afresh, then rolls by adding the arrival and removing the
+    // departure: the total wraps out of range and back.
+    CHECK_OUTPUT(eval_node<SumOverMinWindowGraph>(values<Int>(high, 1, 2, 3)), values<Int>(high, low, 3, 5));
+    CHECK_OUTPUT(eval_node<SumOfAbsoluteTickWindow>(values<Int>(low, 1)), values<Int>(low, low + 1));
 }
 
 TEST_CASE("std operators: unary numeric operators support neg pos abs sign and ln")
@@ -6955,6 +7131,44 @@ TEST_CASE("a count-based drop forwards withdrawals without changing its neighbor
                  values<Str>("7/42", "invalid/42", "invalid/43", "11/43", "11/43"));
 }
 
+TEST_CASE("std operators: the members in a bundle go when it loses its value")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    // hgraph#2490. The scalar beside them keeps its value, as in 0.5.41.
+    const auto phases = values<Int>(0, none, 1, none, 2, none, none);
+    const auto at_once = values<Str>(Str{"1,2 1,2 7"}, none, Str{"  7"}, none, Str{"2,3 2,3 7"}, none, none);
+    const auto one_late = values<Str>(none, Str{"1,2 1,2 7"}, none, Str{"  7"}, none, Str{"2,3 2,3 7"}, none);
+
+    constexpr auto pass     = [](Wiring &w, auto x) { return wire<stdlib::pass_through_node>(w, x); };
+    constexpr auto open     = [](Wiring &w, auto x) { return wire<stdlib::filter_>(w, wire<stdlib::const_>(w, true), x); };
+    constexpr auto throttle = [](Wiring &w, auto x) { return wire<stdlib::throttle>(w, x, MIN_TD); };
+    constexpr auto gate     = [](Wiring &w, auto x) { return wire<stdlib::gate>(w, wire<stdlib::const_>(w, true), x); };
+    constexpr auto take     = [](Wiring &w, auto x) { return wire<stdlib::take>(w, x, Int{100}); };
+    constexpr auto lag      = [](Wiring &w, auto x) { return wire<stdlib::lag>(w, x, MIN_TD); };
+    constexpr auto loop     = [](Wiring &w, auto x) {
+        using S = typename decltype(x)::schema;
+        auto held = stdlib::feedback<S>(w);
+        held(x);
+        return held();
+    };
+
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<pass>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<open>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<throttle>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<gate>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<take>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<lag>>(phases), one_late);
+    CHECK_OUTPUT(eval_node<InvalidatedHeldGraph<loop>>(phases), one_late);
+
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<pass>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<throttle>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<gate>>(phases), at_once);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<lag>>(phases), one_late);
+    CHECK_OUTPUT(eval_node<NestedHeldGraph<loop>>(phases), one_late);
+}
+
 TEST_CASE("std operators: a set or dictionary that loses its source gives up its members downstream")
 {
     stdlib::register_standard_operators();
@@ -7549,4 +7763,236 @@ TEST_CASE("std operators: a dictionary difference gives back the keys only the o
                  values<Value>(dict_delta<Int, TS<Int>>({{3, 30}, {4, 40}}), none,
                                dict_delta<Int, TS<Int>>({{1, 10}, {2, 20}}), dict_delta<Int, TS<Int>>({{4, 41}}),
                                dict_delta<Int, TS<Int>>({}, {2, 3})));
+}
+
+namespace window_minimum
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+
+    template <typename Period, bool Zero>
+    struct WindowSizes
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            Period period{};
+            if constexpr (std::is_same_v<Period, Int>) { period = 3; }
+            else { period = 3 * MIN_TD; }
+            const auto window = [&] {
+                if constexpr (Zero) { return wire<stdlib::window>(w, ts, period, Period{}); }
+                else { return wire<stdlib::window>(w, ts, period); }
+            }();
+            auto buffer = wire<stdlib::getattr_>(w, window, Str{"buffer"});
+            return wire<stdlib::len_>(w, buffer).template as<TS<Int>>();
+        }
+    };
+}  // namespace window_minimum
+
+TEST_CASE("std operators: window waits for the full period only when no minimum is given")
+{
+    using namespace window_minimum;
+    stdlib::register_standard_operators();
+    // The results of released hgraph 0.5.41 (hgraph#2494).
+    const auto ts = values<Int>(1, 2, 3, 4, 5);
+    CHECK_OUTPUT((eval_node<WindowSizes<Int, true>>(ts)), values<Int>(1, 2, 3, 3, 3));
+    CHECK_OUTPUT((eval_node<WindowSizes<Int, false>>(ts)), values<Int>(none, none, 3, 3, 3));
+    CHECK_OUTPUT((eval_node<WindowSizes<TimeDelta, true>>(ts)), values<Int>(1, 2, 3, 4, 4));
+    CHECK_OUTPUT((eval_node<WindowSizes<TimeDelta, false>>(ts)), values<Int>(none, none, none, 4, 4));
+}
+
+namespace divmod_policy
+{
+    using namespace hgraph;
+
+    template <typename T, stdlib::DivideByZero Policy>
+    struct Quotient
+    {
+        static Port<TS<T>> compose(Wiring &w, Port<TS<T>> lhs, Port<TS<T>> rhs)
+        {
+            auto parts = wire<stdlib::divmod_>(w, lhs, rhs, arg<"divide_by_zero">(Policy));
+            return tsl_element(parts.template as<TSL<TS<T>, 2>>(), 0);
+        }
+    };
+}  // namespace divmod_policy
+
+TEST_CASE("std operators: divmod_ takes a divide_by_zero policy")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using divmod_policy::Quotient;
+    using stdlib::DivideByZero;
+    stdlib::register_standard_operators();
+    // As released hgraph 0.5.41 (hgraph#2494).
+    const auto ints  = [] { return std::pair{values<Int>(1, 7), values<Int>(0, 2)}; }();
+    const auto reals = [] { return std::pair{values<Float>(1.0, 7.0), values<Float>(0.0, 2.0)}; }();
+    CHECK_OUTPUT((eval_node<Quotient<Int, DivideByZero::NoTick>>(ints.first, ints.second)), values<Int>(none, 3));
+    CHECK_THROWS((eval_node<Quotient<Int, DivideByZero::Error>>(ints.first, ints.second)));
+    CHECK_THROWS((eval_node<Quotient<Int, DivideByZero::Zero>>(ints.first, ints.second)));
+    CHECK_OUTPUT((eval_node<Quotient<Float, DivideByZero::NoTick>>(reals.first, reals.second)),
+                 values<Float>(none, 3.0));
+    CHECK_OUTPUT((eval_node<Quotient<Float, DivideByZero::Zero>>(reals.first, reals.second)),
+                 values<Float>(none, 3.0));
+    CHECK_THROWS((eval_node<Quotient<Float, DivideByZero::Error>>(reals.first, reals.second)));
+}
+
+TEST_CASE("std operators: combine to a duration raises when the duration does not fit")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    struct Days
+    {
+        static Port<TS<TimeDelta>> compose(Wiring &w, Port<TS<Int>> days, Port<TS<Int>> seconds)
+        {
+            const auto zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            return wire<stdlib::combine, TS<TimeDelta>>(
+                w, arg<"weeks">(zero), arg<"days">(days), arg<"hours">(zero), arg<"minutes">(zero),
+                arg<"seconds">(seconds), arg<"milliseconds">(zero), arg<"microseconds">(zero));
+        }
+    };
+    CHECK_OUTPUT(eval_node<Days>(values<Int>(1, -1), values<Int>(1, 1)),
+                 values<TimeDelta>(std::chrono::seconds{86'401}, std::chrono::seconds{-86'399}));
+    CHECK_OUTPUT(eval_node<Days>(values<Int>(106'751'991), values<Int>(0)),
+                 values<TimeDelta>(std::chrono::days{106'751'991}));
+    CHECK_THROWS(eval_node<Days>(values<Int>(200'000'000), values<Int>(0)));
+    CHECK_THROWS(eval_node<Days>(values<Int>(-200'000'000), values<Int>(0)));
+    CHECK_THROWS(eval_node<Days>(values<Int>(106'751'991), values<Int>(86'400)));
+}
+
+TEST_CASE("std operators: str_ of a one-element list has Python's trailing comma")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    struct One
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<stdlib::str_, TS<Str>>(w, stdlib::to_tsl<TSL<TS<Int>, 1>>(w, ts));
+        }
+    };
+    struct Two
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<stdlib::str_, TS<Str>>(w, stdlib::to_tsl<TSL<TS<Int>, 2>>(w, ts, ts));
+        }
+    };
+    CHECK_OUTPUT(eval_node<One>(values<Int>(3)), values<Str>(Str{"(3,)"}));
+    CHECK_OUTPUT(eval_node<Two>(values<Int>(3)), values<Str>(Str{"(3, 3)"}));
+}
+
+TEST_CASE("std operators: an integer argument takes no float and no integer outside its range")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+
+    const auto ts = values<Int>(1, 2, 3, 4, 5);
+    CHECK_OUTPUT(eval_node<stdlib::step>(ts, Int{2}), values<Int>(1, none, 3, none, 5));
+    CHECK_OUTPUT(eval_node<stdlib::step>(ts, std::int8_t{2}), values<Int>(1, none, 3, none, 5));
+    // The type decides, not the value (hgraph#2442).
+    for (const Float given : {2.9, -2.9, 2.0, -0.0, 1e300, std::numeric_limits<Float>::infinity(),
+                              -std::numeric_limits<Float>::infinity(), std::numeric_limits<Float>::quiet_NaN()})
+    {
+        CAPTURE(given);
+        CHECK_THROWS(eval_node<stdlib::step>(ts, given));
+    }
+    CHECK_THROWS(eval_node<stdlib::step>(ts, std::numeric_limits<std::uint64_t>::max()));
+}
+
+namespace declared_list
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+
+    using Named   = TSB<"tests.declared_list::Named", Field<"x", TS<Int>>>;
+    using Unnamed = UnNamedTSB<Field<"x", TS<Int>>>;
+
+    template <typename S>
+    struct MakeBundle
+    {
+        static void eval(In<"ts", TS<Int>> ts, Out<S> out)
+        {
+            const auto set = [&](auto &&self, const TSOutputView &output) -> void {
+                for (std::size_t index = 0; index < output.schema()->field_count(); ++index)
+                {
+                    auto        field  = output.indexed_child_at(index);
+                    const auto *schema = field.schema();
+                    if (schema->kind == TSTypeKind::TSB)
+                    {
+                        self(self, field);
+                        continue;
+                    }
+                    Value value = schema->value_schema == scalar_descriptor<Float>::value_meta()
+                                      ? Value{static_cast<Float>(ts.value())}
+                                      : Value{ts.value()};
+                    static_cast<void>(
+                        field.begin_mutation(out.evaluation_time()).move_value_from(std::move(value)));
+                }
+            };
+            set(set, out.base());
+        }
+    };
+
+    /** Two lists that declare ``Declared``, of one ``Left`` and one ``Right``. */
+    template <typename Operator, typename Declared = Named, typename Left = Unnamed, typename Right = Named>
+    struct ComparedLists
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
+        {
+            const auto *declared = TypeRegistry::instance().tsl(schema_descriptor<Declared>::ts_meta(), 1);
+            const auto  list     = [&](WiringPortRef element) {
+                return Port<void>{w, WiringPortRef::structural_source(declared, {std::move(element)})};
+            };
+            return wire<Operator>(w, list(wire<MakeBundle<Left>>(w, lhs).erased()),
+                                  list(wire<MakeBundle<Right>>(w, rhs).erased()))
+                .template as<TS<Bool>>();
+        }
+    };
+
+    using OtherName  = TSB<"tests.declared_list::OtherName", Field<"x", TS<Int>>>;
+    using OtherField = UnNamedTSB<Field<"y", TS<Int>>>;
+    using MoreFields = UnNamedTSB<Field<"x", TS<Int>>, Field<"y", TS<Int>>>;
+    using OtherType  = UnNamedTSB<Field<"x", TS<Float>>>;
+    using Outer      = UnNamedTSB<Field<"s", Unnamed>>;
+    using OtherOuter = UnNamedTSB<Field<"s", OtherField>>;
+
+    /** A list of signals takes any two bundles; ``Left`` and ``Right`` are unequal. */
+    template <typename Left, typename Right>
+    void check_unrelated()
+    {
+        using Equal    = ComparedLists<stdlib::eq_, SIGNAL, Left, Right>;
+        using Swapped  = ComparedLists<stdlib::eq_, SIGNAL, Right, Left>;
+        using NotEqual = ComparedLists<stdlib::ne_, SIGNAL, Left, Right>;
+        const auto lhs = values<Int>(1, 2, none), rhs = values<Int>(1, none, 2);
+        CHECK_OUTPUT(eval_node<Equal>(lhs, rhs), values<Bool>(false, false, false));
+        CHECK_OUTPUT(eval_node<Swapped>(lhs, rhs), values<Bool>(false, false, false));
+        CHECK_OUTPUT(eval_node<NotEqual>(lhs, rhs), values<Bool>(true, true, true));
+    }
+}  // namespace declared_list
+
+TEST_CASE("std operators: eq_ compares the elements of a list as the type the list declares")
+{
+    using namespace declared_list;
+    stdlib::register_standard_operators();
+    // hgraph#2549: this was always False.
+    CHECK_OUTPUT(eval_node<ComparedLists<stdlib::eq_>>(values<Int>(1, 2, none), values<Int>(1, none, 2)),
+                 values<Bool>(true, false, true));
+    CHECK_OUTPUT(eval_node<ComparedLists<stdlib::ne_>>(values<Int>(1, 2, none), values<Int>(1, none, 2)),
+                 values<Bool>(false, true, false));
+}
+
+TEST_CASE("std operators: eq_ finds two unrelated bundles in lists of signals unequal")
+{
+    using namespace declared_list;
+    stdlib::register_standard_operators();
+    // hgraph#2634: as released hgraph, and as eq_ over the two bundles themselves.
+    SECTION("another field name") { check_unrelated<Unnamed, OtherField>(); }
+    SECTION("another number of fields") { check_unrelated<Unnamed, MoreFields>(); }
+    SECTION("another field type") { check_unrelated<Unnamed, OtherType>(); }
+    SECTION("another bundle name") { check_unrelated<Named, OtherName>(); }
+    SECTION("another field name in a nested bundle") { check_unrelated<Outer, OtherOuter>(); }
 }

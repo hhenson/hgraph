@@ -100,15 +100,25 @@ namespace hgraph
         }
 
 #if USE_OS_TZDB
-        // The directories date/tz itself chooses from, in its order.
-        constexpr std::array zone_directories{
+        // The directory date/tz reads its zone files from. It has no function
+        // that says so, and what is read here must come from the same data.
+        [[nodiscard]] const std::filesystem::path &zone_directory()
+        {
+            static const std::filesystem::path directory = [] {
+                std::error_code error;
 #if defined(__APPLE__)
-            std::string_view{"/var/db/timezone/zoneinfo/"},
+                // date/tz follows this link, which can name another copy than
+                // the system's own (hgraph#2550).
+                const auto target = std::filesystem::read_symlink("/etc/localtime", error);
+                if (const auto linked = detail::zone_directory_of(target.string())) { return std::filesystem::path{*linked}; }
 #else
-            std::string_view{"/usr/share/zoneinfo/uclibc/"},
+                const std::filesystem::path uclibc{"/usr/share/zoneinfo/uclibc"};
+                if (std::filesystem::is_directory(uclibc, error)) { return uclibc; }
 #endif
-            std::string_view{"/usr/share/zoneinfo/"},
-        };
+                return std::filesystem::path{"/usr/share/zoneinfo"};
+            }();
+            return directory;
+        }
 
         // date/tz takes the release from a ``+VERSION`` or ``version`` file and
         // reports ``unknown`` where there is neither, as with Ubuntu's tzdata.
@@ -118,18 +128,8 @@ namespace hgraph
             std::string version = date::get_tzdb().version;
             if (version != "unknown") { return version; }
 
-            for (const auto directory : zone_directories)
-            {
-                const std::filesystem::path path{directory};
-                std::error_code             error;
-                if (!std::filesystem::is_directory(path, error)) { continue; }
-
-                // date/tz uses the first directory there is. The file of
-                // another one could state the release of other data.
-                std::ifstream input{path / "tzdata.zi"};
-                return detail::read_tzdata_zi_version(input).value_or(std::move(version));
-            }
-            return version;
+            std::ifstream input{zone_directory() / "tzdata.zi"};
+            return detail::read_tzdata_zi_version(input).value_or(std::move(version));
         }
 
         // date/tz reads the changes a compiled zone file lists and stops there:
@@ -138,12 +138,8 @@ namespace hgraph
         [[nodiscard]] std::optional<detail::ZoneFileClosing> load_zone_closing(
             std::string_view name)
         {
-            for (const auto directory : zone_directories)
-            {
-                std::ifstream input{std::string{directory}.append(name),
-                                    std::ios::binary};
-                if (input) { return detail::read_zone_file_closing(input); }
-            }
+            std::ifstream input{zone_directory() / std::filesystem::path{name}, std::ios::binary};
+            if (input) { return detail::read_zone_file_closing(input); }
             throw std::runtime_error("cannot open the time-zone file of '" +
                                      std::string{name} + "'");
         }

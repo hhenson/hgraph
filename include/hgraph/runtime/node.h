@@ -215,6 +215,13 @@ namespace hgraph
         // requested a pause (it must be re-evaluated to resume — see the pause/resume
         // protocol in the execution-layer docs). Ordinary nodes always return true.
         bool (*evaluate_impl)(const void *context, const NodeView &view, DateTime evaluation_time) = nullptr;
+        // Optional. A captured failure ended the pass while this node was still
+        // due: it raised, it was paused, or it was never reached. Its wake is
+        // retired, so what changed in that cycle is no longer a delta. A node
+        // that follows its inputs by delta records here that its next
+        // evaluation must compare whole state (nested_graphs.rst, "A failed
+        // pass"). Runs in ``noexcept`` cleanup: it may only set plain state.
+        void (*pass_abandoned_impl)(const NodeView &view) noexcept = nullptr;
 
         bool (*has_input_impl)(const void *context, const void *memory) noexcept = nullptr;
         bool (*has_output_impl)(const void *context, const void *memory) noexcept = nullptr;

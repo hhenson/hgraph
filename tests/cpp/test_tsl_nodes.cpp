@@ -6,6 +6,8 @@
 // nested set child (TSS).
 
 #include <hgraph/lib/std/operators/collection.h>
+#include <hgraph/lib/std/operators/comparison.h>
+#include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/lib/testing/record_replay.h>
@@ -556,6 +558,17 @@ TEST_CASE("tsl: fixed size-0 list builds, publishes empty ticks once, and enforc
     CHECK_THROWS_AS(typed_out[0], std::out_of_range);
     CHECK_THROWS_AS(typed_out.resize(0), std::logic_error);
     CHECK_THROWS_AS(hgraph::invalidate(typed_out, 0), std::out_of_range);
+}
+
+// Published zero-length lists have no element that could differ (hgraph#2600).
+TEST_CASE("tsl: eq_ over dictionaries of zero-sized lists compares published ones equal")
+{
+    stdlib::register_standard_operators();
+    using Keyed = TSD<Int, FixedEmpty>;
+    const auto at = [](Int key) { return dict_delta<Int, FixedEmpty>({{key, list_delta<TS<Int>>({})}}); };
+    CHECK_OUTPUT((testing::eval_node<stdlib::eq_, Keyed, Keyed>(values<Value>(at(7), at(8), none),
+                                                                values<Value>(at(7), none, at(8)))),
+                 values<Bool>(true, false, true));
 }
 
 TEST_CASE("tsl: zero-sized elements inside non-empty and growing outer lists wire and run")

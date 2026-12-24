@@ -332,6 +332,28 @@ namespace hgraph
                 bitmap_implementation()->reset_states();
         }
 
+        /**
+         * Exchange the payload memory and state of one slot with a slot of
+         * another store, without moving a payload. Each store keeps ownership
+         * of the blocks it allocated, so after an exchange either one can hold
+         * a payload in the other's block: destroy the payloads of both before
+         * either store is destroyed.
+         */
+        void exchange_slot(std::size_t slot, StableSlotStore &other, std::size_t other_slot)
+        {
+            require_bound();
+            if (implementation_tag() != other.implementation_tag() || stride() != other.stride()) {
+                throw std::logic_error("StableSlotStore slots can be exchanged only between equal layouts");
+            }
+            if (slot >= slot_capacity() || other_slot >= other.slot_capacity()) {
+                throw std::out_of_range("StableSlotStore exchange slot is out of range");
+            }
+            if (implementation_tag() == ImplementationTag::TaggedPointer)
+                tagged_implementation()->exchange_slot(slot, *other.tagged_implementation(), other_slot);
+            else
+                bitmap_implementation()->exchange_slot(slot, *other.bitmap_implementation(), other_slot);
+        }
+
         [[nodiscard]] std::size_t constructed_count() const noexcept
         {
             switch (implementation_tag()) {

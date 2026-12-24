@@ -611,6 +611,11 @@ namespace
         // worker seed so graph-level configuration initializes every worker.
         if (parent != nullptr && !options.inherit_global_context &&
             record.retained_compilation_wiring != parent->identity()) return false;
+        // A graph body reads more than its input schemas while it is composed:
+        // the current DataEnvironment, service paths, contexts. A compilation
+        // left over from another run would bring that run's choices into this one.
+        // Without a parent, two uses cannot be shown to be of the same run.
+        if (parent == nullptr || record.retained_compilation_root != parent->root_identity()) return false;
         return record.last_compiled_generation ==
                    TypeRegistry::instance().reset_generation() &&
                record.retained_compilation_options.is_realtime == options.is_realtime &&
@@ -665,6 +670,7 @@ namespace
         record.retained_compilation_options =
             parent != nullptr ? parent->options() : WiringOptions{};
         record.retained_compilation_wiring = parent != nullptr ? parent->identity() : 0;
+        record.retained_compilation_root = parent != nullptr ? parent->root_identity() : 0;
         record.retained_compilation_component =
             parent != nullptr ? parent->checkpoint_component() : std::string_view{};
         // The Python wrapper emits the nested graph scope while invoking the
@@ -687,6 +693,10 @@ namespace
             py_graph_fn_cache_matches(record, parent, input_schemas) &&
             (parent == nullptr || !parent->has_wiring_observers()))
         {
+            if (record.retained_compilation_spent)
+            {
+                return build_py_graph_fn(context, parent, input_schemas);
+            }
             CompiledSubGraph compiled = std::move(*record.retained_compilation);
             record.retained_compilation.reset();
             return compiled;
@@ -705,6 +715,7 @@ namespace
         {
             record.retained_compilation =
                 build_py_graph_fn(context, parent, input_schemas);
+            record.retained_compilation_spent = false;
         }
         return &*record.retained_compilation;
     }
@@ -712,7 +723,15 @@ namespace
     [[nodiscard]] const WiredFnOps &py_graph_fn_ops()
     {
         static constexpr WiredFnOps ops{
-            &py_graph_fn_wire,
+            [](const void *context, Wiring &w, std::span<const WiringPortRef> args) {
+                // The caller probed the output and then chose to wire inline, so
+                // this use will not take the probe. A later one must not either:
+                // it was composed under whatever was current for this one. It
+                // stays to answer for the output schema. Without it, every level
+                // of nested inline uses would compose all the levels below twice.
+                static_cast<const PyGraphFnRecord *>(context)->retained_compilation_spent = true;
+                return py_graph_fn_wire(context, w, args);
+            },
             &py_graph_fn_compile,
             &py_graph_fn_probe_compile,
             [](const void *context) {
@@ -1467,6 +1486,15 @@ namespace hgraph::python_bridge
         .def("identity", [](const PyWiring &wiring) {
             return wiring.raw->identity();
         }, "Return the stable identity of the underlying C++ Wiring.")
+        .def_prop_ro("_is_top_level", [](const PyWiring &wiring) {
+            // The kind, not the ownership: the root of a lowered graph and of
+            // a spawn worker belongs to C++, and Python borrows it.
+            return !wiring.finished && wiring.raw != nullptr &&
+                   wiring.raw->kind() == WiringKind::TopLevel;
+        }, "Whether this is the wiring of a run, not that of a nested graph.")
+        .def_prop_ro("_root_identity", [](const PyWiring &wiring) -> std::uint64_t {
+            return wiring.finished || wiring.raw == nullptr ? 0 : wiring.raw->root_identity();
+        }, "Identity of the wiring this composition started from.")
         .def_prop_ro("is_realtime", [](const PyWiring &wiring) {
             return wiring.raw->is_realtime();
         }, "Whether this context is wiring a real-time graph.")

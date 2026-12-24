@@ -64,6 +64,7 @@ namespace hgraph::stdlib
         The selected output type determines whether inputs become tuple/list elements,
         bundle fields, mapping entries, set members, temporal components, or JSON fields.
         Strict structural forms wait for every required component to become valid.
+        A date or duration that its components put out of range raises.
         @param ts Positional component ports used by collection and structural overloads.
         @param args Positional component ports accepted by the Python helper.
         @param kwargs Named fields accepted by bundle, compound-scalar, and JSON forms.

@@ -209,6 +209,15 @@ namespace hgraph
         return detail::resample_target_link(data_, evaluation_time_);
     }
 
+    bool TSOutputView::resample_forwarding_readers(DateTime when, bool (*selected)(const NodeView &, DateTime)) const
+    {
+        if (!forwarding())
+        {
+            throw std::logic_error("TSOutputView::resample_forwarding_readers requires a forwarding output view");
+        }
+        return detail::resample_target_link_followers(data_, when, selected, evaluation_time_);
+    }
+
     TSCheckpointImage TSOutputView::checkpoint_forwarding() const
     {
         if (!bound()) { throw std::invalid_argument("checkpoint forwarding image requires endpoint storage"); }

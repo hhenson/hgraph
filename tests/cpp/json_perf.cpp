@@ -145,6 +145,20 @@ namespace
         }
     };
 
+    /** An object of ``count`` members, in order or back to front. */
+    std::string make_members(int count, bool reversed)
+    {
+        std::string payload{"{"};
+        for (int i = 0; i < count; ++i)
+        {
+            if (i != 0) { payload += ','; }
+            const std::string name = std::to_string(reversed ? count - 1 - i : i);
+            payload += "\"key" + name + "\":" + name;
+        }
+        payload += '}';
+        return payload;
+    }
+
     template <typename OutSchema>
     void wire_record(hgraph::Wiring &w, hgraph::Port<OutSchema> out, std::string_view key)
     {
@@ -276,4 +290,17 @@ int main()
     print_metrics(run_one_input<JsonExtractGraph>("decode+extract_leaf", input));
     print_metrics(run_one_input<JsonEncodeGraph>("decode+encode", input));
     print_metrics(run_equality(input, input_equivalent));
+
+    // Doubling: the time for each key must stay flat, whatever the key order.
+    for (const bool reversed : {false, true})
+    {
+        for (int keys = 4000; keys <= 32000; keys *= 2)
+        {
+            const std::vector<std::optional<hgraph::Str>> lhs(20, hgraph::Str{make_members(keys, false)});
+            const std::vector<std::optional<hgraph::Str>> rhs(20, hgraph::Str{make_members(keys, reversed)});
+            const Metrics metrics = run_equality(lhs, rhs);
+            std::cout << "decode+equal " << (reversed ? "reversed" : "in_order") << " keys=" << keys << " ns_per_key="
+                      << (metrics.milliseconds * 1e6 / static_cast<double>(lhs.size()) / keys) << '\n';
+        }
+    }
 }

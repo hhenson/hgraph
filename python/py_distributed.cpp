@@ -147,7 +147,12 @@ namespace hgraph::python_bridge
                     break;
                 case TSTypeKind::TSB:
                 {
-                    recipe["name"] = schema->bundle_name() == nullptr ? "" : schema->bundle_name();
+                    const std::string name = schema->bundle_name() == nullptr ? "" : schema->bundle_name();
+                    recipe["name"] = name;
+                    // The worker need not import what declares the released
+                    // name, and both sides describe the bundle by it.
+                    if (auto released = TypeRegistry::instance().released_name(name); released != name)
+                        recipe["released_name"] = released;
                     nb::list fields;
                     for (std::size_t i = 0; i < schema->field_count(); ++i)
                         fields.append(nb::make_tuple(schema->fields()[i].name, describe_ts(schema->fields()[i].type)));
@@ -188,7 +193,11 @@ namespace hgraph::python_bridge
                         fields.emplace_back(nb::cast<std::string>(pair[0]), load_ts(nb::cast<nb::dict>(pair[1])));
                     }
                     auto name = nb::cast<std::string>(recipe["name"]);
-                    return name.empty() ? registry.un_named_tsb(fields) : registry.tsb(name, fields);
+                    if (name.empty()) return registry.un_named_tsb(fields);
+                    const auto *schema = registry.tsb(name, fields);
+                    if (recipe.contains("released_name"))
+                        registry.declare_released_name(name, nb::cast<std::string>(recipe["released_name"]));
+                    return schema;
                 }
                 case TSTypeKind::SIGNAL: return registry.signal();
                 default: throw nb::value_error("dmap_: unknown bootstrap time-series schema");
