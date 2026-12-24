@@ -561,12 +561,15 @@ namespace hgraph::stdlib::json_tree
     {
         // Keys first and values after, so that no value is compared twice:
         // that would double the work at every level of nesting.
-        bool in_step = true;
-        for (auto lhs_it = lhs.begin(), rhs_it = rhs.begin(); in_step && lhs_it != lhs.end(); ++lhs_it, ++rhs_it)
+        auto lhs_key = lhs.begin();
+        auto rhs_key = rhs.begin();
+        while (lhs_key != lhs.end() && rhs_key != rhs.end() && lhs_key.key() == rhs_key.key())
         {
-            in_step = rhs_it != rhs.end() && lhs_it.key() == rhs_it.key();
+            ++lhs_key;
+            ++rhs_key;
         }
-        if (in_step)
+        // In step only when both ended: either side may have members left over.
+        if (lhs_key == lhs.end() && rhs_key == rhs.end())
         {
             for (auto lhs_it = lhs.begin(), rhs_it = rhs.begin(); lhs_it != lhs.end(); ++lhs_it, ++rhs_it)
             {

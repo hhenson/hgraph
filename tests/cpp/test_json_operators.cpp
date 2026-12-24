@@ -1247,10 +1247,20 @@ TEST_CASE("dynamic json operators: objects are equal whatever the order of their
     CHECK_FALSE(equal(R"({"a": 1, "b": 2, "c": 3})", R"({"a": 1, "c": 3, "b": 4})"));
     CHECK_FALSE(equal(R"({"a": 1, "b": 2})", R"({"a": 1, "c": 2})"));
     CHECK_FALSE(equal(R"({"a": 1, "b": 2})", R"({"a": 1})"));
+    // Members after the last one of the other object, on either side (hgraph#2626).
+    CHECK_FALSE(equal(R"({"a": 1})", R"({"a": 1, "b": 2})"));
+    CHECK_FALSE(equal(R"({})", R"({"a": 1})"));
+    CHECK_FALSE(equal(R"({"a": 1})", R"({})"));
+    CHECK_FALSE(equal(R"({"a": {"b": 1}})", R"({"a": {"b": 1, "c": 2}})"));
+    CHECK_FALSE(equal(R"([{}])", R"([{"a": 1}])"));
+    CHECK(equal(R"({})", R"({})"));
     CHECK_FALSE(equal(R"({"a": 1, "b": {"c": 2, "d": 3}})", R"({"b": {"d": 3, "c": 9}, "a": 1})"));
     // The last of two equal keys counts, as it does in the object's tree.
     CHECK(equal(R"({"a": 1, "a": 2})", R"({"a": 1, "a": 2})"));
     CHECK(equal(R"({"a": 1, "b": 3, "a": 2})", R"({"b": 3, "a": 7, "a": 2})"));
+    CHECK(equal(R"({"a": 2})", R"({"a": 2, "a": 2})"));
+    CHECK(equal(R"({"a": 2, "a": 2})", R"({"a": 2})"));
+    CHECK_FALSE(equal(R"({"a": 2})", R"({"a": 2, "a": 3})"));
     CHECK_FALSE(equal(R"({"a": 1, "a": 1})", R"({"b": 1, "a": 1})"));
     CHECK_FALSE(equal(R"({"b": 1, "a": 1})", R"({"a": 1, "a": 1})"));
 }
