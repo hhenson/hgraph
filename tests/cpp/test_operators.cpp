@@ -34,6 +34,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace
@@ -498,6 +499,27 @@ namespace
         {
             return {};
         }
+    };
+
+    // Constraints on an array's size and on a bundle's schema (hgraph#2287).
+    struct sized_array_ : Operator<"sized_array", In<"in", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct sized_array_impl
+    {
+        static void eval(In<"in", TS<ArrayOf<Float, SIZE<"N", 2, 3>>>>, Out<TS<Int>> out) { out.set(1); }
+    };
+
+    using AllowedPack = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Str>>>;
+    using RefPack     = UnNamedTSB<Field<"a", REF<TS<Int>>>, Field<"b", TS<Str>>>;
+    using OtherPack   = UnNamedTSB<Field<"a", TS<Float>>>;
+
+    struct constrained_pack_ : Operator<"constrained_pack", In<"in", TsVar<"S">>, Out<TS<Int>>>
+    {
+    };
+    struct constrained_pack_impl
+    {
+        static void eval(In<"in", UnNamedTSB<TsVar<"P", AllowedPack>>>, Out<TS<Int>> out) { out.set(1); }
     };
 
     struct constrained_ : Operator<"constrained", In<"in", TsVar<"S">>, Out<TsVar<"S">>>
@@ -4293,6 +4315,101 @@ TEST_CASE("operators: scalar variable constraints reject unsupported scalar type
     ResolutionMap late_constraint;
     REQUIRE(ts_pattern_match(to_pattern<TS<ScalarVar<"T">>>(), ts_type<TS<Float>>(), late_constraint));
     CHECK_FALSE(ts_pattern_match(to_pattern<TS<ScalarVar<"T", Int>>>(), ts_type<TS<Float>>(), late_constraint));
+}
+
+TEST_CASE("operators: a constrained array size refuses other sizes (hgraph#2287)")
+{
+    auto       &registry = TypeRegistry::instance();
+    const auto *number   = scalar_type<Float>();
+    const auto  array    = [&](std::size_t size) { return registry.ts(registry.array(number, size)); };
+
+    register_overload<sized_array_, sized_array_impl>();
+    std::array<WiringArg, 1> three{ts_arg(array(3))};
+    CHECK_NOTHROW(OperatorRegistry::instance().resolve("sized_array", std::span<const WiringArg>{three}));
+    std::array<WiringArg, 1> five{ts_arg(array(5))};
+    CHECK_THROWS_AS(OperatorRegistry::instance().resolve("sized_array", std::span<const WiringArg>{five}),
+                    OperatorResolutionError);
+
+    using Sized = TS<ArrayOf<Float, SIZE<"N", 2, 3>>>;
+    // The static unifier and the runtime matcher agree, also when the size
+    // was bound before (WIR-11).
+    ResolutionMap statically;
+    CHECK_NOTHROW(ts_unifier<Sized>::unify(array(3), statically));
+    CHECK_THROWS(ts_unifier<Sized>::unify(array(5), statically));
+    ResolutionMap bound;
+    bound.bind_size("N", 5);
+    CHECK_FALSE(ts_pattern_match(to_pattern<Sized>(), array(5), bound));
+
+    // Renaming the size variable keeps its constraints.
+    const TypePattern renamed = substitute_size_patterns(to_pattern<Sized>(), {{"N", DimensionPattern::var("M")}});
+    ResolutionMap     renamed_map;
+    CHECK_FALSE(ts_pattern_match(renamed, array(5), renamed_map));
+    REQUIRE(ts_pattern_match(renamed, array(2), renamed_map));
+    CHECK(renamed_map.find_size("M") == 2);
+
+    // Coverage: only sizes held within the constraints.
+    CHECK(ts_pattern_covers(to_pattern<Sized>(), to_pattern<TS<ArrayOf<Float, SIZE<"M", 2>>>>()));
+    CHECK(ts_pattern_covers(to_pattern<TS<ArrayOf<Float, SIZE<"M">>>>(), to_pattern<Sized>()));
+    CHECK_FALSE(ts_pattern_covers(to_pattern<Sized>(), to_pattern<TS<ArrayOf<Float, SIZE<"M">>>>()));
+    CHECK_FALSE(ts_pattern_covers(to_pattern<Sized>(), to_pattern<TS<ArrayOf<Float, SIZE<"M", 2, 5>>>>()));
+    CHECK(ts_pattern_covers(to_pattern<TS<ArrayOf<ScalarVar<"T">, SIZE<"N", 2, 3>>>>(),
+                            to_pattern<TS<ArrayOf<ScalarVar<"U">, 3>>>()));
+    CHECK_FALSE(ts_pattern_covers(to_pattern<TS<ArrayOf<ScalarVar<"T">, SIZE<"N", 2, 3>>>>(),
+                                  to_pattern<TS<ArrayOf<ScalarVar<"U">, 5>>>()));
+}
+
+TEST_CASE("operators: a constrained TSB schema variable refuses other bundles (hgraph#2287)")
+{
+    stdlib::register_standard_operators();
+    register_overload<constrained_pack_, constrained_pack_impl>();
+    const auto resolves = [](const TSValueTypeMetaData *schema) {
+        std::array<WiringArg, 1> args{ts_arg(schema)};
+        (void)OperatorRegistry::instance().resolve("constrained_pack", std::span<const WiringArg>{args});
+    };
+    CHECK_NOTHROW(resolves(ts_type<AllowedPack>()));
+    CHECK_NOTHROW(resolves(ts_type<RefPack>()));  // an input is compared through its references
+    CHECK_THROWS_AS(resolves(ts_type<OtherPack>()), OperatorResolutionError);
+
+    // wire<X> agrees.
+    Wiring wiring;
+    auto   allowed = wire<stdlib::replay_impl, AllowedPack>(wiring, std::string{"allowed"});
+    CHECK_NOTHROW(wire<constrained_pack_impl>(wiring, allowed));
+    auto refs = wire<stdlib::replay_impl, RefPack>(wiring, std::string{"refs"});
+    CHECK_NOTHROW(wire<constrained_pack_impl>(wiring, refs));
+    auto other = wire<stdlib::replay_impl, OtherPack>(wiring, std::string{"other"});
+    CHECK_THROWS(wire<constrained_pack_impl>(wiring, other));
+
+    // Both spellings of the variable, bound before, and as a requested output.
+    using Pack  = UnNamedTSB<TsVar<"P", AllowedPack>>;
+    using Named = TSB<"ConstrainedPack", TsVar<"P", AllowedPack>>;
+    const auto agree = []<typename S>(std::type_identity<S>, const TSValueTypeMetaData *schema, bool input, bool output) {
+        ResolutionMap in_runtime, in_static, out_runtime, out_static;
+        CHECK(input_ts_pattern_match(to_pattern<S>(), schema, in_runtime) == input);
+        CHECK(output_ts_pattern_match(to_pattern<S>(), schema, out_runtime) == output);
+        if (input) { CHECK_NOTHROW(ts_unifier<S>::unify(schema, in_static)); }
+        else { CHECK_THROWS(ts_unifier<S>::unify(schema, in_static)); }
+        if (output) { CHECK_NOTHROW(ts_output_unifier<S>::unify(schema, out_static)); }
+        else { CHECK_THROWS(ts_output_unifier<S>::unify(schema, out_static)); }
+        ResolutionMap bound_runtime, bound_static;
+        bound_runtime.bind_ts("P", schema);
+        bound_static.bind_ts("P", schema);
+        CHECK(input_ts_pattern_match(to_pattern<S>(), schema, bound_runtime) == input);
+        CHECK(output_ts_pattern_match(to_pattern<S>(), schema, bound_runtime) == output);
+        if (input) { CHECK_NOTHROW(ts_unifier<S>::unify(schema, bound_static)); }
+        else { CHECK_THROWS(ts_unifier<S>::unify(schema, bound_static)); }
+    };
+    agree(std::type_identity<Pack>{}, ts_type<AllowedPack>(), true, true);
+    agree(std::type_identity<Pack>{}, ts_type<OtherPack>(), false, false);
+    agree(std::type_identity<Named>{}, ts_type<AllowedPack>(), true, true);
+    agree(std::type_identity<Named>{}, ts_type<OtherPack>(), false, false);
+    // A requested output states its references, so they count there.
+    agree(std::type_identity<Pack>{}, ts_type<RefPack>(), true, false);
+
+    // Coverage: only another variable held within the constraints.
+    CHECK(ts_pattern_covers(to_pattern<Pack>(), to_pattern<UnNamedTSB<TsVar<"Q", AllowedPack>>>()));
+    CHECK(ts_pattern_covers(to_pattern<UnNamedTSB<TsVar<"Q">>>(), to_pattern<Pack>()));
+    CHECK_FALSE(ts_pattern_covers(to_pattern<Pack>(), to_pattern<UnNamedTSB<TsVar<"Q">>>()));
+    CHECK_FALSE(ts_pattern_covers(to_pattern<Pack>(), to_pattern<UnNamedTSB<TsVar<"Q", OtherPack>>>()));
 }
 
 TEST_CASE("operators: constrained scalar inputs promote subclasses to their matching constraint")

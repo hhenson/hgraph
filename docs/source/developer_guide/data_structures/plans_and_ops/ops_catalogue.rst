@@ -291,7 +291,9 @@ argument** to every slot. Groups of slots:
      the factories select them once. Consolidating would re-architect
      the factory split for locality alone; navigate via this catalogue.
    - Compact container storages carry their element binding both in the
-     plan's state and per instance (8+ bytes each). Removing the copy
+     plan's state and per instance (8+ bytes each). Default construction
+     copies it from the state, so a default container is an empty container
+     of its type: equal to itself and to a built empty one, and hashable. Removing the copy
      means per-instantiation ops contexts instead of shared statics —
      deferred until a measured need; do not add new per-instance
      duplicates.

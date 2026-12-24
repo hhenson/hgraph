@@ -190,8 +190,7 @@ namespace hgraph
         [[nodiscard]] Value empty_delta_value(const TSValueTypeMetaData &schema, ValueTypeRef binding);
 
         /** Assign an EMPTY compact set / map to bundle field ``index``: built
-            through the builders (a default-constructed compact storage has no
-            element binding), copied into the field, nothing interned. */
+            through the builders, copied into the field, nothing interned. */
         void set_empty_surface(BundleBuilder &bundle, std::size_t index)
         {
             const auto field = bundle.field_binding(index);

@@ -979,15 +979,22 @@ namespace hgraph
          * Mutable view of the value at ``key``, creating a default-valued entry
          * when ``key`` is absent. Lets callers assign the value in place (e.g.
          * ``m.value(k).as_mutable_any().set(v)``) without building a temporary.
+         * Throws, and adds no entry, when the value type cannot be edited in
+         * place (a compact container): use ``set_item`` for those.
          */
         [[nodiscard]] ValueView value(const ValueView &key) const
         {
             require_key(key, "value");
-            const auto *ops  = mutable_ops("value");
-            void       *slot = specialized_view_detail::require_mutation_hook(
+            const auto  *ops           = mutable_ops("value");
+            const auto   value_binding = ops->value_binding(nullptr, mutable_data());
+            if (!value_binding || !value_binding.ops_ref().can_begin_mutation())
+            {
+                throw std::logic_error("MutableMapView::value: the value type cannot be edited in place; use set_item");
+            }
+            void *slot = specialized_view_detail::require_mutation_hook(
                 ops->value_or_emplace, "MutableMapView", "value", "value_or_emplace")(
                 nullptr, mutable_data(), key.data());
-            return ValueView{ops->value_binding(nullptr, mutable_data()), slot}.begin_mutation();
+            return ValueView{value_binding, slot}.begin_mutation();
         }
 
         /** Remove ``key`` if present; returns whether a key was removed. */

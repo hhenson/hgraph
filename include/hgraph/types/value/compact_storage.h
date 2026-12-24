@@ -96,13 +96,14 @@ namespace hgraph
 
         inline void copy_construct_elements(void *dst_buffer, const ElementSpan &src) noexcept(false)
         {
+            if (src.size == 0) { return; }  // an empty span needs no plan
             const std::size_t stride      = src.plan->layout.size;
             // Trivially copyable elements packed at the plan's own stride are
             // one block: copy it as one, from wherever it lies -- a decoder's
             // source is a byte buffer with no alignment to speak of.
             if (src.plan->trivially_copyable && src.stride == stride)
             {
-                if (src.size != 0 && stride != 0) { std::memcpy(dst_buffer, src.bytes, src.size * stride); }
+                if (stride != 0) { std::memcpy(dst_buffer, src.bytes, src.size * stride); }
                 return;
             }
             std::size_t       constructed = 0;
@@ -1060,11 +1061,13 @@ namespace hgraph
         // ``copy_construct`` / ``move_construct`` etc. — the StoragePlan
         // wires these into LifecycleOps.
 
+        // Default construction makes an EMPTY container of the state's element
+        // type, the same value a builder makes from no elements: it is equal to
+        // that one and to itself, and it hashes (hgraph#2287).
         inline void list_construct(void *dst, const void *context)
         {
             const auto &state = checked_state<ListState>(context, "list");
-            std::construct_at(static_cast<ListStorage *>(dst));
-            (void)state;  // empty list construction needs no element span
+            std::construct_at(static_cast<ListStorage *>(dst), state.element_binding, ElementSpan{});
         }
 
         inline void list_destroy(void *memory, const void *) noexcept
@@ -1095,8 +1098,7 @@ namespace hgraph
         inline void cyclic_buffer_construct(void *dst, const void *context)
         {
             const auto &state = checked_state<CyclicBufferState>(context, "cyclic buffer");
-            std::construct_at(static_cast<CyclicBufferStorage *>(dst));
-            (void)state;
+            std::construct_at(static_cast<CyclicBufferStorage *>(dst), state.element_binding, ElementSpan{}, std::size_t{0});
         }
 
         inline void cyclic_buffer_destroy(void *memory, const void *) noexcept
@@ -1129,8 +1131,7 @@ namespace hgraph
         inline void queue_construct(void *dst, const void *context)
         {
             const auto &state = checked_state<QueueState>(context, "queue");
-            std::construct_at(static_cast<QueueStorage *>(dst));
-            (void)state;
+            std::construct_at(static_cast<QueueStorage *>(dst), state.element_binding, ElementSpan{});
         }
 
         inline void queue_destroy(void *memory, const void *) noexcept
@@ -1161,8 +1162,7 @@ namespace hgraph
         inline void set_construct(void *dst, const void *context)
         {
             const auto &state = checked_state<SetState>(context, "set");
-            std::construct_at(static_cast<SetStorage *>(dst));
-            (void)state;
+            std::construct_at(static_cast<SetStorage *>(dst), state.element_binding, ElementSpan{});
         }
 
         inline void set_destroy(void *memory, const void *) noexcept
@@ -1193,8 +1193,7 @@ namespace hgraph
         inline void map_construct(void *dst, const void *context)
         {
             const auto &state = checked_state<MapState>(context, "map");
-            std::construct_at(static_cast<MapStorage *>(dst));
-            (void)state;
+            std::construct_at(static_cast<MapStorage *>(dst), state.key_binding, state.value_binding, ElementSpan{}, ElementSpan{});
         }
 
         inline void map_destroy(void *memory, const void *) noexcept
