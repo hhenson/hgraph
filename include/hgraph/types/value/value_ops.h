@@ -7,6 +7,7 @@
 #include <hgraph/types/primitive_types.h>
 #include <hgraph/types/storage_metrics.h>
 #include <hgraph/types/utils/memory_utils.h>
+#include <hgraph/types/value/float_text.h>
 #include <hgraph/types/value/value_type_ref.h>
 
 #include <fmt/format.h>
@@ -509,29 +510,7 @@ namespace hgraph
             }
             else if constexpr (std::is_floating_point_v<T>)
             {
-                // SHORTEST ROUND-TRIP, not the stream default of six
-                // significant figures. ``os << 1.0/3`` yields "0.333333", so
-                // every string built from a double was silently truncated and
-                // the text could not be read back as the value it came from
-                // (issue #831). fmt's default float formatting is the shortest
-                // form that reads back exactly, which is also the rule
-                // Python's repr uses.
-                const T value = *static_cast<const T *>(memory);
-                std::string text = fmt::format("{}", value);
-                // A float whose value is integral still has to LOOK like a
-                // float: "3" says nothing about the type, and "3.0" does.
-                // Python writes the point for the same reason. Measured across
-                // magnitudes from 5e-324 to 1.8e308, this is the ONLY way the
-                // two spellings differ -- fmt and Python already agree on when
-                // to switch to exponent form -- so appending the point where
-                // there is no '.', no exponent and a finite value makes the
-                // rendering match repr outright.
-                if (std::isfinite(value) && text.find('.') == std::string::npos &&
-                    text.find('e') == std::string::npos && text.find('E') == std::string::npos)
-                {
-                    text += ".0";
-                }
-                return text;
+                return float_text(*static_cast<const T *>(memory));
             }
             else if constexpr (std::is_same_v<T, TimeDelta>)
             {

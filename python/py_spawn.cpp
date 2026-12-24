@@ -56,7 +56,9 @@ namespace hgraph::python_bridge
                 };
                 pipeline.stages.push_back(std::move(stage));
             }
-            auto arguments = build_args(args, kwargs);
+            manifest::ReleasedForms released;
+            auto arguments = build_args(args, kwargs, released);
+            const manifest::ReleasedFormsScope released_scope{released};
             SpawnConfig config{capacity_frames, capacity_bytes,
                 std::chrono::milliseconds{static_cast<std::int64_t>(std::ceil(timeout_seconds * 1000))},
                 program, worker_arguments};

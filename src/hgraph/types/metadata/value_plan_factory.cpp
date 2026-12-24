@@ -381,13 +381,10 @@ void composite_indexed_clear_element(const void *context, void *memory,
 
 [[nodiscard]] ValueView composite_indexed_mutable_range_projector(
     const void *context, const void *memory, std::size_t index) {
-  ValueView element{composite_indexed_element_binding(context, memory, index),
-                    composite_indexed_mutable_element_at(
-                        context, const_cast<void *>(memory), index)};
-  // As MutableIndexedValueView::at: a live field with no in-place mutation
-  // (a compact container) is yielded writable, to be replaced whole.
-  if (element.valid() && !element.can_begin_mutation()) { return element; }
-  return element.begin_mutation();
+  return writable_element(
+      ValueView{composite_indexed_element_binding(context, memory, index),
+                composite_indexed_mutable_element_at(
+                    context, const_cast<void *>(memory), index)});
 }
 
 [[nodiscard]] Range<ValueView>
@@ -590,13 +587,23 @@ composite_value_compare(const void *context, const void *lhs,
     label = state->schema->name();
     // The registry label is qualified -- "__main__::Pair" -- and a repr uses
     // the SHORT name. The qualifier is separated by "::" here and by "." in
-    // Python-authored labels, so trim on whichever appears last.
-    if (const auto sep = label.rfind("::"); sep != std::string_view::npos) {
-      label = label.substr(sep + 2);
+    // Python-authored labels, so trim on whichever appears last. A bracketed
+    // part belongs to the name and may be qualified itself, both a generic's
+    // arguments, "tests::Pair[tests::Node]", and the leading specialization of
+    // "hgraph::[TS[int]]::Answer": a separator inside brackets is none.
+    std::size_t start = 0;
+    std::size_t depth = 0;
+    for (std::size_t index = 0; index < label.size(); ++index) {
+      const char symbol = label[index];
+      if (symbol == '[') {
+        ++depth;
+      } else if (symbol == ']') {
+        if (depth != 0) { --depth; }
+      } else if (depth == 0 && (symbol == '.' || symbol == ':')) {
+        start = index + 1;
+      }
     }
-    if (const auto dot = label.rfind('.'); dot != std::string_view::npos) {
-      label = label.substr(dot + 1);
-    }
+    label = label.substr(start);
   }
   fmt::memory_buffer out;
   if (named) {
@@ -701,10 +708,9 @@ void array_indexed_resize(const void *context, void *memory, std::size_t size) {
 [[nodiscard]] ValueView
 array_indexed_mutable_range_projector(const void *context, const void *memory,
                                       std::size_t index) {
-  return ValueView{
+  return writable_element(ValueView{
       array_indexed_element_binding(context, memory, index),
-      const_cast<void *>(array_indexed_element_at(context, memory, index))}
-      .begin_mutation();
+      const_cast<void *>(array_indexed_element_at(context, memory, index))});
 }
 
 [[nodiscard]] Range<ValueView> array_indexed_make_range(const void *context,
@@ -1131,10 +1137,9 @@ struct OwnedValueEntry {
   [[nodiscard]] static ValueView mutable_range_projector(const void *context,
                                                          const void *memory,
                                                          std::size_t index) {
-    return ValueView{
+    return writable_element(ValueView{
         element_binding(context, memory, index),
-        mutable_element_at(context, const_cast<void *>(memory), index)}
-        .begin_mutation();
+        mutable_element_at(context, const_cast<void *>(memory), index)});
   }
 
   [[nodiscard]] static Range<ValueView> make_range(const void *context,

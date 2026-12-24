@@ -64,14 +64,24 @@ def _load_type(recipe):
     return result
 
 
-def _pack_config(value):
+def _pack_scalars(recipe, bindings):
+    """Put the scalar configuration of a worker's function into its recipe."""
+    released = []
+    recipe["scalars"] = {name: _pack_config(value, released) for name, value in bindings.items()}
+    if released:
+        # Durations that 0.9.41 read another way: the worker signs them so (hgraph#2650).
+        recipe["released_durations"] = released
+
+
+def _pack_config(value, released):
     if value is None:
         return ["none"]
     from ._types import _TsExpr, _FrameType, _SeriesType, _SharedType, _ArrayType
     if isinstance(value, (type, _TsExpr, _FrameType, _SeriesType, _SharedType, _ArrayType)) or get_origin(value) is not None:
         return ["type", _describe_type(value)]
     import base64
-    annotation, payload = _hgraph._distributed_pack_scalar(value)
+    annotation, payload, durations = _hgraph._distributed_pack_scalar(value)
+    released.extend(durations)
     return ["value", annotation, base64.b64encode(payload).decode("ascii")]
 
 
@@ -173,7 +183,7 @@ def dmap_(func, *args, __workers__=2, __worker_timeout__=60.0, in_process=False,
     def record_bindings(names, bindings):
         if not in_process:
             recipe["input_names"] = names
-            recipe["scalars"] = {name: _pack_config(value) for name, value in bindings.items()}
+            _pack_scalars(recipe, bindings)
 
     wired, args, kwargs = _prepare_higher_order_call(
         func, args, kwargs, default_key_arg="key", binding_observer=record_bindings)

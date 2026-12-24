@@ -269,6 +269,8 @@ namespace hgraph
                     .delta_to_python_impl      = &python_ops_detail::forwarder<&PythonOps::TSData::proxy_key_set_delta_to_python>::call,
                     .value_as_delta_to_python_impl =
                         &python_ops_detail::forwarder<&PythonOps::TSData::proxy_key_set_value_as_delta_to_python>::call,
+                    .moved_delta_to_python_impl =
+                        &python_ops_detail::forwarder<&PythonOps::TSData::moved_set_delta_to_python>::call,
                 };
                 key_set_ts_ops.size_impl                      = &set_size<TSDProxySetSurface::Live>;
                 key_set_ts_ops.slot_capacity_impl             = &slot_capacity;
@@ -320,6 +322,8 @@ namespace hgraph
                 dict_base.delta_to_python_impl = &python_ops_detail::forwarder<&PythonOps::TSData::proxy_dict_delta_to_python>::call;
                 dict_base.value_as_delta_to_python_impl =
                     &python_ops_detail::forwarder<&PythonOps::TSData::proxy_dict_value_as_delta_to_python>::call;
+                dict_base.moved_delta_to_python_impl =
+                    &python_ops_detail::forwarder<&PythonOps::TSData::moved_dict_delta_to_python>::call;
                 dict_ops.structural_delta_current_impl = &structural_delta_current;
                 dict_ops.slot_published_impl = &slot_published;
                 dict_ops.child_at_slot_impl = &tsd_child_at_slot;

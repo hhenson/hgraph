@@ -779,3 +779,56 @@ def test_an_overload_with_a_component_compares_every_element(nested):
         return eq_(listed(_with_component, a), listed(_unnamed_with_component, b))
 
     assert eval_node(g, [2, 3, 5], [4, None, 7]) == [True, False, True]
+
+
+class FirstName(TimeSeriesSchema):
+    a: TS[int]
+    b: TS[int]
+
+
+class SecondName(TimeSeriesSchema):
+    a: TS[int]
+    b: TS[int]
+
+
+def _of_bundle(bundle):
+    return bundle
+
+
+def _of_field(bundle):
+    return TSB[ts_schema(x=bundle)]
+
+
+def _of_list(bundle):
+    return TSL[bundle, Size[2]]
+
+
+def _of_dict(bundle):
+    return TSD[int, bundle]
+
+
+@pytest.mark.parametrize("op, equal", [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("shape, value", [
+    (_of_bundle, lambda bundle: bundle),
+    (_of_field, lambda bundle: {"x": bundle}),
+    (_of_list, lambda bundle: {0: bundle, 1: bundle}),
+    (_of_dict, lambda bundle: {1: bundle}),
+], ids=["bundle", "field", "list", "dict"])
+def test_list_elements_of_two_names_compare_as_the_declared_unnamed_bundle(op, equal, shape, value):
+    """Neither bundle can stand for the other, but the list declares both as one type (hgraph#2634)."""
+
+    @compute_node
+    def first(a: TS[int]) -> shape(TSB[FirstName]):
+        return value({"a": a.value, "b": 2})
+
+    @compute_node
+    def second(a: TS[int]) -> shape(TSB[SecondName]):
+        return value({"a": a.value, "b": 2})
+
+    declared = TSL[shape(Unnamed), Size[1]]
+
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        return op(declared.from_ts(first(a)), declared.from_ts(second(b)))
+
+    assert eval_node(g, [2, 2, 3], [2, 3, 3]) == [equal, not equal, equal]

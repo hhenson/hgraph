@@ -40,8 +40,14 @@ namespace hgraph
         ``std::invalid_argument`` when the name does not resolve. */
     [[nodiscard]] HGRAPH_EXPORT const TSValueTypeMetaData *parse_ts_type_name(std::string_view name);
 
-    /** A type value's serialised form: its kind and its name. */
+    /** A type value's serialised form: its kind and its name. Any type has
+        one; use ``encode_type_value`` for a form that is to be read back. */
     [[nodiscard]] HGRAPH_EXPORT std::string serialise_type_value(const TypeCarrier &type);
+
+    /** The serialised form as a codec writes it. ``parse_type_value`` bounds
+        the names it reads; a type whose name is outside those bounds throws
+        ``std::invalid_argument`` here, before anything is stored. */
+    [[nodiscard]] HGRAPH_EXPORT std::string encode_type_value(const TypeCarrier &type);
 
     /** The type value a serialised form names (cached by form). */
     [[nodiscard]] HGRAPH_EXPORT TypeCarrier parse_type_value(std::string_view serialised);

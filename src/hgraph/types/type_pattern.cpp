@@ -83,12 +83,24 @@ namespace hgraph
             });
         }
 
+        [[nodiscard]] bool size_allowed(const std::vector<std::size_t> &constraints, std::size_t concrete)
+        {
+            return constraints.empty() || std::ranges::find(constraints, concrete) != constraints.end();
+        }
+
         [[nodiscard]] bool size_allowed_by_constraints(const TypePattern &pattern, std::size_t concrete)
         {
-            if (pattern.size_constraints.empty()) { return true; }
-            return std::ranges::any_of(pattern.size_constraints, [concrete](std::size_t constraint) {
-                return constraint == concrete;
-            });
+            return size_allowed(pattern.size_constraints, concrete);
+        }
+
+        // Whether a size variable constrained to ``general`` takes every size
+        // that one constrained to ``specific`` can be.
+        [[nodiscard]] bool size_constraints_cover(const std::vector<std::size_t> &general,
+                                                  const std::vector<std::size_t> &specific)
+        {
+            return general.empty() || (!specific.empty() && std::ranges::all_of(specific, [&](std::size_t size) {
+                return size_allowed(general, size);
+            }));
         }
 
         [[nodiscard]] const ValueTypeMetaData *homogeneous_tuple_element(const ValueTypeMetaData *value)
@@ -279,9 +291,9 @@ namespace hgraph
             {
                 return (time_series_schema_equivalent(bound, concrete) ||
                         time_series_schema_equivalent(bound, value)) &&
-                       ts_allowed_by_constraints(pattern, bound);
+                       input_ts_allowed_by_constraints(pattern, bound);
             }
-            if (!ts_allowed_by_constraints(pattern, value)) { return false; }
+            if (!input_ts_allowed_by_constraints(pattern, value)) { return false; }
             map.bind_ts(pattern.name, value);
             return true;
         }
@@ -446,6 +458,7 @@ namespace hgraph
                     const std::size_t concrete_size = current->fixed_size;
                     if (dimension.variable)
                     {
+                        if (!size_allowed(dimension.constraints, concrete_size)) { return false; }
                         if (const auto bound = map.find_size(dimension.name))
                         {
                             if (*bound != concrete_size) { return false; }
@@ -523,7 +536,8 @@ namespace hgraph
         /**
          * Whether every shape ``specific`` accepts, ``general`` accepts: the same
          * rank; a fixed size in ``general`` is matched by the same fixed size; a
-         * dynamic size (0) or a variable accepts any; and a variable ``general``
+         * dynamic size (0) or an unconstrained variable accepts any, and a
+         * constrained variable accepts its own sizes; and a variable ``general``
          * repeats (a square matrix) is repeated identically in ``specific``.
          */
         bool array_dimensions_cover(const std::vector<DimensionPattern> &general,
@@ -537,6 +551,9 @@ namespace hgraph
                 const DimensionPattern &c = specific[index];
                 if (g.variable)
                 {
+                    const bool allowed = c.variable ? size_constraints_cover(g.constraints, c.constraints)
+                                                    : size_allowed(g.constraints, c.value);
+                    if (!allowed) { return false; }
                     const auto seen = std::ranges::find(repeated, std::string_view{g.name},
                                                         &std::pair<std::string_view, const DimensionPattern *>::first);
                     if (seen == repeated.end()) { repeated.emplace_back(g.name, &c); continue; }
@@ -920,7 +937,16 @@ namespace hgraph
                          general.min_duration_micros == specific.min_duration_micros));
             case TypePattern::Kind::TSB:
             {
-                if (general.schema_var) { return true; }
+                if (general.schema_var)
+                {
+                    // As for a bare variable: a constrained one covers only
+                    // another variable held within its constraints.
+                    if (general.constraints.empty()) { return true; }
+                    return specific.schema_var && !specific.constraints.empty() &&
+                           std::ranges::all_of(specific.constraints, [&](const TSValueTypeMetaData *constraint) {
+                               return input_ts_allowed_by_constraints(general, constraint);
+                           });
+                }
                 if (specific.schema_var) { return false; }
                 // WIR-15: a named bundle matches its own name or an unnamed
                 // bundle, so an unnamed candidate (which also takes other named
@@ -975,7 +1001,7 @@ namespace hgraph
                 // BE the requested one, references included: a binding that
                 // is merely value-equivalent would resolve an output without
                 // the REF the caller asked for.
-                return time_series_schema_equivalent(bound, concrete);
+                return time_series_schema_equivalent(bound, concrete) && ts_allowed_by_constraints(pattern, bound);
             }
             if (!ts_allowed_by_constraints(pattern, concrete)) { return false; }
             map.bind_ts(pattern.name, concrete);
@@ -1436,7 +1462,10 @@ namespace hgraph
         {
             if (!dimension.variable) { continue; }
             const auto replacement = replacements.find(dimension.name);
-            if (replacement != replacements.end()) { dimension = replacement->second; }
+            if (replacement == replacements.end()) { continue; }
+            // Renaming a variable keeps its constraints, as it does for a TSL.
+            if (replacement->second.variable) { dimension.name = replacement->second.name; }
+            else { dimension = replacement->second; }
         }
         for (ScalarPattern &child : pattern.children)
         {

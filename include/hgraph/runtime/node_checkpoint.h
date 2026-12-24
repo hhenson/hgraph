@@ -22,6 +22,10 @@ namespace hgraph
     class NodeBuilder;
     class TSOutputHandle;
     struct GraphCheckpointImage;
+    namespace manifest
+    {
+        class CanonicalWriter;
+    }
 
     /** A live runtime child identified by its owner's stable slot and key.
      * Images own their values and never retain runtime graph addresses.
@@ -75,6 +79,22 @@ namespace hgraph
          * image selection. A parent component's image may include both ends
          * of a dependency that an inner-only image must refuse. */
         std::vector<std::string> input_components{};
+        /** The signature with the constant as it is read now, where 0.9.41 read
+         * it another way (hgraph#2650); empty elsewhere. ``signature`` then has
+         * the constant of 0.9.41, and is what an owner of this node signs. A
+         * new image records this one, so it tells the two constants apart. */
+        std::string present_signature{};
+
+        /** What a new image of this node records. */
+        [[nodiscard]] const std::string &recorded_signature() const noexcept
+        {
+            return present_signature.empty() ? signature : present_signature;
+        }
+        /** Whether an image that recorded ``saved`` is one of this node. */
+        [[nodiscard]] bool accepts_signature(std::string_view saved) const noexcept
+        {
+            return saved == signature || (!present_signature.empty() && saved == present_signature);
+        }
     };
 
     struct HGRAPH_CLASS_EXPORT EndpointBindingCheckpoint
@@ -178,6 +198,16 @@ namespace hgraph
         std::string (*signature_impl)(const NodeBuilder &){&node_checkpoint_detail::signature_none};
         std::string (*id_impl)(const NodeBuilder &){&node_checkpoint_detail::signature_none};
     };
+
+    /** Sign the whole scalar configuration of a node, for its checkpoint
+     * identity. Writes nothing for a node without one.
+     *
+     * What cannot be signed cannot be held to a contract, so the node cannot
+     * be recovered. That is a REFUSAL (``std::invalid_argument``) with the node
+     * named: a component scope reports it, a worker graph records it and still
+     * wires (RFC 0039). Every other failure leaves as it is.
+     */
+    HGRAPH_EXPORT void sign_scalar_configuration(manifest::CanonicalWriter &writer, const NodeBuilder &builder);
 
     [[nodiscard]] inline bool captures_output(const NodeView &node, const NodeCheckpointOps &ops)
     {

@@ -421,6 +421,18 @@ namespace hgraph
     };
 
     static_assert(sizeof(ValueView) == sizeof(void *) * 2, "ValueView must remain a two-word handle");
+
+    /**
+     * An element of a container under mutation, as every mutable accessor and
+     * range yields it. An element with no in-place mutation (a compact
+     * container) comes back writable, to be replaced whole, e.g. by a typed
+     * ``set`` of a mapped standard container. An unset element throws.
+     */
+    [[nodiscard]] inline ValueView writable_element(ValueView element)
+    {
+        if (element.valid() && !element.can_begin_mutation()) { return element; }
+        return element.begin_mutation();
+    }
 }  // namespace hgraph
 
 #endif  // HGRAPH_CPP_ROOT_VALUE_VIEW_H

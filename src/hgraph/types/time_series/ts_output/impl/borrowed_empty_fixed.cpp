@@ -397,6 +397,9 @@ namespace hgraph::detail
                                ? source_ops.value_as_delta_to_python_impl(source_ops.context, m)
                                : source_ops.to_python_impl(source_ops.context, m);
                 };
+                ops.moved_delta_to_python_impl =
+                    bundle ? &python_ops_detail::forwarder<&PythonOps::TSData::moved_bundle_delta_to_python>::call
+                           : &python_ops_detail::forwarder<&PythonOps::TSData::moved_list_delta_to_python>::call;
                 if (bundle)
                 {
                     ops.to_string_impl = [](const TSDataView &) { return std::string{"{}"}; };

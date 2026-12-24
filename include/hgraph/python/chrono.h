@@ -24,7 +24,7 @@
 #include <limits>
 #include <optional>
 
-#include <hgraph/types/primitive_types.h>
+#include <hgraph/python/released_reading.h>
 
 #include <nanobind/stl/detail/chrono.h>
 
@@ -67,6 +67,21 @@ python_timedelta_microseconds(int days, int seconds, int micros) noexcept {
     if (part < 0 ? part < min_value - whole : part > max_value - whole)
         return std::nullopt;
     return std::chrono::microseconds{whole + part};
+}
+
+// The duration of ``timedelta(seconds=seconds)``. As in Python, the whole
+// seconds are exact and the fraction rounds to the nearest microsecond, ties to
+// even: a plain cast would truncate 1.001 to 1.000999. Returns nothing for a
+// value that is not finite or does not fit.
+[[nodiscard]] inline std::optional<std::chrono::microseconds>
+python_float_seconds(double seconds) noexcept {
+    if (!(std::abs(seconds * 1e6) < 0x1p63))
+        return std::nullopt;
+    double whole;
+    const double fraction = std::modf(seconds, &whole);
+    return std::chrono::microseconds{
+        static_cast<std::int64_t>(whole) * 1'000'000 +
+        static_cast<std::int64_t>(std::nearbyint(fraction * 1e6))};
 }
 
 // hgraph fast path for the stable-ABI datetime unpackers.
@@ -180,6 +195,14 @@ inline bool unpack_datetime(PyObject *o, int *year, int *month, int *day,
     return false;
 }
 
+// A ``date`` that is not a ``datetime``: it has no time and no ``utcoffset``.
+// Call after ``unpack_datetime`` has accepted ``o``.
+inline bool is_plain_date(PyObject *o) noexcept {
+    PyTypeObject *tp = Py_TYPE(o);
+    return PyType_IsSubtype(tp, (PyTypeObject *) datetime_types.date.ptr()) &&
+           !PyType_IsSubtype(tp, (PyTypeObject *) datetime_types.datetime.ptr());
+}
+
 #else
 
 inline bool unpack_timedelta(PyObject *o, int *days, int *secs, int *usecs) {
@@ -192,6 +215,13 @@ inline bool unpack_datetime(PyObject *o, int *year, int *month, int *day,
     return ::nanobind::detail::unpack_datetime(o, year, month, day, hour,
                                                minute, second, usec) &&
            !PyTime_Check(o);
+}
+
+inline bool is_plain_date(PyObject *o) noexcept {
+    if (!PyDateTimeAPI) {
+        PyDateTime_IMPORT;
+    }
+    return PyDate_Check(o) && !PyDateTime_Check(o);
 }
 
 #endif
@@ -235,11 +265,17 @@ public:
         is_float = PyFloat_Check(src.ptr());
 #endif
         if (is_float) {
-            const ch::duration<double, period> ticks =
-                ch::duration<double>(PyFloat_AsDouble(src.ptr()));
-            if (!hgraph::truncates_to_int(ticks.count()))
+            const double seconds = PyFloat_AsDouble(src.ptr());
+            auto rounded = python_float_seconds(seconds);
+            if (!rounded)
                 return false;
-            value = type(ch::duration_cast<duration_t>(ticks));
+            // 0.9.41 cut the seconds off below the microsecond, and a
+            // checkpoint of it signs the constant it read that way.
+            const std::chrono::microseconds truncated{static_cast<std::int64_t>(seconds * 1e6)};
+            if (*rounded != truncated &&
+                hgraph::python_bridge::read_duration_as_released(rounded->count(), truncated.count()))
+                rounded = truncated;
+            value = type(ch::duration_cast<duration_t>(*rounded));
             return true;
         }
         return false;
@@ -338,8 +374,11 @@ public:
         // that result rather than merely inspecting tzinfo (whose utcoffset
         // may legitimately be None). Subtracting the offset preserves the
         // instant while deliberately dropping Python's timezone identity.
+        // A plain date is that day's midnight and has no utcoffset().
         try {
-            object offset = borrow<object>(src).attr("utcoffset")();
+            object offset = hgraph_chrono_detail::is_plain_date(src.ptr())
+                                ? object(nanobind::none())
+                                : borrow<object>(src).attr("utcoffset")();
             if (!offset.is_none()) {
                 int offset_days, offset_seconds, offset_micros;
                 if (!hgraph_chrono_detail::unpack_timedelta(

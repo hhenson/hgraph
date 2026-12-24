@@ -206,3 +206,42 @@ TEST_CASE("type names: a type value that an earlier release wrote resolves by it
     CHECK_THROWS_WITH(parse_type_value("ts:hgraph.test.names::Answer"),
                       Catch::Matchers::ContainsSubstring("was the name of both"));
 }
+
+TEST_CASE("type values: a type that could not be read back is not written")
+{
+    stdlib::register_standard_operators();
+    auto &registry = TypeRegistry::instance();
+
+    std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+    for (int index = 0; index < 60; ++index) { fields.emplace_back("field_name_" + std::to_string(index), ts_type<TS<Int>>()); }
+    const auto *wide = registry.un_named_tsb(fields);
+    REQUIRE(wide->name().size() > 1024);
+
+    const ValueTypeMetaData *nested = scalar("int");
+    for (int level = 0; level < 32; ++level) { nested = registry.list(nested); }
+    const Value at_the_bound{TypeCarrier::of_scalar(nested)};
+    for (int level = 32; level < 40; ++level) { nested = registry.list(nested); }
+
+    const auto refused = [](const Value &value, const char *why) {
+        CHECK_THROWS_WITH(to_json_string(value.view()), Catch::Matchers::ContainsSubstring("could not be read back") &&
+                                                            Catch::Matchers::ContainsSubstring(why));
+        CHECK_THROWS_WITH(to_binary_string(value.view()), Catch::Matchers::ContainsSubstring("could not be read back") &&
+                                                              Catch::Matchers::ContainsSubstring(why));
+        // Only writing is refused: the type is still a key, and still has a text.
+        CHECK_NOTHROW(bind_binary_converter(value.schema()).portable_hash(value.view()));
+        CHECK_FALSE(value.to_string().empty());
+    };
+    refused(Value{TypeCarrier::of_ts(wide)}, "longer than 1024 characters");
+    refused(Value{TypeCarrier::of_scalar(nested)}, "nested deeper than 32 levels");
+
+    const auto round_trips = [](const Value &value) {
+        CHECK(from_json_string(value.schema(), to_json_string(value.view())).view().equals(value.view()));
+        CHECK(from_binary_string(value.schema(), to_binary_string(value.view())).view().equals(value.view()));
+    };
+    round_trips(at_the_bound);
+
+    // A registered name is found by lookup, so its own brackets are no depth.
+    const std::string deep_name = "tests::Generic" + std::string(40, '[') + "x" + std::string(40, ']');
+    const auto *named = registry.bundle(deep_name, {{"id", scalar("int")}});
+    round_trips(Value{TypeCarrier::of_scalar(named)});
+}

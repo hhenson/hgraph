@@ -13,6 +13,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/value/compact_storage.h>
 #include <hgraph/types/value/value_builder.h>
 
@@ -523,4 +524,38 @@ TEST_CASE("compact plans: same binding inputs return canonical pointers")
     REQUIRE(&compact_cyclic_buffer_plan(int_binding, 4) !=
             &compact_cyclic_buffer_plan(int_binding, 8));
     REQUIRE(&compact_queue_plan(int_binding, 0) == &compact_queue_plan(int_binding, 0));
+}
+
+TEST_CASE("a default compact container is an empty container of its type (hgraph#2287)")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *integer  = registry.register_scalar<std::int32_t>("int32");
+    const auto  element  = registry.scalar_type<std::int32_t>();
+
+    // The default value is equal to itself and to the one a builder makes
+    // from no elements, and both hash and render alike.
+    const auto check = [](const ValueTypeMetaData *schema, auto make_storage) {
+        const auto binding = ValuePlanFactory::instance().type_for(schema);
+        REQUIRE(binding != nullptr);
+        const Value value{binding};
+        auto        storage = make_storage();
+        const ValueView built{binding, static_cast<const void *>(&storage)};
+        CHECK(value.view().equals(value.view()));
+        CHECK(value.view().equals(built));
+        CHECK(built.equals(value.view()));
+        CHECK(value.view().compare(built) == std::partial_ordering::equivalent);
+        CHECK(value.view().hash() == built.hash());
+        CHECK(value.view().to_string() == built.to_string());
+        const Value copy{value};
+        CHECK(copy.view().equals(value.view()));
+    };
+    SECTION("list") { check(registry.list(integer), [&] { return ListBuilder{element}.build_storage(); }); }
+    SECTION("set") { check(registry.set(integer), [&] { return SetBuilder{element}.build_storage(); }); }
+    SECTION("map") { check(registry.map(integer, integer), [&] { return MapBuilder{element, element}.build_storage(); }); }
+    SECTION("queue") { check(registry.queue(integer), [&] { return QueueBuilder{element}.build_storage(); }); }
+    SECTION("cyclic buffer")
+    {
+        check(registry.cyclic_buffer(integer, 4), [&] { return CyclicBufferBuilder{element, 4}.build_storage(); });
+    }
 }

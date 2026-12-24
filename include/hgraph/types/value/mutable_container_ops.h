@@ -142,12 +142,14 @@ namespace hgraph
             return validity_.empty() || (index < validity_.size() && validity_.test(index));
         }
 
-        /** Replace the element at ``index`` with a copy of typed ``src``. */
+        /** Replace the element at ``index`` with a copy of typed ``src``. An
+            unset element becomes set. */
         void set_element(std::size_t index, ValueTypeRef source_binding, const void *src)
         {
             require_index(index);
             element_binding_.ops_ref().copy_assign_from(
                 element_binding_, slots_.value_memory(index), source_binding, src);
+            if (!validity_.empty()) { validity_.set(index); }
         }
 
         /** Remove the element at ``index``, shifting later elements down one place. */

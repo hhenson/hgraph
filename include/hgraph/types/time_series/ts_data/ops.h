@@ -125,6 +125,7 @@ namespace hgraph
         [[nodiscard]] HGRAPH_EXPORT bool missing_from_python(const void *, void *, PyRef, DateTime);
         [[nodiscard]] HGRAPH_EXPORT PyNewRef missing_to_python(const void *, const void *);
         [[nodiscard]] HGRAPH_EXPORT PyNewRef missing_delta_to_python(const void *, const void *, DateTime);
+        [[nodiscard]] HGRAPH_EXPORT PyNewRef missing_moved_delta_to_python(const detail::SampledMove &);
         [[nodiscard]] HGRAPH_EXPORT std::string default_to_string(const TSDataView &view);
         [[nodiscard]] HGRAPH_EXPORT std::size_t missing_indexed_size(const void *, const void *);
         [[nodiscard]] HGRAPH_EXPORT TSRoleTypeRef missing_indexed_element_binding(
@@ -393,6 +394,14 @@ namespace hgraph
         // parent has no update for it (TYPE-11, hgraph#2240). A ``None``
         // child is no update in an aggregate's delta form.
         PyNewRef (*value_as_delta_to_python_impl)(const void *context, const void *memory) = nullptr;
+        // The delta of a position whose link, or a link above it, re-pointed
+        // in this cycle (TS-15): ``move`` holds this strategy's view and what
+        // the input showed there before. Asked only of a strategy that is or
+        // contains a set or dictionary; everything else reads its sampled
+        // value. A strategy with children hands each child's own pair to the
+        // child's operation (hgraph#2620).
+        PyNewRef (*moved_delta_to_python_impl)(const detail::SampledMove &move) =
+            &ts_data_detail::missing_moved_delta_to_python;
         // User-facing rendering owned by this live TSData strategy. The
         // canonical implementation delegates to the current value's ValueOps
         // table. Structurally distinct TS representations that share a value

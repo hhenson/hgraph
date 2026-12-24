@@ -343,6 +343,11 @@ namespace hgraph::ts_data_detail
         missing_ts_data_op("delta to Python");
     }
 
+    PyNewRef missing_moved_delta_to_python(const detail::SampledMove &)
+    {
+        missing_ts_data_op("moved delta to Python");
+    }
+
     std::size_t missing_indexed_size(const void *, const void *)
     {
         missing_ts_data_op("indexed size");

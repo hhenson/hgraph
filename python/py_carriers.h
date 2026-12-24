@@ -47,7 +47,9 @@
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/value/specialized_views.h>
 #include <hgraph/types/value/value_builder.h>
+#include <hgraph/manifest/released_forms.h>
 #include <hgraph/python/chrono.h>
+#include <hgraph/python/released_reading.h>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -153,6 +155,8 @@ namespace hgraph::python_bridge
             Value value = slot->sender_value_schema != nullptr
                               ? py_to_value_as(object, slot->sender_value_schema)
                               : py_to_delta(object, slot->schema);
+            // ``{"p": None}`` ticks nothing, so there is nothing to queue.
+            if (slot->sender_value_schema == nullptr && !value.has_value()) { return true; }
             nb::gil_scoped_release release;
             return slot->sender.send_blocking(std::move(value));
         }
@@ -167,6 +171,60 @@ namespace hgraph::python_bridge
     struct PyScalarValue
     {
         Value value{};
+        /** What 0.9.41 read of ``value`` another way (hgraph#2650). */
+        manifest::ReleasedForms released{};
+    };
+
+    /** Reads scalars of one wiring call, and what 0.9.41 read of them. */
+    class ReleasedReader
+    {
+      public:
+        [[nodiscard]] Value read(nb::handle source)
+        {
+            return read_with([&] { return py_to_value(source); });
+        }
+
+        /** ``convert`` runs again as 0.9.41 did where the two readings differ. */
+        template <class Convert>
+        [[nodiscard]] Value read_with(Convert &&convert)
+        {
+            const ReleasedReadingScope reading{false};
+            Value value = convert();
+            if (reading.differs())
+            {
+                const auto form = [](const Value &read) {
+                    return read.has_value() ? manifest::ReleasedForms::signed_form(read.view())
+                                            : std::optional<std::string>{};
+                };
+                const auto present = form(value);
+                const ReleasedReadingScope again{true};
+                forms_.add(value.schema(), present, form(convert()));
+                durations_.insert(durations_.end(), reading.durations().begin(), reading.durations().end());
+            }
+            return value;
+        }
+
+        void merge(const manifest::ReleasedForms &forms) { forms_.merge(forms); }
+
+        void duration(std::int64_t present, std::int64_t released) { durations_.emplace_back(present, released); }
+
+        [[nodiscard]] bool differs() const noexcept { return !forms_.empty() || !durations_.empty(); }
+        /** A scalar beside one that differs: a part of it that looks like a
+            part of the other is left alone. */
+        void same(const ValueView &value) { forms_.add(value, value); }
+
+        [[nodiscard]] manifest::ReleasedForms finish()
+        {
+            // Last, so that a duration which is a scalar of its own is known
+            // exactly. Any other can come back from Python code that took it
+            // out of the scalar it was read in.
+            for (const auto &[present, released] : durations_) { forms_.add_duration(present, released); }
+            return std::move(forms_);
+        }
+
+      private:
+        manifest::ReleasedForms                            forms_{};
+        std::vector<std::pair<std::int64_t, std::int64_t>> durations_{};
     };
 
     // ---------------------------------------------------------------

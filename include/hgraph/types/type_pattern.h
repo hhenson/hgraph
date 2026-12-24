@@ -22,15 +22,17 @@ namespace hgraph
         bool variable{false};
         std::string name{};
         std::size_t value{0};
+        std::vector<std::size_t> constraints{};  ///< variable: accepted concrete sizes (empty: any).
 
         [[nodiscard]] static DimensionPattern fixed(std::size_t size) noexcept
         {
             return DimensionPattern{.value = size};
         }
 
-        [[nodiscard]] static DimensionPattern var(std::string variable_name)
+        [[nodiscard]] static DimensionPattern var(std::string variable_name, std::vector<std::size_t> constraints = {})
         {
-            return DimensionPattern{.variable = true, .name = std::move(variable_name)};
+            return DimensionPattern{.variable = true, .name = std::move(variable_name),
+                                    .constraints = std::move(constraints)};
         }
     };
 
@@ -239,7 +241,7 @@ namespace hgraph
         Kind                       kind{Kind::Signal};
         std::string                name{};          ///< ``Var``: the variable name.
         const TSValueTypeMetaData *meta{nullptr};    ///< ``Concrete``: the interned TS schema.
-        std::vector<const TSValueTypeMetaData *> constraints{};  ///< ``Var``: accepted concrete TS schemas.
+        std::vector<const TSValueTypeMetaData *> constraints{};  ///< ``Var`` / ``TSB`` schema variable: accepted concrete TS schemas.
         ScalarPattern              scalar{};         ///< ``TS`` / ``TSS`` payload, ``TSD`` key, or generic nominal ``TSB`` value schema.
         std::vector<TypePattern>   children{};       ///< ``TSL`` elem / ``TSD`` value / ``REF`` target.
         std::vector<std::string>   field_names{};    ///< ``TSB`` fields, parallel to ``children``.
@@ -357,12 +359,14 @@ namespace hgraph
             p.named_bundle = named_bundle;
             return p;
         }
-        [[nodiscard]] static TypePattern tsb_var(std::string schema_variable)
+        [[nodiscard]] static TypePattern tsb_var(std::string schema_variable,
+                                                 std::vector<const TSValueTypeMetaData *> constraints = {})
         {
             TypePattern p;
-            p.kind       = Kind::TSB;
-            p.name       = std::move(schema_variable);
-            p.schema_var = true;
+            p.kind        = Kind::TSB;
+            p.name        = std::move(schema_variable);
+            p.schema_var  = true;
+            p.constraints = std::move(constraints);
             return p;
         }
         [[nodiscard]] static TypePattern ref(TypePattern target)
@@ -686,7 +690,10 @@ namespace hgraph
     template <fixed_string VarName, typename... C>
     struct ts_pattern_lower<UnNamedTSB<TsVar<VarName, C...>>>
     {
-        [[nodiscard]] static TypePattern lower() { return TypePattern::tsb_var(std::string{VarName.sv()}); }
+        [[nodiscard]] static TypePattern lower()
+        {
+            return TypePattern::tsb_var(std::string{VarName.sv()}, type_pattern_detail::ts_constraints<C...>());
+        }
     };
 
     template <fixed_string Name, typename... Fields>
@@ -740,7 +747,10 @@ namespace hgraph
     template <fixed_string Name, fixed_string VarName, typename... C>
     struct ts_pattern_lower<TSB<Name, TsVar<VarName, C...>>>
     {
-        [[nodiscard]] static TypePattern lower() { return TypePattern::tsb_var(std::string{VarName.sv()}); }
+        [[nodiscard]] static TypePattern lower()
+        {
+            return TypePattern::tsb_var(std::string{VarName.sv()}, type_pattern_detail::ts_constraints<C...>());
+        }
     };
 
     template <typename... Fields>
@@ -836,7 +846,7 @@ namespace hgraph
                     }
                     else
                     {
-                        dimensions.push_back(DimensionPattern::var(std::string{dimension::name()}));
+                        dimensions.push_back(DimensionPattern::var(std::string{dimension::name()}, dimension::constraints()));
                     }
                 }(), ...);
             }

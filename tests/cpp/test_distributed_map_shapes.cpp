@@ -609,6 +609,14 @@ namespace
                               {}, hgraph_test::prepared_keys_name).as<TSD<Str, TS<Str>>>();
         }
     };
+    struct ProcessFailingStart
+    {
+        static Port<TSL<TS<Int>, 2>> compose(Wiring &w, Port<TSL<TS<Int>, 2>> values)
+        {
+            return distribute(w, fn<hgraph_test::PreparedFailingStart>(), {values.erased()}, {}, {},
+                              hgraph_test::prepared_failing_start_name).as<TSL<TS<Int>, 2>>();
+        }
+    };
     struct ProcessBundles
     {
         static Port<TSD<Str, hgraph_test::PreparedRow>> compose(Wiring &w, Port<TSD<Str, hgraph_test::PreparedRow>> values)
@@ -661,6 +669,14 @@ TEST_CASE("dmap shapes: native prepared recipes execute key-only worker graphs")
     hgraph_test::register_distributed_test_recipes();
     CHECK_OUTPUT(eval_node<ProcessKeyOnly>(values<Value>(set_delta<Str>({"a", "b"}, {}), set_delta<Str>({}, {"a"}))),
         values<Value>(dict_delta<Str, TS<Str>>({{"a", "a!"}, {"b", "b!"}}), dict_delta<Str, TS<Str>>({}, {"a"})));
+}
+
+TEST_CASE("dmap shapes: a worker process that fails to start reports why")
+{
+    stdlib::register_standard_operators();
+    hgraph_test::register_distributed_test_recipes();
+    CHECK_THROWS_WITH(eval_node<ProcessFailingStart>(values<Value>(list_delta<TS<Int>>({1, 2}))),
+                      Catch::Matchers::ContainsSubstring("cannot open feed file /data/x.csv"));
 }
 
 TEST_CASE("dmap shapes: native prepared recipes preserve partial bundles in worker processes")

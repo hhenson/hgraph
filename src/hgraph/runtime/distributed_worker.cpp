@@ -219,12 +219,25 @@ namespace hgraph::distributed
                 if (!started) { return; }
                 continue;
             }
+            const auto component = checkpoint_frame_component(payload);
             if (!started)
             {
-                host.start(start_time);
-                started = true;
+                std::string start_error;
+                started = fallback_on_exception(false, [&] {
+                    host.start(start_time);
+                    return true;
+                }, [&](const char *message) { start_error = fmt::format("distributed worker: {}", message); });
+                if (!started)
+                {
+                    // Each frame has its own reply; there is no graph to serve
+                    // a second one with.
+                    CycleReply reply;
+                    reply.error = start_error;
+                    channel.send(component ? encode_checkpoint_error(start_error) : encode_reply(slots, reply));
+                    return;
+                }
             }
-            if (const auto component = checkpoint_frame_component(payload))
+            if (component)
             {
                 channel.send(answer_checkpoint(host, *component, channel.max_frame_size()));
                 continue;

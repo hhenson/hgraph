@@ -9,6 +9,7 @@ text is its name.
 import datetime
 
 import _hgraph
+import pytest
 
 import hgraph as hg
 from hgraph import TS, compute_node, graph
@@ -82,3 +83,17 @@ def test_emitting_a_composite_type_every_tick_takes_no_type_system_locks():
         hg.null_sink(_plain(x))
 
     assert _locks_per_extra_ticks(emits_types) == _locks_per_extra_ticks(emits_ints)
+
+
+def test_a_type_that_could_not_be_read_back_is_not_written():
+    # Decoding bounds a type's name, so the writer holds to the same bounds
+    # (hgraph#2289): the failure is where the value is stored, not later.
+    wide = hg.TSB[hg.ts_schema(**{f"field_name_{index}": TS[int] for index in range(60)})]
+    deep = int
+    for _ in range(40):
+        deep = tuple[deep, ...]
+
+    for value, reason in ((wide, "longer than 1024 characters"), (deep, "nested deeper than 32 levels")):
+        with pytest.raises(ValueError, match=f"could not be read back.*{reason}"):
+            _hgraph.value_to_json(TYPE, value)
+    assert _hgraph.value_to_json(TYPE, tuple[int, ...]) == '"scalar:VariadicTuple[int]"'

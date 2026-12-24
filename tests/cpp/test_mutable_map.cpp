@@ -256,3 +256,34 @@ TEST_CASE("mutable map: empty Bundle values retain valid physical debug layout a
     REQUIRE(copied.as_map().size() == 1);
     CHECK(copied.as_map().at(key.view()).equals(empty.view()));
 }
+
+TEST_CASE("mutable map: a default compact value compares and hashes (hgraph#2287)")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *set_meta = registry.set(int_meta);
+    Value       map      = make_mutable_map(int_meta, set_meta);
+    const Value empty{ValuePlanFactory::instance().type_for(set_meta)};
+    map.as_map().begin_mutation().set_item(Value{std::int32_t{1}}.view(), empty.view());
+    CHECK(map.view().equals(map.view()));
+    CHECK_NOTHROW(map.view().hash());
+}
+
+TEST_CASE("mutable map: value() adds a default entry of a compact type and returns it (hgraph#2287)")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = registry.register_scalar<std::int32_t>("int32");
+    const auto *set_meta = registry.set(int_meta);
+    Value       map      = make_mutable_map(int_meta, set_meta);
+    const Value key{std::int32_t{1}};
+    const Value empty{ValuePlanFactory::instance().type_for(set_meta)};
+    {
+        // It added the entry and then threw.
+        const auto mutation = map.as_map().begin_mutation();
+        CHECK(mutation.value(key.view()).equals(empty.view()));
+    }
+    CHECK(map.as_map().size() == 1);
+    CHECK(map.as_map().at(key.view()).equals(empty.view()));
+}

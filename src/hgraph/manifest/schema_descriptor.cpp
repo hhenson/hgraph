@@ -1,3 +1,4 @@
+#include <hgraph/manifest/released_forms.h>
 #include <hgraph/manifest/schema_descriptor.h>
 
 #include <hgraph/types/metadata/ts_value_type_meta_data.h>
@@ -9,6 +10,7 @@
 #include <hgraph/types/value/visitor.h>
 #include <hgraph/types/wired_fn.h>
 #include <hgraph/util/date_time.h>
+#include <hgraph/util/scope.h>
 
 #include <fmt/format.h>
 
@@ -689,10 +691,118 @@ namespace hgraph::manifest
                 if (const auto part = value.at(i); part.valid()) { encode_manifest_scalar(writer, part); }
             }
         }
+
+        thread_local const ReleasedFormsScope *g_released_forms = nullptr;
+        thread_local ReleasedSigningScope     *g_signing = nullptr;
+
+        [[nodiscard]] std::string released_form_key(const ValueTypeMetaData *schema, std::string_view present)
+        {
+            std::string key{reinterpret_cast<const char *>(&schema), sizeof(schema)};
+            return key.append(present);
+        }
+
+        [[nodiscard]] std::string signed_bytes(const ValueView &value)
+        {
+            CanonicalWriter writer;
+            encode_manifest_scalar(writer, value);
+            return {reinterpret_cast<const char *>(writer.bytes().data()), writer.size()};
+        }
     }  // namespace
+
+    void ReleasedForms::add(const ValueView &present, const ValueView &released)
+    {
+        add(present.schema(), signed_form(present), signed_form(released));
+    }
+
+    void ReleasedForms::add(const ValueTypeMetaData *schema, const std::optional<std::string> &present,
+                            const std::optional<std::string> &released)
+    {
+        if (!present.has_value() || !released.has_value()) { return; }
+        forms_.try_emplace(released_form_key(schema, *present), *released);
+        schemas_.insert(schema);
+    }
+
+    std::optional<std::string> ReleasedForms::signed_form(const ValueView &value)
+    {
+        return fallback_on_exception(std::optional<std::string>{}, [&] { return std::optional{signed_bytes(value)}; });
+    }
+
+    void ReleasedForms::add_duration(std::int64_t present, std::int64_t released)
+    {
+        durations_.emplace_back(present, released);
+        const Value now{TimeDelta{present}};
+        const Value before{TimeDelta{released}};
+        add(now.view(), before.view());
+    }
+
+    void ReleasedForms::merge(const ReleasedForms &other)
+    {
+        for (const auto &[key, form] : other.forms_) { forms_.try_emplace(key, form); }
+        schemas_.insert(other.schemas_.begin(), other.schemas_.end());
+        durations_.insert(durations_.end(), other.durations_.begin(), other.durations_.end());
+    }
+
+    const std::string *ReleasedForms::find(const ValueTypeMetaData *schema, std::string_view present) const
+    {
+        const auto form = forms_.find(released_form_key(schema, present));
+        return form == forms_.end() ? nullptr : &form->second;
+    }
+
+    ReleasedFormsScope::ReleasedFormsScope(const ReleasedForms &forms) noexcept
+        : forms_(forms), enclosing_(g_released_forms)
+    {
+        if (!forms.empty()) { g_released_forms = this; }
+    }
+
+    ReleasedFormsScope::~ReleasedFormsScope() { g_released_forms = enclosing_; }
+
+    const ReleasedFormsScope *active_released_forms() noexcept { return g_released_forms; }
+
+    ReleasedSigningScope::ReleasedSigningScope(bool released) noexcept
+        : enclosing_(std::exchange(g_signing, this)), released_(released)
+    {
+    }
+
+    ReleasedSigningScope::~ReleasedSigningScope() { g_signing = enclosing_; }
+
+    bool sign_as_released() noexcept
+    {
+        if (g_signing == nullptr) { return false; }
+        g_signing->differs_ = true;
+        return g_signing->released_;
+    }
 
     void encode_manifest_scalar(CanonicalWriter &writer, const ValueView &value)
     {
+        if (g_signing != nullptr && g_signing->released())
+        {
+            std::optional<std::string> present;
+            for (const auto *scope = g_released_forms; scope != nullptr; scope = scope->enclosing())
+            {
+                const auto &forms = scope->forms();
+                if (!forms.covers(value.schema())) { continue; }
+                if (!present.has_value())
+                {
+                    auto      *signing = std::exchange(g_signing, nullptr);
+                    const auto resume = make_scope_exit([&]() noexcept { g_signing = signing; });
+                    present = signed_bytes(value);
+                }
+                if (const auto *form = forms.find(value.schema(), *present); form != nullptr)
+                {
+                    if (*form == *present)
+                    {
+                        // It was read alike here, which says nothing of the
+                        // call around this one: that may have read it first.
+                        const auto *innermost = std::exchange(g_released_forms, scope->enclosing());
+                        const auto  restore = make_scope_exit([&]() noexcept { g_released_forms = innermost; });
+                        encode_manifest_scalar(writer, value);
+                        return;
+                    }
+                    writer.append(std::as_bytes(std::span{form->data(), form->size()}));
+                    return;
+                }
+            }
+        }
         visit(
             value,
             [&](const AtomicView &atomic) { encode_atomic(writer, atomic, atomic.schema()); },

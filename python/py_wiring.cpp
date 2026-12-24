@@ -945,8 +945,10 @@ namespace hgraph::python_bridge
         }
     }
 
-    [[nodiscard]] std::vector<WiringArg> build_args(nb::tuple args, nb::dict kwargs)
+    [[nodiscard]] std::vector<WiringArg> build_args(nb::tuple args, nb::dict kwargs, manifest::ReleasedForms &released)
     {
+        ReleasedReader reader;
+        std::vector<std::size_t> inferred;
         std::vector<WiringArg> out;
         out.reserve(nb::len(args) + nb::len(kwargs));
         const auto push = [&](nb::handle object, std::string name) {
@@ -981,7 +983,9 @@ namespace hgraph::python_bridge
             else if (nb::isinstance<PyScalarValue>(object))
             {
                 arg.kind         = WiringArg::Kind::Scalar;
-                arg.scalar_value = nb::cast<PyScalarValue &>(object).value;
+                const auto &scalar = nb::cast<PyScalarValue &>(object);
+                arg.scalar_value = scalar.value;
+                reader.merge(scalar.released);
                 arg.scalar_meta  = arg.scalar_value.schema();
             }
             else if (nb::isinstance<PyNodeHandle>(object))
@@ -1005,13 +1009,19 @@ namespace hgraph::python_bridge
             else
             {
                 arg.kind         = WiringArg::Kind::Scalar;
-                arg.scalar_value = py_to_value(object);
+                arg.scalar_value = reader.read(object);
+                inferred.push_back(out.size());
                 arg.scalar_meta  = arg.scalar_value.schema();
             }
             out.push_back(std::move(arg));
         };
         for (nb::handle object : args) { push(object, {}); }
         for (auto [key, object] : kwargs) { push(object, python_utf8(key)); }
+        if (reader.differs())
+        {
+            for (const std::size_t index : inferred) { reader.same(out[index].scalar_value.view()); }
+        }
+        released = reader.finish();
         return out;
     }
 
@@ -1624,15 +1634,30 @@ namespace hgraph::python_bridge
         nb::arg("wiring"), nb::arg("recordable_id"), nb::arg("names"),
         nb::arg("ports"), nb::arg("compose"));
 
+    const auto evaluate_const = [](GlobalStateView state, const std::string &name,
+                                   const nb::tuple &args, const nb::dict &kwargs,
+                                   const std::optional<PyTsType> &output_type) -> nb::object {
+        manifest::ReleasedForms released;  // Evaluated here: nothing is signed.
+        const auto wiring_args = build_args(args, kwargs, released);
+        Value      value       = OperatorRegistry::instance().evaluate_const(
+            name, std::span<const WiringArg>{wiring_args.data(), wiring_args.size()},
+            output_type.has_value() ? output_type->meta : nullptr, state);
+        return value.has_value() ? value_to_py(value.view()) : nb::none();
+    };
     m.def(
         "_evaluate_const",
-        [](GlobalState &state, const std::string &name, nb::tuple args, nb::dict kwargs,
-           std::optional<PyTsType> output_type) {
-            const auto wiring_args = build_args(args, kwargs);
-            Value      value       = OperatorRegistry::instance().evaluate_const(
-                name, std::span<const WiringArg>{wiring_args.data(), wiring_args.size()},
-                output_type.has_value() ? output_type->meta : nullptr, state.view());
-            return value.has_value() ? value_to_py(value.view()) : nb::none();
+        [evaluate_const](GlobalState &state, const std::string &name, nb::tuple args,
+                         nb::dict kwargs, std::optional<PyTsType> output_type) {
+            return evaluate_const(state.view(), name, args, kwargs, output_type);
+        },
+        nb::arg("state"), nb::arg("name"), nb::arg("args") = nb::tuple(), nb::arg("kwargs") = nb::dict(),
+        nb::arg("output_type") = nb::none());
+    // The state of a spawn_ or dmap_ worker, while its graph is being composed.
+    m.def(
+        "_evaluate_const",
+        [evaluate_const](const PyRuntimeGlobalState &state, const std::string &name, nb::tuple args,
+                         nb::dict kwargs, std::optional<PyTsType> output_type) {
+            return evaluate_const(state.checked(), name, args, kwargs, output_type);
         },
         nb::arg("state"), nb::arg("name"), nb::arg("args") = nb::tuple(), nb::arg("kwargs") = nb::dict(),
         nb::arg("output_type") = nb::none());

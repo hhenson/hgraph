@@ -258,3 +258,28 @@ TEST_CASE("mutable list: every missing mutation hook fails before invocation")
                                   [](auto &view) { view.clear(); });
     }
 }
+
+TEST_CASE("mutable list: set gives an unset element a value (hgraph#2281)")
+{
+    using namespace hgraph;
+    const auto *int_meta = TypeRegistry::instance().register_scalar<std::int32_t>("int32");
+    Value       list     = make_mutable_list(int_meta);
+    Value       expected = make_mutable_list(int_meta);
+    {
+        auto mutation = list.as_list().begin_mutation();
+        mutation.push_back_unset();
+        mutation.push_back_unset();
+        mutation.set(0, Value{std::int32_t{7}}.view());
+        auto same = expected.as_list().begin_mutation();
+        same.push_back(Value{std::int32_t{7}}.view());
+        same.push_back_unset();
+    }
+    REQUIRE(list.as_list().at(0).has_value());
+    CHECK(list.as_list().at(0).checked_as<std::int32_t>() == 7);
+    // Only the written element is set.
+    CHECK_FALSE(list.as_list().at(1).has_value());
+    CHECK(list.view().equals(expected.view()));
+    CHECK(list.view().compare(expected.view()) == std::partial_ordering::equivalent);
+    CHECK(list.view().hash() == expected.view().hash());
+    CHECK(list.view().to_string() == "[7, <unset>]");
+}

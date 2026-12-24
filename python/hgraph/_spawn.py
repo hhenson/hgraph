@@ -6,7 +6,7 @@ import json
 import math
 import sys
 
-from ._distributed import _callable_recipe, _pack_config, _transport_limits
+from ._distributed import _callable_recipe, _pack_scalars, _transport_limits
 
 import _hgraph
 
@@ -118,7 +118,7 @@ def _prepare_stage(stage, args=(), kwargs=None, *, first=False):
     wired = _wrap_graph_fn(function, input_names=input_names,
                            scalar_bindings=scalar_bindings, signature=signature)
     recipe["input_names"] = input_names
-    recipe["scalars"] = {name: _pack_config(value) for name, value in scalar_bindings.items()}
+    _pack_scalars(recipe, scalar_bindings)
     return (wired, external, json.dumps(recipe)), (), inputs
 
 

@@ -119,6 +119,11 @@ namespace hgraph_test
             auto plan = prepare_distributed_map(fn<CheckpointPendingCompute>(), inputs, {}, group, groups, decode);
             return PreparedWorkerPlan{std::move(plan.child), std::move(plan.slots)};
         });
+        hosted(prepared_failing_start_name, +[](std::size_t group, std::size_t groups, BinaryDecodeLimits decode) {
+            const std::array<DistributedMapInput, 1> inputs{{{schema_descriptor<TSL<TS<Int>, 2>>::ts_meta()}}};
+            auto plan = prepare_distributed_map(fn<PreparedFailingStart>(), inputs, {}, group, groups, decode);
+            return PreparedWorkerPlan{std::move(plan.child), std::move(plan.slots)};
+        });
         register_prepared_worker_recipe(prepared_keys_name, {+[](std::size_t group, std::size_t groups, BinaryDecodeLimits decode) {
             const std::array<DistributedMapInput, 1> inputs{{
                 {schema_descriptor<TSS<Str>>::ts_meta(), WiringPortRef::ArgTag::None, "__keys__"}}};

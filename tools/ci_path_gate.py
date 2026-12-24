@@ -25,6 +25,7 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 TIER_PATTERNS: dict[str, tuple[str, ...]] = {
     # The integration-marked cases of the core Python suite.
     "core": (
+        "include/hgraph/lib/std/**",
         "include/hgraph/python/**",
         "include/hgraph/runtime/**",
         "include/hgraph/types/**",
@@ -42,6 +43,9 @@ TIER_PATTERNS: dict[str, tuple[str, ...]] = {
         "python/tests/adaptors/sql/**",
         "python/tests/adaptors/tornado/**",
         "python/tests/test_push_source_queues.py",
+        "python/tests/test_spawn.py",
+        "python/tests/test_wiring_introspection_cache.py",
+        "src/hgraph/lib/std/**",
         "src/hgraph/python/**",
         "src/hgraph/runtime/**",
         "src/hgraph/types/**",

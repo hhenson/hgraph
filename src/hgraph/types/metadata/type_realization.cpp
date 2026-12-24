@@ -584,10 +584,9 @@ struct TypeRealizationSnapshot::Impl {
     static ValueView mutable_range_project(const void *context,
                                            const void *memory,
                                            std::size_t index) {
-      return ValueView{
+      return writable_element(ValueView{
           element_binding(context, memory, index),
-          mutable_element_at(context, const_cast<void *>(memory), index)}
-          .begin_mutation();
+          mutable_element_at(context, const_cast<void *>(memory), index)});
     }
 
     static Range<ValueView> make_range(const void *context,

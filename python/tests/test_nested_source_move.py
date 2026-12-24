@@ -509,3 +509,74 @@ def test_to_table_removal_row():
     rows = eval_node(g, [True, None, False], [{7: {1: 10, 2: 20}}], [{7: {2: 20, 3: 30}}])[-1]
     assert sorted(row[2:] for row in rows if not row[4]) == [(False, 7, False, 2, 20), (False, 7, False, 3, 30)]
     assert [row[2:6] for row in rows if row[4]] == [(False, 7, True, 1)]
+
+
+class Tagged(TimeSeriesSchema):
+    members: TSS[int]
+    prices: TSD[int, TS[int]]
+    count: TS[int]
+
+
+class TaggedScalar(TimeSeriesSchema):
+    """As ``Tagged``, and its values are read as a ``CompoundScalar``."""
+
+    members: TSS[int]
+    prices: TSD[int, TS[int]]
+    count: TS[int]
+
+
+TaggedScalar.__scalar_type__ = TaggedScalar.to_scalar_schema()
+FIELDS = ("members", "prices", "count")
+
+
+def _read_delta(value):
+    """A delta as plain sets and dictionaries, whichever class carries it."""
+    if hasattr(value, "added") and hasattr(value, "removed"):
+        return {"added": set(value.added), "removed": set(value.removed)}
+    if hasattr(value, "members"):
+        return {name: _read_delta(getattr(value, name)) for name in FIELDS}
+    return {k: _read_delta(v) for k, v in value.items()} if hasattr(value, "items") else value
+
+
+def _bundle_reads(schema, projected, selector):
+    """The bundle's delta and its children's own, each time it ticks."""
+    seen = []
+
+    @sink_node(valid=())
+    def look(ts: TSB[schema]):
+        delta = ts.delta_value
+        seen.append((type(delta), _read_delta(delta), {name: _read_delta(ts[name].delta_value) for name in FIELDS}))
+
+    @graph
+    def g(first: TS[bool], a: TSB[schema], b: TSB[schema]):
+        if projected:
+            # Each field has its own link, and the bundle no output of its own.
+            parts = {name: _pick(schema.__annotations__[name])(first, a[name], b[name]) for name in FIELDS}
+            look(TSB[schema].from_ts(**parts))
+        else:
+            look(_pick(TSB[schema])(first, a, b))
+
+    eval_node(
+        g,
+        selector,
+        [{"members": {1, 2}, "prices": {1: 10}, "count": 2}],
+        [{"members": {3, 4}, "prices": {3: 30}, "count": 3}],
+    )
+    return seen
+
+
+@pytest.mark.parametrize("schema", [Tagged, TaggedScalar], ids=["bundle", "CompoundScalar"])
+@pytest.mark.parametrize("projected", [False, True], ids=["one link", "projected"])
+def test_a_moved_bundle_reads_as_a_first_sample_with_removals(schema, projected):
+    """hgraph#2620: both reads go through the endpoint's own operations. The
+    sources share no member, so a move adds what a first sample does."""
+    [(first_type, first, first_children)] = _bundle_reads(schema, projected, [False])
+    (_, (moved_type, moved, moved_children)) = _bundle_reads(schema, projected, [True, None, False])
+
+    assert moved_type is first_type
+    assert first == first_children == {"members": {"added": {3, 4}, "removed": set()}, "prices": {3: 30}, "count": 3}
+    assert moved == moved_children == {
+        "members": {"added": {3, 4}, "removed": {1, 2}},
+        "prices": {3: 30, 1: h.REMOVE},
+        "count": 3,
+    }

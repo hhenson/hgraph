@@ -968,19 +968,21 @@ void py_call_lifecycle(const PyNodeRef &fn, bool enabled,
   if (!enabled) {
     return;
   }
+  const PyCallShape shape = parse_py_call_shape(config);
   translate_python_error([&] {
     nb::list call_args;
-    std::optional<nb::list> context_values;
     auto lease = py_ts_lease_for_node(state);
     auto invalid = UnwindCleanupGuard([&] { lease.invalidate(); });
     nb::object runtime_state =
-        py_runtime_global_state_for_call(config, global_state, lease,
+        py_runtime_global_state_for_call(shape.layout, global_state, lease,
                                          state.get().call_lease);
-    py_assemble_lifecycle_args(config, scalars, &state, nullptr,
+    py_assemble_lifecycle_args(shape.layout, scalars, &state, nullptr,
                                engine.evaluation_clock().evaluation_time(),
                                scheduler, runtime_state, engine, lease, node,
                                call_args, inputs, 0, output);
-    (void)py_call_with_contexts(fn.record->fn, call_args, context_values);
+    auto call_kwargs = py_peel_kwargs(call_args, shape.kw_names);
+    (void)py_call_with_contexts(fn.record->fn, call_args, std::nullopt,
+                                std::move(call_kwargs));
     invalid.release();
     lease.invalidate();
   });
@@ -1024,6 +1026,11 @@ struct py_compute_node {
         SingleShotScheduler initial_sample, GlobalStateView global_state,
         EngineControlView engine, NodeView node) {
     const auto layout = parse_py_call_shape(eval_config.value()).layout;
+    // A node whose own start fails is not stopped, so it cleans up here.
+    auto rollback = UnwindCleanupGuard([&] {
+      py_clear_input_activity(layout, args.base());
+      py_release_state(state);
+    });
     py_apply_input_activity(layout, args.base());
     py_schedule_initial_reference_sample(layout, args.base(), initial_sample);
     py_call_lifecycle(fn.value(), enabled.value(), config.value(),
@@ -1301,6 +1308,7 @@ struct py_compute_recordable_node {
       rollback.release();
       return;
     }
+    const PyCallShape shape = parse_py_call_shape(config.value());
     translate_python_error([&] {
       nb::list call_args;
       auto lease = py_ts_lease_for_node(cache);
@@ -1308,15 +1316,16 @@ struct py_compute_recordable_node {
       TSOutputView state_view =
           static_cast<const TSOutputView &>(state).borrowed_ref();
       nb::object runtime_state =
-          py_runtime_global_state_for_call(config.value(), global_state, lease,
+          py_runtime_global_state_for_call(shape.layout, global_state, lease,
                                            cache.get().call_lease);
       py_assemble_lifecycle_args(
-          config.value(), scalars.value(),
+          shape.layout, scalars.value(),
           &cache, &state_view,
           state.evaluation_time(), scheduler, runtime_state, engine, lease,
           node, call_args);
+      auto call_kwargs = py_peel_kwargs(call_args, shape.kw_names);
       (void)py_call_with_contexts(fn.value().record->fn, call_args,
-                                  std::nullopt);
+                                  std::nullopt, std::move(call_kwargs));
       invalid.release();
       lease.invalidate();
     });
@@ -1381,6 +1390,7 @@ struct py_compute_recordable_node {
       return;
     }
     const auto &out_view = static_cast<const TSOutputView &>(out);
+    const PyCallShape shape = parse_py_call_shape(config.value());
     translate_python_error([&] {
       nb::list call_args;
       auto lease = py_ts_lease_for_node(cache);
@@ -1388,15 +1398,16 @@ struct py_compute_recordable_node {
       TSOutputView state_view =
           static_cast<const TSOutputView &>(state).borrowed_ref();
       nb::object runtime_state =
-          py_runtime_global_state_for_call(config.value(), global_state, lease,
+          py_runtime_global_state_for_call(shape.layout, global_state, lease,
                                            cache.get().call_lease);
       py_assemble_lifecycle_args(
-          config.value(), scalars.value(),
+          shape.layout, scalars.value(),
           &cache, &state_view,
           state.evaluation_time(), scheduler, runtime_state, engine, lease,
           node, call_args, &args.base(), 0, &out_view);
+      auto call_kwargs = py_peel_kwargs(call_args, shape.kw_names);
       (void)py_call_with_contexts(fn.value().record->fn, call_args,
-                                  std::nullopt);
+                                  std::nullopt, std::move(call_kwargs));
       invalid.release();
       lease.invalidate();
     });
@@ -1433,6 +1444,11 @@ struct py_sink_node {
         SingleShotScheduler initial_sample, GlobalStateView global_state,
         EngineControlView engine, NodeView node) {
     const auto layout = parse_py_call_shape(eval_config.value()).layout;
+    // A node whose own start fails is not stopped, so it cleans up here.
+    auto rollback = UnwindCleanupGuard([&] {
+      py_clear_input_activity(layout, args.base());
+      py_release_state(state);
+    });
     py_apply_input_activity(layout, args.base());
     py_schedule_initial_reference_sample(layout, args.base(), initial_sample);
     py_call_lifecycle(fn.value(), enabled.value(), config.value(),
@@ -1611,7 +1627,13 @@ struct py_generator_node {
           .generation = ++guard->generation,
           .owns_guard_lifetime = true,
       };
-      auto invalidate = UnwindCleanupGuard([&] { handle->lease.invalidate(); });
+      // No stop follows a failed start: release what the call created.
+      auto rollback = UnwindCleanupGuard([&] {
+        handle->iterator = nb::object{};
+        handle->pending = nb::object{};
+        handle->lease.invalidate();
+        py_release_state(handle->local_state);
+      });
       const auto shape = parse_py_call_shape(config.value());
       nb::list call_args;
       nb::object runtime_state =
@@ -1632,7 +1654,7 @@ struct py_generator_node {
       py_gen_advance(*handle, sched);
       state.set(
           PyGenStateRef{handle.release()}); // owned by node State until stop
-      invalidate.release();
+      rollback.release();
     });
   }
 
@@ -1671,16 +1693,18 @@ struct py_generator_node {
       });
       if (enabled.value()) {
         translate_python_error([&] {
+          const PyCallShape shape = parse_py_call_shape(config.value());
           nb::list call_args;
           nb::object runtime_state = py_runtime_global_state_for_call(
-              config.value(), global_state, handle->lease);
+              shape.layout, global_state, handle->lease);
           py_assemble_lifecycle_args(
-              config.value(), scalars.value(), &handle->local_state,
+              shape.layout, scalars.value(), &handle->local_state,
               static_cast<TSOutputView *>(nullptr),
               engine.evaluation_clock().evaluation_time(), scheduler,
               runtime_state, engine, handle->lease, node, call_args);
+          auto call_kwargs = py_peel_kwargs(call_args, shape.kw_names);
           (void)py_call_with_contexts(fn.value().record->fn, call_args,
-                                      std::nullopt);
+                                      std::nullopt, std::move(call_kwargs));
         });
       }
       release.release();
@@ -1940,6 +1964,8 @@ void py_call_push_queue_start(nb::handle fn, std::string_view config,
   }
   const auto engine = node.graph().executor().engine_control();
 
+  // A node whose own start fails is not stopped, so it cleans up here.
+  auto rollback = UnwindCleanupGuard([&] { py_release_state(state); });
   translate_python_error([&] {
     nb::list call_args;
     call_args.append(nb::cast(sender).attr("send"));

@@ -42,16 +42,7 @@ namespace hgraph::stdlib
             {
                 return Value{Str{source.checked_as<Bool>() ? "True" : "False"}};
             }
-            else if constexpr (std::same_as<From, Float>)
-            {
-                std::string text = fmt::format("{}", source.checked_as<Float>());
-                if (text.find('.') == std::string::npos && text.find('e') == std::string::npos &&
-                    text.find("inf") == std::string::npos && text.find("nan") == std::string::npos)
-                {
-                    text += ".0";
-                }
-                return Value{Str{std::move(text)}};
-            }
+            else if constexpr (std::same_as<From, Float>) { return Value{Str{float_text(source.checked_as<Float>())}}; }
             else { return Value{Str{fmt::format("{}", source.checked_as<From>())}}; }
         }
 

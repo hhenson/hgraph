@@ -64,7 +64,8 @@ namespace hgraph
         void on_before_stop_graph(const GraphView &graph) override;
         void on_after_stop_graph(const GraphView &graph) override;
 
-        /** Include values for valid, unticked inputs as well as modified inputs. */
+        /** Include values for valid, unticked inputs as well as modified inputs:
+            each input that ticked shows its delta, each other one its value. */
         static void set_print_all_values(bool value) noexcept;
         /** Use the executor-owned run logger when true; stdout when false. */
         static void set_use_logger(bool value) noexcept;

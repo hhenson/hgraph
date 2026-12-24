@@ -2,14 +2,24 @@
 #define HGRAPH_PYTHON_PY_EXCEPTION_H
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>  // one std::string caster for every unit (see hgraph/python/conversion.h)
 
 #include <exception>
 #include <memory>
 #include <stdexcept>
+#include <string>
 
 namespace hgraph::python_bridge
 {
     namespace nb = nanobind;
+
+    /**
+     * The text of a Python error: the traceback nanobind formats. An error
+     * raised before any Python frame was entered, such as a call with the
+     * wrong arguments, has no traceback, and nanobind cannot format it; its
+     * text is the exception alone. Requires the GIL.
+     */
+    [[nodiscard]] std::string python_error_text(const nb::python_error &error);
 
     /**
      * A Python exception that left a user callback, as the native runtime
@@ -28,8 +38,8 @@ namespace hgraph::python_bridge
     {
       public:
         /**
-         * From the error a callback raised. Requires the GIL: nanobind
-         * formats ``what()`` from the live traceback.
+         * From the error a callback raised. Requires the GIL: ``what()`` is
+         * formatted from the live traceback (``python_error_text``).
          */
         explicit PythonCallbackError(const nb::python_error &error);
 

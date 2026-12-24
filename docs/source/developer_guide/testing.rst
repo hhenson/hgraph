@@ -86,7 +86,9 @@ Python integration tier
 Python cases that run real-time graphs in a subprocess under a deadline, or
 against real threads, files and sockets, carry ``@pytest.mark.integration``. In
 ``python/tests`` these are the push-source hang cases of
-``test_push_source_queues.py`` and one or more cases of each of the ``delta``,
+``test_push_source_queues.py``, cases of ``test_spawn.py`` and
+``test_wiring_introspection_cache.py`` that start ``spawn_`` or ``dmap_`` worker
+processes, and one or more cases of each of the ``delta``,
 ``perspective``, ``sql`` and ``tornado`` adaptor suites. Cases that join operators
 of different families carry the mark too: one in ``test_upstream_surface_parity.py``
 of the ``data_frame`` adaptor, and in the persistence extension the replay and
@@ -214,7 +216,9 @@ The Python ``GraphConfiguration(trace=...)``, ``run_graph(__trace__=...)``, and
 ``eval_node(__trace__=...)`` forms construct this same C++ observer. ``True``
 uses defaults; a dictionary accepts ``filter``, ``start``, ``eval``, ``stop``,
 ``node``, and ``graph``. ``hgraph.test.EvaluationTrace`` is the bound native
-class, including ``set_print_all_values`` and ``set_use_logger``.
+class, including ``set_print_all_values`` and ``set_use_logger``. With
+``set_print_all_values(True)`` each input that ticked shows its delta, each
+other valid one its value, and an invalid one ``<UnSet>``.
 
 Evaluation profiling
 --------------------
@@ -373,6 +377,14 @@ Each entry names the layer that owns the rule:
   process, which registers the logger in a registry hgraph never reads.
   ``runtime/logger.cpp`` makes the logger itself and calls
   ``spdlog::initialize_logger``; the ratchet holds the factories at zero.
+
+One check in the same file is not a count. Every C++ unit that reaches
+``nanobind/nanobind.h`` must also reach ``nanobind/stl/string.h``
+(``test_every_nanobind_unit_has_the_string_caster``). A unit without it still
+compiles ``nb::cast<std::string>``, with the caster for bound classes, and the
+linker keeps one copy of that cast for the whole module. The compiler's
+inlining decides which copy, so an unoptimised build tree can pass every test
+while the wheel fails at import with ``std::bad_cast``.
 
 The test fails when a count moves in either direction. A rise is a new copy
 of a rule that already has an owner: fix it at the owning layer, or record the

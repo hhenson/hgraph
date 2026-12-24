@@ -305,6 +305,73 @@ namespace hgraph::python_bridge
             result[nb::str{"removed"}] = std::move(removed);
             return result;
         }
+
+        // -- moved positions -------------------------------------------------------------
+        // One body for each shape, whatever the storage: it reads both sides
+        // through their erased views, and each child goes back through its own
+        // operation in ``sampled_move_delta_to_python`` (TS-15, hgraph#2620).
+        [[nodiscard]] nb::set moved_keys(const Range<ValueView> &range)
+        {
+            nb::set result;
+            for (const auto &key : range) { result.add(to_python(key)); }
+            return result;
+        }
+
+        PyNewRef moved_set_delta_to_python(const detail::SampledMove &move)
+        {
+            nb::dict result;
+            result[nb::str{"added"}]   = moved_keys(detail::moved_in(move));
+            result[nb::str{"removed"}] = moved_keys(detail::moved_out(move));
+            return give(std::move(result));
+        }
+
+        PyNewRef moved_dict_delta_to_python(const detail::SampledMove &move)
+        {
+            nb::dict   modified;
+            const auto dict = move.current.as_dict();
+            for (const auto &[key, child] : dict.items())
+            {
+                auto change = sampled_move_delta_to_python(detail::keyed_child_move(move, key, child.borrowed_ref()));
+                if (change.is_valid() && !change.is_none()) { modified[to_python(key)] = std::move(change); }
+            }
+            nb::dict result;
+            result[nb::str{"modified"}] = std::move(modified);
+            result[nb::str{"removed"}]  = moved_keys(detail::withdrawn_keys(move));
+            return give(std::move(result));
+        }
+
+        PyNewRef moved_bundle_delta_to_python(const detail::SampledMove &move)
+        {
+            const auto *schema = move.current.schema();
+            const auto  bundle = move.current.as_bundle();
+            nb::dict    result;
+            for (std::size_t index = 0; index < bundle.size(); ++index)
+            {
+                const char *name = schema->fields()[index].name;
+                if (name == nullptr || *name == '\0') { continue; }
+                auto       child     = bundle.at(index);
+                const bool has_value = child.valid() && child.has_current_value();
+                auto       change    = sampled_move_delta_to_python(detail::indexed_child_move(move, index, std::move(child)));
+                // A field without a value reads None, so the bundle keeps
+                // every field its scalar needs. A window is left out.
+                if (!change.is_valid())
+                {
+                    if (has_value) { continue; }
+                    change = nb::none();
+                }
+                result[nb::str{name}] = std::move(change);
+            }
+            return give(materialize_tsb_python_value(schema, std::move(result)));
+        }
+
+        PyNewRef moved_list_delta_to_python(const detail::SampledMove &move)
+        {
+            const auto list = move.current.as_list();
+            return give(python_list_snapshot(list.size(), move.current.schema()->is_unbounded_tsl(), [&](std::size_t index) {
+                auto change = sampled_move_delta_to_python(detail::indexed_child_move(move, index, list.at(index)));
+                return change.is_valid() ? change : nb::none();
+            }));
+        }
     }  // namespace
 
     nb::object sampled_move_delta_to_python(const detail::SampledMove &move)
@@ -316,63 +383,7 @@ namespace hgraph::python_bridge
             return sampled_child_update_or_absent(data);
         }
         if (!data.has_current_value() && !detail::owes_removals(move)) { return {}; }
-        const auto keys = [](const Range<ValueView> &range) {
-            nb::set result;
-            for (const auto &key : range) { result.add(to_python(key)); }
-            return result;
-        };
-        nb::dict result;
-        switch (data.ops().kind)
-        {
-            case TSTypeKind::TSS:
-                result[nb::str{"added"}]   = keys(detail::moved_in(move));
-                result[nb::str{"removed"}] = keys(detail::moved_out(move));
-                return result;
-            case TSTypeKind::TSD:
-            {
-                nb::dict modified;
-                const auto dict = data.as_dict();
-                for (const auto &[key, child] : dict.items())
-                {
-                    auto change = sampled_move_delta_to_python(detail::keyed_child_move(move, key, child.borrowed_ref()));
-                    if (change.is_valid() && !change.is_none()) { modified[to_python(key)] = std::move(change); }
-                }
-                result[nb::str{"modified"}] = std::move(modified);
-                result[nb::str{"removed"}]  = keys(detail::withdrawn_keys(move));
-                return result;
-            }
-            case TSTypeKind::TSB:
-            {
-                const auto *schema = data.schema();
-                const auto  bundle = data.as_bundle();
-                for (std::size_t index = 0; index < bundle.size(); ++index)
-                {
-                    const char *name = schema->fields()[index].name;
-                    if (name == nullptr || *name == '\0') { continue; }
-                    auto child = bundle.at(index);
-                    const bool has_value = child.valid() && child.has_current_value();
-                    auto change = sampled_move_delta_to_python(detail::indexed_child_move(move, index, std::move(child)));
-                    // A field without a value reads None, so the bundle keeps
-                    // every field its scalar needs. A window is left out.
-                    if (!change.is_valid())
-                    {
-                        if (has_value) { continue; }
-                        change = nb::none();
-                    }
-                    result[nb::str{name}] = std::move(change);
-                }
-                return materialize_tsb_python_value(schema, std::move(result));
-            }
-            case TSTypeKind::TSL:
-            {
-                const auto list = data.as_list();
-                return python_list_snapshot(list.size(), data.schema()->is_unbounded_tsl(), [&](std::size_t index) {
-                    auto change = sampled_move_delta_to_python(detail::indexed_child_move(move, index, list.at(index)));
-                    return change.is_valid() ? change : nb::none();
-                });
-            }
-            default: return sampled_child_update_or_absent(data);
-        }
+        return take(data.ops().moved_delta_to_python_impl(move));
     }
 
     void fill_ts_input_conversions(PythonOps::TSData &section) noexcept
@@ -393,6 +404,10 @@ namespace hgraph::python_bridge
         section.target_link_dict_delta_to_python = &ts_delta_to_python_slot<&target_link_dict_delta_to_python>;
         section.target_link_key_set_to_python = &to_python_slot<&target_link_key_set_to_python>;
         section.target_link_key_set_value_as_delta_to_python = &to_python_slot<&target_link_key_set_value_as_delta_to_python>;
+        section.moved_set_delta_to_python       = &moved_set_delta_to_python;
+        section.moved_dict_delta_to_python      = &moved_dict_delta_to_python;
+        section.moved_bundle_delta_to_python    = &moved_bundle_delta_to_python;
+        section.moved_list_delta_to_python      = &moved_list_delta_to_python;
         section.target_link_set_delta_to_python = &ts_delta_to_python_slot<&target_link_set_delta_to_python>;
     }
 }  // namespace hgraph::python_bridge

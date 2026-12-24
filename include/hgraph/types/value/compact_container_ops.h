@@ -604,9 +604,8 @@ inline std::string map_to_string(const void *, const void *memory)
         template <auto SizeFn, auto ElementAtFn, auto ElementBindingFn>
         ValueView dense_mutable_range_projector(const void *, const void *memory, std::size_t index)
         {
-            return ValueView{ElementBindingFn(nullptr, memory, index),
-                             const_cast<void *>(ElementAtFn(nullptr, memory, index))}
-                .begin_mutation();
+            return writable_element(ValueView{ElementBindingFn(nullptr, memory, index),
+                                              const_cast<void *>(ElementAtFn(nullptr, memory, index))});
         }
 
         template <auto SizeFn, auto ElementAtFn, auto ElementBindingFn>

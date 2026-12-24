@@ -251,6 +251,12 @@ change to one side is made to the other in the same change:
        (``output_ts_pattern_match``). A ``REF`` around a whole requested
        bundle is followed: a bundle pattern cannot produce a reference
      - the same (``ts_output_unifier``); a conflicting earlier binding throws
+   * - A constrained variable (bare, ``TSB`` schema or size, an ``ArrayOf``
+       extent included) binds, or was bound earlier
+     - refused outside its constraints. A schema is compared through its
+       references for an input, and exactly for a requested output that states
+       a ``REF``
+     - the same; it throws "resolved outside its constraints"
    * - A variable nested in a structural requested output
      - binds dereferenced, as an input's does
      - the same (``ts_output_unifier`` falls back to ``ts_unifier``)
