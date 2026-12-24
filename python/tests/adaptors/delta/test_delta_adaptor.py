@@ -277,13 +277,13 @@ _END_RUN = {
 
 
 def _publish_two_rows(tmp_path, register, max_rows=100, ending="stop",
-                      cleanup_on_error=True, wire=None):
+                      cleanup_on_error=True, wire=None, keys=(1, 2)):
     """Publish two rows, then end the run in the cycle after them."""
     end_run = _END_RUN[ending]
 
     @hg.push_queue(hg.TSD[int, hg.TS[_Row]])
     def rows(sender):
-        sender({1: _Row("a", 1), 2: _Row("b", 2)})
+        sender({key: _Row(str(key), key) for key in keys})
 
     @hg.sink_node
     def end(tsd: hg.TSD[int, hg.TS[_Row]], engine: hg.EvaluationEngineApi = None,
@@ -384,6 +384,61 @@ def test_tsd_delta_publisher_never_writes_past_another_writer(
     assert caplog.text.count("2 unwritten rows dropped at stop") == 1
 
 
+@hg.graph
+def _publish_waiting(tsd: hg.TSD[int, hg.TS[_Row]]) -> hg.TSB[
+        hg.stream.Stream[hg.stream.Data[datetime]]]:
+    return publish_tsd_to_delta_table("history", tsd, max_rows=100)
+
+
+# A list composes the graph inline, a dictionary as a child graph of its own.
+_NESTED = {
+    "list": lambda source: hg.null_sink(
+        hg.map_(_publish_waiting, hg.TSL.from_ts(source))),
+    "dict": lambda source: hg.null_sink(
+        hg.map_(_publish_waiting, hg.TSD.from_ts(only=source))),
+}
+
+
+def _written_keys(path):
+    from deltalake import DeltaTable
+
+    if not (path / "history").exists():
+        return []
+    return sorted(DeltaTable(str(path / "history")).to_pyarrow_table()["key"].to_pylist())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ending", _END_RUN)
+@pytest.mark.parametrize("registered", [
+    (False, False), (False, True), (True, False), (True, True)],
+    ids=["none", "second", "first", "both"])
+@pytest.mark.parametrize("same_path", [True, False], ids=["same", "other"])
+@pytest.mark.parametrize("second", _NESTED)
+@pytest.mark.parametrize("first", _NESTED)
+def test_two_runs_never_share_the_waiting_rows(
+        tmp_path, first, second, same_path, registered, ending):
+    """``registered`` runs have a writer of their own; the others the stock one."""
+    paths = tmp_path / "a", tmp_path / ("a" if same_path else "b")
+    expected = {path: [] for path in paths}
+    captured = []
+    with hg.GlobalContext(hg.GlobalState()):
+        for path, shape, has_writer, keys in zip(
+                paths, (first, second), registered, ((1, 2), (3, 4))):
+            path.mkdir(exist_ok=True)
+
+            def register():
+                hg.register_adaptor(None, delta_write_adaptor_raw_impl)
+                if has_writer:
+                    hg.register_adaptor(f"{path}/", _capture_writer(captured))
+
+            _publish_two_rows(
+                path, register, ending=ending, wire=_NESTED[shape], keys=keys)
+            if not has_writer:
+                expected[path].extend(keys)
+            assert {path: _written_keys(path) for path in paths} == expected
+    assert captured == []
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
 def test_tsd_delta_publisher_uses_only_the_writer_of_its_own_run(
@@ -393,21 +448,9 @@ def test_tsd_delta_publisher_uses_only_the_writer_of_its_own_run(
     from deltalake import DeltaTable
     from hgraph.notebook import session
 
-    @hg.graph
-    def publish(tsd: hg.TSD[int, hg.TS[_Row]]) -> hg.TSB[
-            hg.stream.Stream[hg.stream.Data[datetime]]]:
-        return publish_tsd_to_delta_table("history", tsd, max_rows=100)
-
-    def over_list(source):
-        hg.null_sink(hg.map_(publish, hg.TSL.from_ts(source)))
-
-    def over_dict(source):
-        hg.null_sink(hg.map_(
-            publish, hg.TSD.from_ts(only=source)))
-
     writers = {"stock": delta_write_adaptor_raw_impl, "capture": _capture_writer([])}
-    runs = [("stock", None), ("capture", None), ("stock", over_list),
-            ("capture", over_dict), ("stock", over_dict)]
+    runs = [("stock", None), ("capture", None), ("stock", _NESTED["list"]),
+            ("capture", _NESTED["dict"]), ("stock", _NESTED["dict"])]
     versions = []
     # An open session leaves its wiring below that of every later run.
     with hg.GlobalContext(hg.GlobalState()), (
@@ -418,34 +461,6 @@ def test_tsd_delta_publisher_uses_only_the_writer_of_its_own_run(
             versions.append(DeltaTable(str(tmp_path / "history")).version())
 
     assert versions == [0, 0, 1, 1, 2]
-
-
-@pytest.mark.integration
-def test_tsd_delta_publisher_uses_only_the_path_of_its_own_run(tmp_path):
-    """A nested graph composed for one run must not bring its path to another."""
-    @hg.graph
-    def publish(tsd: hg.TSD[int, hg.TS[_Row]]) -> hg.TSB[
-            hg.stream.Stream[hg.stream.Data[datetime]]]:
-        return publish_tsd_to_delta_table("history", tsd, max_rows=100)
-
-    first, second = tmp_path / "first", tmp_path / "second"
-    wires = {
-        first: lambda source: hg.null_sink(hg.map_(publish, hg.TSL.from_ts(source))),
-        second: lambda source: hg.null_sink(
-            hg.map_(publish, hg.TSD.from_ts(only=source))),
-    }
-    with hg.GlobalContext(hg.GlobalState()):
-        for path, wire in wires.items():
-            path.mkdir()
-
-            def register():
-                hg.register_adaptor(None, delta_write_adaptor_raw_impl)
-                hg.register_adaptor(f"{path}/", _capture_writer([]))
-
-            _publish_two_rows(path, register, wire=wire)
-
-    assert list(first.iterdir()) == []
-    assert list(second.iterdir()) == []
 
 
 def _expected_tsd_batch(rows, as_of):

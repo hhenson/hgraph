@@ -606,22 +606,14 @@ namespace
      * Identity of the top-level wiring that is being composed, or 0.
      *
      * An output probe compiles under a wiring of its own, so its parent does
-     * not name the run. The package's wiring stack does: the innermost entry
-     * that owns its wiring is the run, below it are an outer run or an open
-     * notebook session, above it the borrowed wirings of nested graphs.
+     * not name the run. The package's wiring stack does.
      */
     [[nodiscard]] std::uint64_t py_top_level_wiring_identity()
     {
         nb::gil_scoped_acquire gil;
-        const nb::list stack = nb::cast<nb::list>(
-            nb::module_::import_("hgraph._wiring._core").attr("_wiring_stack"));
-        for (std::size_t index = nb::len(stack); index > 0; --index)
-        {
-            const nb::object entry = nb::borrow<nb::object>(stack[index - 1]);
-            const auto &wiring = nb::cast<const PyWiring &>(entry);
-            if (wiring.owned != nullptr) { return wiring.owned->identity(); }
-        }
-        return 0;
+        const nb::object wiring =
+            nb::module_::import_("hgraph._wiring._core").attr("_top_level_wiring")();
+        return wiring.is_none() ? 0 : nb::cast<const PyWiring &>(wiring).raw->identity();
     }
 
     [[nodiscard]] bool py_graph_fn_cache_matches(
@@ -1501,6 +1493,9 @@ namespace hgraph::python_bridge
         .def("identity", [](const PyWiring &wiring) {
             return wiring.raw->identity();
         }, "Return the stable identity of the underlying C++ Wiring.")
+        .def_prop_ro("_is_top_level", [](const PyWiring &wiring) {
+            return wiring.owned != nullptr;
+        }, "Whether this is the wiring of a run, not that of a nested graph.")
         .def_prop_ro("is_realtime", [](const PyWiring &wiring) {
             return wiring.raw->is_realtime();
         }, "Whether this context is wiring a real-time graph.")

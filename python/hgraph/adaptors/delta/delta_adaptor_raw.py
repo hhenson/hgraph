@@ -2,6 +2,7 @@ import logging
 from concurrent.futures import Executor
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import partial
 from threading import Lock
 from weakref import WeakValueDictionary
 
@@ -12,6 +13,7 @@ from hgraph import (
     generator, graph, map_, push_queue, schedule, service_adaptor,
     service_adaptor_impl, sink_node,
 )
+from hgraph._wiring._core import _top_level_wiring
 from hgraph.adaptors._async import KeyedAsyncState
 from hgraph.adaptors.executor import adaptor_executor
 from hgraph.stream import Data, Stream, StreamStatus
@@ -79,6 +81,11 @@ def _credentials(credentials, path):
     return result.pop("path", path), result
 
 
+def _located(path):
+    """The location that deltalake opens for ``path``."""
+    return path.split("://")[1] if path.startswith("efs://") else path
+
+
 def _storage_options(path):
     if path.startswith("s3://"):
         boto3 = _require_boto3()
@@ -89,7 +96,7 @@ def _storage_options(path):
             "aws_session_token": credentials.token,
         }
     if path.startswith("efs://"):
-        return {"path": path.split("://")[1]}
+        return {"path": _located(path)}
     return {}
 
 
@@ -136,41 +143,33 @@ def _write_frame(credentials, table_path, mode, schema_mode, keys, partition, da
             predicate=predicate)
 
 
-class _StopWriter:
-    """The write that the stock writer offers for rows still waiting at stop."""
+class _WaitingBatchDestination:
+    """Where the stock writer of one run writes the rows of one table.
 
-    def __init__(self, path):
-        self.path = path
-
-    def write(self, table, mode, schema_mode, keys, partition, data):
-        path = _base_path(self.path)
-        base, options = _credentials(_storage_options(path), path)
-        _write_frame(
-            options, base + table, mode, schema_mode, keys, partition, data)
-
-
-@sink_node
-def _offer_stop_writer(options: TS[object], writer: object):
-    """Hold ``writer`` in the graph of the run that its path is bound in."""
-
-
-def _find_stop_writer(node, path):
-    """The stock writer bound to ``path`` in the run of ``node``, or ``None``.
-
-    Read from the running graph, not from state kept while wiring: an open
-    notebook session and a cached nested graph both outlive a run, and would
-    give one run the writer of another.
+    A publisher that holds rows takes this when it queues the first of them,
+    and writes those that still wait at stop to it. The table is resolved
+    here, once. Only the credentials are read at the write: they expire.
     """
-    graph = node.graph
-    while (parent := graph.parent_node) is not None:
-        graph = parent.graph
-    for candidate in graph.nodes:
-        # A label is the wiring path of the node; its last part is its name.
-        if candidate.label.rpartition(".")[2] == _offer_stop_writer.__name__:
-            for scalar in candidate.scalars["scalars"]:
-                if isinstance(scalar, _StopWriter) and scalar.path == path:
-                    return scalar
-    return None
+
+    def __init__(self, path, table):
+        self._path = path
+        self.table_path = _located(path) + table
+
+    def write(self, mode, schema_mode, keys, partition, data):
+        _, options = _credentials(_storage_options(self._path), self._path)
+        _write_frame(
+            options, self.table_path, mode, schema_mode, keys, partition, data)
+
+
+def _stock_writers():
+    """The stock writers of the run being wired, by the path each is bound to.
+
+    An entry gives the ``_WaitingBatchDestination`` of a table. A path bound to
+    another writer has none. The wiring of the run owns the mapping, so a run
+    cannot see the writers of another.
+    """
+    return _top_level_wiring()._acquire_extension_state(
+        "hgraph.adaptors.delta.stock_writers", dict)
 
 
 def _submit(executor, state, operation, *args):
@@ -343,10 +342,8 @@ def delta_write_adaptor_raw_impl(
     keys: TSD[int, TS[tuple[str, ...]]],
     partition: TSD[int, TS[tuple[str, ...]]],
 ) -> TSD[int, _TIME_STREAM]:
-    stop_writer = _StopWriter(path)
-    path = _base_path(path)
-    credentials = delta_storage_options(path)
-    _offer_stop_writer(credentials, stop_writer)
+    bound_path, path = path, _base_path(path)
+    _stock_writers()[bound_path] = partial(_WaitingBatchDestination, path)
     sender_ref = {}
 
     @push_queue(TSD[int, _TIME_STREAM])
@@ -386,7 +383,7 @@ def delta_write_adaptor_raw_impl(
     map_(
         send_query, __key_arg__="request_id", table=table, mode=write_mode,
         keys=keys, partition=partition, data=data,
-        credentials=credentials, executor=adaptor_executor(),
+        credentials=delta_storage_options(path), executor=adaptor_executor(),
         schema_mode=schema_mode)
     return delta_to_graph()
 
