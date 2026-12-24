@@ -523,8 +523,10 @@ The following deliberate restrictions replace advanced Python-first code:
 - Delta scheduled maintenance is omitted. TSD history publication holds the
   native per-cycle table deltas until ``max_rows`` or ``flush_period``. Rows
   still held when the graph stops are written then by
-  ``publish_tsd_to_delta_table``; ``tsd_to_frame_batched`` cannot tick at stop
-  and logs how many it dropped.
+  ``publish_tsd_to_delta_table``, through ``delta_write_adaptor_raw_impl`` when
+  that is the writer bound to the path. Another writer gets no batch at stop:
+  the publisher logs how many rows it dropped and never writes past the writer.
+  ``tsd_to_frame_batched`` cannot tick at stop and logs the same.
 - Perspective read-only and editable tables, typed edit feedback, empty-row
   creation, multi-client reduction, and the Perspective websocket endpoint
   work. Perspective 2.10's legacy manager API is intentionally not restored;

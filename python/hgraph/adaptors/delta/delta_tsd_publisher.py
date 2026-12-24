@@ -16,8 +16,8 @@ from hgraph.adaptors.data_catalogue import DataEnvironment
 from hgraph.stream import StreamStatus
 
 from .delta_adaptor_raw import (
-    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, _base_path, _credentials,
-    _storage_options, _write_frame, delta_write_adaptor_raw,
+    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, _stop_writers,
+    delta_write_adaptor_raw,
 )
 
 __all__ = ("publish_tsd_to_delta_table", "tsd_to_frame_batched")
@@ -110,13 +110,14 @@ def _batch_table_stop(
     table_name: str, schema_names: tuple[str, ...], write_at_stop: object = None,
     _state: STATE = None,
 ):
-    # The node cannot tick while it stops, so the publisher writes directly.
+    # The node cannot tick while it stops, so the rows cannot reach the writer
+    # as a batch does. write_at_stop is False when the writer takes none then.
     if not _state.table:
         return
     if write_at_stop is not None:
         try:
-            write_at_stop(_rows_to_frame(_state.table, schema_names))
-            return
+            if write_at_stop(_rows_to_frame(_state.table, schema_names)):
+                return
         except Exception:
             logger.exception("Delta table write error for %s at stop", table_name)
     logger.error(
@@ -202,12 +203,19 @@ def publish_tsd_to_delta_table(
         "table_history_path").environment_path
     target = table_name.replace(" ", "_")
 
+    # The writer is wired after its clients, so it is looked up at stop.
+    stop_writers = _stop_writers()
+
     def write_at_stop(data):
-        base = _base_path(cache_location)
-        base, options = _credentials(_storage_options(base), base)
-        _write_frame(
-            options, base + target, DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE,
-            (), ("__date__",), data)
+        write = stop_writers.get(cache_location)
+        if write is None:
+            logger.error(
+                "The Delta writer registered for %s does not write at stop",
+                cache_location)
+            return False
+        write(target, DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE,
+              (), ("__date__",), data)
+        return True
 
     frame, frame_schema = _tsd_to_frame_batched(
         tsd, max_rows=max_rows, flush_period=flush_period,

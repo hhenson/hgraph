@@ -22,6 +22,7 @@ from hgraph.adaptors.data_catalogue import DataEnvironment, DataEnvironmentEntry
 from hgraph.adaptors.delta.delta_adaptor_raw import (
     delta_table_maintenance,
     delta_write_adaptor_raw,
+    delta_write_adaptor_raw_impl,
 )
 from hgraph.adaptors.delta.delta_tsd_publisher import tsd_to_frame_batched
 from hgraph.stream import StreamStatus
@@ -268,10 +269,7 @@ def test_tsd_delta_publisher_uses_the_native_table_codec(tmp_path):
     ]
 
 
-@pytest.mark.integration
-def test_tsd_delta_publisher_writes_the_waiting_rows_at_stop(tmp_path):
-    from deltalake import DeltaTable
-
+def _publish_two_rows_and_stop(tmp_path, register, max_rows=100):
     @hg.push_queue(hg.TSD[int, hg.TS[_Row]])
     def rows(sender):
         sender({1: _Row("a", 1), 2: _Row("b", 2)})
@@ -282,22 +280,77 @@ def test_tsd_delta_publisher_writes_the_waiting_rows_at_stop(tmp_path):
 
     @hg.graph
     def app():
-        hg.register_adaptor(f"{tmp_path}/", __import__(
-            "hgraph.adaptors.delta.delta_adaptor_raw", fromlist=["delta_write_adaptor_raw_impl"]
-        ).delta_write_adaptor_raw_impl)
+        register()
         source = rows()
-        publish_tsd_to_delta_table("history", source, max_rows=100)
+        publish_tsd_to_delta_table("history", source, max_rows=max_rows)
         stop(source)
 
+    environment = DataEnvironment()
+    environment.add_entry(DataEnvironmentEntry(
+        "table_history_path", f"{tmp_path}/"))
+    with environment:
+        hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME, end_time=_end_time())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("default", [False, True], ids=["path", "default"])
+def test_tsd_delta_publisher_writes_the_waiting_rows_at_stop(tmp_path, default):
+    from deltalake import DeltaTable
+
     with hg.GlobalContext(hg.GlobalState()):
-        environment = DataEnvironment()
-        environment.add_entry(DataEnvironmentEntry(
-            "table_history_path", f"{tmp_path}/"))
-        with environment:
-            hg.run_graph(app, run_mode=hg.EvaluationMode.REAL_TIME, end_time=_end_time())
+        _publish_two_rows_and_stop(tmp_path, lambda: hg.register_adaptor(
+            None if default else f"{tmp_path}/", delta_write_adaptor_raw_impl))
 
     frame = DeltaTable(str(tmp_path / "history")).to_pyarrow_table()
     assert sorted(frame["key"].to_pylist()) == [1, 2]
+
+
+@pytest.mark.integration
+def test_tsd_delta_publisher_leaves_the_table_to_another_writer_at_stop(
+        tmp_path, caplog):
+    from deltalake import DeltaTable
+
+    response_type = hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]]
+    captured = []
+
+    @hg.compute_node
+    def capture(data: hg.TS[hg.Frame]) -> response_type:
+        captured.extend(data.value["key"].to_pylist())
+        return {"status": StreamStatus.OK, "status_msg": ""}
+
+    @hg.service_adaptor_impl(interfaces=delta_write_adaptor_raw)
+    def capture_impl(
+        path: str, table: hg.TSD[int, hg.TS[str]],
+        data: hg.TSD[int, hg.TS[hg.Frame]],
+        write_mode: hg.TSD[int, hg.TS[DeltaWriteMode]],
+        schema_mode: hg.TSD[int, hg.TS[DeltaSchemaMode]],
+        keys: hg.TSD[int, hg.TS[tuple[str, ...]]],
+        partition: hg.TSD[int, hg.TS[tuple[str, ...]]],
+    ) -> hg.TSD[int, response_type]:
+        return hg.map_(capture, data=data)
+
+    def register_capture():
+        # The stock writer serves the paths with no writer of their own.
+        hg.register_adaptor(None, delta_write_adaptor_raw_impl)
+        hg.register_adaptor(f"{tmp_path}/", capture_impl)
+
+    history = tmp_path / "history"
+    with hg.GlobalContext(hg.GlobalState()):
+        _publish_two_rows_and_stop(tmp_path, register_capture, max_rows=1)
+        assert sorted(captured) == [1, 2]
+        assert not history.exists()
+
+        _publish_two_rows_and_stop(tmp_path, register_capture)
+        assert sorted(captured) == [1, 2]
+        assert not history.exists()
+        assert "2 unwritten rows dropped at stop" in caplog.text
+
+        # An earlier run with the stock writer does not lend it to a later one.
+        _publish_two_rows_and_stop(tmp_path, lambda: hg.register_adaptor(
+            f"{tmp_path}/", delta_write_adaptor_raw_impl))
+        assert DeltaTable(str(history)).version() == 0
+        _publish_two_rows_and_stop(tmp_path, register_capture)
+        assert DeltaTable(str(history)).version() == 0
 
 
 def _expected_tsd_batch(rows, as_of):

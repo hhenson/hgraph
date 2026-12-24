@@ -12,6 +12,7 @@ from hgraph import (
     generator, graph, map_, push_queue, schedule, service_adaptor,
     service_adaptor_impl, sink_node,
 )
+from hgraph._wiring import _wiring_stack
 from hgraph.adaptors._async import KeyedAsyncState
 from hgraph.adaptors.executor import adaptor_executor
 from hgraph.stream import Data, Stream, StreamStatus
@@ -134,6 +135,17 @@ def _write_frame(credentials, table_path, mode, schema_mode, keys, partition, da
             schema_mode=schema_mode.value,
             partition_by=list(partition) if partition else None,
             predicate=predicate)
+
+
+def _stop_writers():
+    """The writes that stock writers offer for rows still waiting at stop.
+
+    Maps the path a writer is bound to in the graph being wired to its write.
+    A path bound to another writer has no entry. The wiring owns the mapping,
+    so a writer never serves a graph it is not bound in.
+    """
+    return _wiring_stack[0]._acquire_extension_state(
+        "hgraph.adaptors.delta.stop_writers", dict)
 
 
 def _submit(executor, state, operation, *args):
@@ -306,8 +318,15 @@ def delta_write_adaptor_raw_impl(
     keys: TSD[int, TS[tuple[str, ...]]],
     partition: TSD[int, TS[tuple[str, ...]]],
 ) -> TSD[int, _TIME_STREAM]:
-    path = _base_path(path)
+    bound_path, path = path, _base_path(path)
     sender_ref = {}
+
+    def write_at_stop(table, mode, schema_mode, keys, partition, data):
+        base, options = _credentials(_storage_options(path), path)
+        _write_frame(
+            options, base + table, mode, schema_mode, keys, partition, data)
+
+    _stop_writers()[bound_path] = write_at_stop
 
     @push_queue(TSD[int, _TIME_STREAM])
     def delta_to_graph(sender):
