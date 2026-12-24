@@ -1971,7 +1971,8 @@ namespace hgraph::python_bridge
            std::optional<std::size_t> positional_params, nb::object kwargs_pattern,
            nb::list callable_params, nb::object callable_adapter,
            bool compose_resolves_output, const std::string &label_name) {
-            OperatorImpl impl;
+            OperatorImpl   impl;
+            ReleasedReader defaults;
             impl.name       = name;
             impl.source     = OperatorImpl::Source::Python;
             impl.variadic   = variadic;
@@ -2039,7 +2040,7 @@ namespace hgraph::python_bridge
                     // convert by inference.
                     nb::handle default_value = entry[2];
                     if (default_value.is_none()) { pp.default_value = Value{}; }
-                    else { pp.default_value = py_to_value(default_value); }
+                    else { pp.default_value = defaults.read(default_value); }
                 }
                 impl.params.push_back(std::move(pp));
             }
@@ -2156,10 +2157,14 @@ namespace hgraph::python_bridge
             const bool has_declared_output = impl.has_output;
             const TypePattern declared_output = impl.output;
             impl.wire = [wire_fn, compose_resolves_output, has_declared_output,
-                         declared_output](Wiring &w, const ResolutionMap &map, std::span<const WiringArg> args,
+                         declared_output, released_defaults = defaults.finish()](Wiring &w, const ResolutionMap &map, std::span<const WiringArg> args,
                                   std::span<const std::pair<std::string, WiringPortRef>> kwargs)
                 -> OperatorWireResult {
                 nb::gil_scoped_acquire gil;
+                // The defaults were read when the overload was registered.
+                static const manifest::ReleasedForms none;
+                const bool defaulted = std::any_of(args.begin(), args.end(), [](const WiringArg &arg) { return arg.from_default; });
+                const manifest::ReleasedFormsScope released_scope{defaulted ? released_defaults : none};
                 nb::list               py_args;
                 for (const WiringArg &arg : args)
                 {

@@ -272,7 +272,8 @@ public:
             // 0.9.41 cut the seconds off below the microsecond, and a
             // checkpoint of it signs the constant it read that way.
             const std::chrono::microseconds truncated{static_cast<std::int64_t>(seconds * 1e6)};
-            if (*rounded != truncated && hgraph::python_bridge::read_as_released())
+            if (*rounded != truncated &&
+                hgraph::python_bridge::read_duration_as_released(rounded->count(), truncated.count()))
                 rounded = truncated;
             value = type(ch::duration_cast<duration_t>(*rounded));
             return true;

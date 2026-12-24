@@ -10,6 +10,7 @@ hgraph-persistence of the release and run this file with a path, and with the
 names of the cases for only some of them: it writes their images there.
 """
 import base64
+import dataclasses
 import json
 import sys
 from datetime import timedelta
@@ -20,6 +21,10 @@ import hgraph as hg
 import hgraph_persistence as persistence
 import pytest
 from hgraph.nodes import keys_where_true, pass_through_node, where_true
+
+# A worker process gets this path too, and imports the module by its name.
+sys.path.append(str(Path(__file__).parent))
+from released_checkpoint_children import WorkerConfig, lasting_child  # noqa: E402
 
 IMAGES = Path(__file__).with_name("released_checkpoints_0_9_41.json")
 VERSION_1_IMAGES = Path(__file__).with_name("released_checkpoints_0_8_27.json")
@@ -361,6 +366,97 @@ def lasting(value):
 def lasting_by_key(value):
     return lambda x: hg.map_(lambda v: hg.sample(v, hg.const(value, DURATION)), x)
 
+
+
+class Beside(hg.TimeSeriesSchema):
+    __module__ = MODULE
+
+    m: hg.TS[int]
+    d: hg.TSD[str, INT]
+
+
+BESIDE, KEYED_LIST = hg.TSB[Beside], hg.TSL[hg.TSD[str, INT], hg.Size[2]]
+
+
+@dataclasses.dataclass(frozen=True)
+class Config(hg.CompoundScalar):
+    __module__ = MODULE
+
+    period: timedelta
+    n: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class Outer(hg.CompoundScalar):
+    __module__ = MODULE
+
+    config: Config
+
+
+def period(ts: INT, config: Config) -> DURATION:
+    return config.period
+
+
+def default_period(ts: INT, config: Config = Config(1.001)) -> DURATION:
+    return config.period
+
+
+def outer_period(ts: INT, outer: Outer) -> DURATION:
+    return outer.config.period
+
+
+def periods(ts: INT, configs: tuple[Config, ...]) -> DURATION:
+    return sum((config.period for config in configs), timedelta())
+
+
+def any_period(ts: INT, configs: object) -> DURATION:
+    return configs[0].period
+
+
+def duration(ts: INT, period: timedelta) -> DURATION:
+    return period
+
+
+period, default_period, outer_period, periods, any_period, duration = map(
+    _node, (period, default_period, outer_period, periods, any_period, duration))
+
+
+@hg.graph
+def period_in_graph(ts: INT, config: Config) -> DURATION:
+    return period(ts, config)
+
+
+@hg.operator
+def configured(ts: INT, config: Config = Config(1.001)) -> DURATION: ...
+
+
+@hg.graph(overloads=configured)
+def configured_in_graph(ts: INT, config: Config = Config(1.001)) -> DURATION:
+    # The code of the graph takes the duration out of the scalar.
+    return period(ts, config) + duration(ts, config.period)
+
+
+def beside(value):
+    return lambda x: x + hg.const(value, BESIDE)["m"]
+
+
+def beside_element(value):
+    return lambda x: x + hg.len_(hg.const(value, KEYED_LIST)[1])
+
+
+def constant_config(value):
+    """A constant whose type is that of its value."""
+    return lambda x: hg.sample(x, hg.const(value).period)
+
+
+def mapped(value):
+    return lambda x: hg.map_(lambda v: period(v, value), x)
+
+
+def distributed(child, *args, in_process):
+    return lambda x: hg.dmap_(child, x, *args, __workers__=1, in_process=in_process)
+
+
 # name: input shape, output shape, what the component holds
 CASES = {
     f"{name}-{shape_name}": (shape, shape, op)
@@ -441,6 +537,26 @@ CASES = {
     # Two constants of 0.9.41 that are one value now.
     "const-two-durations": (
         INT, DURATION, lambda x: hg.sample(x, hg.const(1.9e-6, DURATION)) + hg.const(timedelta(microseconds=2), DURATION)),
+    # A key with nothing but None under it, beside a position that ticks.
+    "const-quiet-key-beside-field": (INT, INT, beside({"m": 1, "d": {"k": None}})),
+    "const-quiet-key-beside-element": (INT, INT, beside_element([{"k": None}, {"k": 1}])),
+    # Float seconds inside a scalar that has no declared target, and in the
+    # scalars of other nodes than const.
+    "const-config": (INT, DURATION, constant_config(Config(1.001))),
+    "node-duration": (INT, DURATION, lambda x: duration(x, 1.9e-6)),
+    "node-config": (INT, DURATION, lambda x: period(x, Config(1.001))),
+    "node-config-by-name": (INT, DURATION, lambda x: period(ts=x, config=Config(1.001))),
+    "node-config-default": (INT, DURATION, lambda x: default_period(x)),
+    "node-config-nested": (INT, DURATION, lambda x: outer_period(x, Outer(Config(1.001)))),
+    "node-config-tuple": (INT, DURATION, lambda x: periods(x, (Config(1.001), Config(1.5)))),
+    "node-config-object": (INT, DURATION, lambda x: any_period(x, [Config(1.001)])),
+    "graph-config": (INT, DURATION, lambda x: period_in_graph(x, Config(1.001))),
+    "overload-config": (INT, DURATION, lambda x: configured(x, Config(1.001))),
+    "overload-config-default": (INT, DURATION, lambda x: configured(x)),
+    "mapped-config": (DICT, DURATIONS, mapped(Config(1.001))),
+    "map-argument-config": (DICT, DURATIONS, lambda x: hg.map_(period, x, Config(1.001))),
+    "dmap-config": (DICT, DURATIONS, distributed(period_in_graph, Config(1.001), in_process=True)),
+    "dmap-process-config": (DICT, DURATIONS, distributed(lasting_child, WorkerConfig(1.001), in_process=False)),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),
@@ -456,6 +572,7 @@ RESUMED = {
     "const-negative-duration": [-US, -US],
     "const-duration-by-key": [{1: hg.REMOVE, 4: 2 * US}, {5: 2 * US}],
     "const-two-durations": [3 * US, 3 * US],
+    "const-config": [timedelta(microseconds=1_000_999)] * 2,
 }
 
 
@@ -547,6 +664,19 @@ def test_a_released_name_stands_for_a_specialization_with_the_same_fields(tmp_pa
     ("const-quiet-key", keyed({"b": {"b": None}, "c": {"d": 1}})),
     ("const-quiet-key", keyed({"a": {"b": 1}, "c": {"d": 1}})),
     ("const-quiet-element", listed_pairs({0: {"a": 2}, 1: {"b": None}})),
+    ("const-quiet-key-beside-field", beside({"m": 2, "d": {"k": None}})),
+    ("const-quiet-key-beside-field", beside({"m": 1, "d": {"k": 1}})),
+    ("const-quiet-key-beside-element", beside_element([{"k": None}, {"k": 2}])),
+    ("const-quiet-key-beside-element", beside_element([{"j": None}, {"k": 1}])),
+    ("const-config", constant_config(Config(1.009))),
+    ("const-config", constant_config(Config(1.001, 1))),
+    ("node-duration", lambda x: duration(x, 2.9e-6)),
+    ("node-config", lambda x: period(x, Config(1.009))),
+    ("node-config", lambda x: period(x, Config(timedelta(seconds=1.001)))),
+    ("overload-config", lambda x: configured(x, Config(1.009))),
+    ("mapped-config", mapped(Config(1.009))),
+    ("dmap-config", distributed(period_in_graph, Config(1.009), in_process=True)),
+    ("dmap-process-config", distributed(lasting_child, WorkerConfig(1.009), in_process=False)),
 ])
 def test_a_changed_constant_is_refused(tmp_path, monkeypatch, name, op):
     """hgraph#2650: 0.9.41 is read as it was, and no further."""
@@ -563,6 +693,10 @@ def test_a_changed_constant_is_refused(tmp_path, monkeypatch, name, op):
     ("const-quiet-field", held({"m": 1, "n": {}})),
     ("const-quiet-key", keyed({"a": {}, "c": {"d": 1}})),
     ("const-duration-alone", lambda x: hg.const(US, DURATION)),
+    ("const-quiet-key-beside-field", beside({"m": 1, "d": {}})),
+    ("const-config", constant_config(Config(timedelta(microseconds=1_000_999)))),
+    ("node-config", lambda x: period(x, Config(timedelta(microseconds=1_000_999)))),
+    ("mapped-config", mapped(Config(timedelta(microseconds=1_000_999)))),
 ])
 def test_a_present_image_tells_apart_what_0_9_41_did_not(tmp_path, monkeypatch, name, op):
     """hgraph#2650: 0.9.41 read both constants as one, and they are two values now."""

@@ -47,6 +47,12 @@ namespace hgraph::python_bridge
         return g_released_reading->released_;
     }
 
+    bool read_duration_as_released(std::int64_t present, std::int64_t released)
+    {
+        if (g_released_reading != nullptr) { g_released_reading->durations_.emplace_back(present, released); }
+        return read_as_released();
+    }
+
     nb::object take(PyNewRef result)
     {
         if (result.ptr == nullptr)

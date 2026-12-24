@@ -93,6 +93,12 @@ namespace hgraph::manifest
         /** Field tag (ascending canonical order is the writer's contract). */
         void tag(std::uint32_t field_tag) { varint(field_tag); }
 
+        /** Bytes that are canonical already, as they are. */
+        void append(std::span<const std::byte> encoded)
+        {
+            buffer_.insert(buffer_.end(), encoded.begin(), encoded.end());
+        }
+
         /** Embed a fully built nested scope, length-delimited. */
         void scope(const CanonicalWriter &child) { bytes_field(child.bytes()); }
 

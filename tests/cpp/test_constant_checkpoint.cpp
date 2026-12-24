@@ -4,6 +4,7 @@
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/manifest/canonical.h>
+#include <hgraph/manifest/released_forms.h>
 #include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/runtime/node_checkpoint.h>
 #include <catch2/catch_test_macros.hpp>
@@ -25,7 +26,9 @@ template<Int V> struct ConstantComponent {
 // The constant V, which 0.9.41 read as Released.
 template<Int V, Int Released> struct RereadBody {
     static Port<TS<Int>> compose(Wiring &w) {
-        w.pending_released_value(Value{Released});
+        manifest::ReleasedForms forms;
+        forms.add(Value{V}.view(), Value{Released}.view());
+        const manifest::ReleasedFormsScope released{forms};
         return wire<stdlib::const_>(w, Int{V}).template as<TS<Int>>();
     }
 };
@@ -124,6 +127,52 @@ TEST_CASE("a constant that 0.9.41 read another way loads its image, and a new im
     saved = released;
     resume(std::type_identity<RereadComponent<3, 3>>{}, 1);
     CHECK(saved->graph_signature == released->graph_signature);
+}
+
+TEST_CASE("a released form is signed at any depth of a scalar, and only by a node of a component", "[checkpoint][constant]") {
+    const auto signed_value = [](const Value &value) {
+        manifest::CanonicalWriter writer;
+        manifest::encode_manifest_scalar(writer, value.view());
+        return writer.bytes();
+    };
+    const auto settings = [](Int a, Int b) {
+        BundleBuilder builder{ValuePlanFactory::instance().type_for(scalar_descriptor<Settings>::value_meta())};
+        builder.set("a", Value{a});
+        builder.set("b", Value{b});
+        return builder.build();
+    };
+    manifest::ReleasedForms outer, inner;
+    outer.add(Value{Int{4}}.view(), Value{Int{3}}.view());
+    outer.add(Value{Int{6}}.view(), Value{Int{5}}.view());
+    inner.add(Value{Int{6}}.view(), Value{Int{7}}.view());
+    // What was recorded first is kept.
+    inner.add(Value{Int{6}}.view(), Value{Int{8}}.view());
+
+    const manifest::ReleasedForms      none;
+    const manifest::ReleasedFormsScope outer_scope{outer};
+    const manifest::ReleasedFormsScope inner_scope{inner};
+    const manifest::ReleasedFormsScope none_scope{none};
+    CHECK(manifest::active_released_forms() == &inner_scope);
+    const auto present = signed_value(settings(4, 6));
+    {
+        const manifest::ReleasedSigningScope signing;
+        CHECK(signed_value(settings(4, 6)) != present);
+        const auto released = signed_value(settings(4, 6));
+        const auto other = signed_value(settings(1, 6));
+        // Neither 3, 7 nor 1 has a form of its own, so these sign as they are.
+        CHECK(released == signed_value(settings(3, 7)));
+        CHECK(other == signed_value(settings(1, 7)));
+    }
+    CHECK(signed_value(settings(4, 6)) == present);
+    CHECK(signed_value(settings(3, 7)) != present);
+
+    // A whole scalar that has a form is not looked into.
+    manifest::ReleasedForms whole;
+    const Value kept = settings(4, 6);
+    whole.add(kept.view(), kept.view());
+    const manifest::ReleasedFormsScope   whole_scope{whole};
+    const manifest::ReleasedSigningScope signing;
+    CHECK(signed_value(settings(4, 6)) == present);
 }
 
 TEST_CASE("component constant with an unset field restores and validates which field is unset", "[checkpoint][constant]") {

@@ -188,26 +188,48 @@ Two that did so for 0.9.41 (hgraph#2634):
   - directly, with `eq_` or with `ne_`; or
   - in two lists that declare different types.
 
-A constant is signed by its value, so a change to how Python source is read as
-one also changes the signature. Two readings changed after 0.9.41 (hgraph#2590):
-a duration in float seconds is rounded, not truncated, and a position with
-nothing but `None` under it is quiet, not an empty child. `const` therefore reads
-such a source a second time as 0.9.41 did (`ReleasedReadingScope`,
-`Wiring::pending_released_value`), and only inside a component (hgraph#2650):
+A node signs its scalars, so a change to how Python source is read as one also
+changes the signature. Two readings changed after 0.9.41 (hgraph#2590): a
+duration in float seconds is rounded, not truncated, and a position with nothing
+but `None` under it is quiet, not an empty child. An unchanged graph still loads
+an image of 0.9.41 (hgraph#2650):
 
-- `NodeCheckpointIdentity::signature` has the constant of 0.9.41. The owner of a
+- *Reading.* The code that reads changed scalars reports each difference to the
+  `ReleasedReadingScope` around it. Every reading of a scalar at wiring goes
+  through a `ReleasedReader`: the arguments of a call, those of a Python node,
+  the defaults of an overload, and the target of a `const`. Where something
+  differed it reads the source again as 0.9.41 did. It collects both forms in
+  `manifest::ReleasedForms`, with each duration that differed, because the code of
+  a graph can take a duration out of the scalar and wire it by itself.
+- *Wiring.* `manifest::ReleasedFormsScope` keeps the forms active while the call
+  wires, so also for the body of an overload and for child graphs. `dmap_` and
+  `spawn_` put the durations into the recipe of a worker, which wires its part
+  with them.
+- *Signing.* Only a node in a component is signed. Where forms are active it
+  writes its contract twice, the second time in a `ReleasedSigningScope`, where
+  `encode_manifest_scalar` writes the released form of a scalar at any depth.
+  Two nodes that differ in a released form only are not shared, as they were not
+  in 0.9.41.
+- `NodeCheckpointIdentity::signature` has the scalars of 0.9.41. The owner of a
   child graph signs this one, so no other signature changes.
-- `NodeCheckpointIdentity::present_signature` has the present constant, where it
-  differs. A new image records it.
-- A restore accepts an image that has either. The constant has ticked, so its
-  node keeps the value in the image. A new child graph, such as one of a new key,
-  has the present value.
+- `NodeCheckpointIdentity::present_signature` has the present scalars, where they
+  differ. A new image records it.
+- A restore accepts an image that has either. A constant has ticked, so its node
+  keeps the value in the image. All else has the present scalar: a new child
+  graph, such as one of a new key, and any other node when it next evaluates.
 
-A new image so tells apart two constants that 0.9.41 did not, such as `1.9e-6`
-and one microsecond. Two cases remain. An image that signs one microsecond also
-loads where the constant is now `1.9e-6`, because an image of 0.9.41 for either
-is the same. And where one component has both, 0.9.41 had one node for them and
-there are two now, so its image is refused.
+A new image so tells apart two scalars that 0.9.41 did not, such as `1.9e-6` and
+one microsecond. These cases remain:
+
+- An image that signs one microsecond also loads where the scalar is now
+  `1.9e-6`, because an image of 0.9.41 for either is the same.
+- Where one component has the same node with both, 0.9.41 had one node for them
+  and there are two now, so its image is refused.
+- Where one call has a duration in float seconds and, inside another scalar, the
+  exact duration that it is rounded to, both can sign the released form. An image
+  of 0.9.41 is then refused.
+- A case of a `switch_` whose key is a duration in float seconds selects by the
+  present reading, so the image of 0.9.41 is refused if the two differ.
 
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.

@@ -4,6 +4,7 @@
 #include "wiring_scalar_comparison.h"
 #include <hgraph/runtime/map_node.h>
 #include <hgraph/runtime/component_checkpoint.h>
+#include <hgraph/manifest/released_forms.h>
 #include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -87,49 +88,27 @@ struct InstanceKey {
   std::vector<InputKey> inputs;
   Value scalars;
   std::string component{};
-  // The scalars as 0.9.41 read them, where it read them another way.
-  Value released_scalars{};
+  // What the scalars sign where 0.9.41 read them another way (hgraph#2650):
+  // two that are one value now were two nodes then.
+  std::string released{};
 };
-
-[[nodiscard]] bool same_scalars(const wiring_detail::ScalarComparison &observable, const Value &lhs, const Value &rhs) {
-  if (lhs.has_value() != rhs.has_value()) { return false; }
-  return !lhs.has_value() || (lhs.equals(rhs) && observable.equal(lhs, rhs));
-}
-
-// ``scalars`` with ``released`` for the field ``value``; nothing if that field
-// is the same.
-[[nodiscard]] Value released_scalars_of(const Value &scalars, const Value &released) {
-  const auto bundle = scalars.view().as_bundle();
-  std::vector<std::pair<std::string, const ValueTypeMetaData *>> fields;
-  std::vector<Value> values;
-  bool replaced = false;
-  for (std::size_t index = 0; index < scalars.schema()->field_count; ++index) {
-    const std::string_view name = scalars.schema()->fields[index].name;
-    const auto field = bundle.at(index);
-    const bool replace = name == "value" && field.valid() && !field.equals(released.view());
-    values.push_back(replace ? Value{released} : Value{field});
-    fields.emplace_back(name, replace ? released.schema() : scalars.schema()->fields[index].type);
-    replaced |= replace;
-  }
-  if (!replaced) { return {}; }
-  BundleBuilder result{ValuePlanFactory::instance().type_for(TypeRegistry::instance().un_named_bundle(fields))};
-  for (std::size_t index = 0; index < values.size(); ++index) {
-    if (values[index].has_value()) { result.set(index, std::move(values[index])); }
-  }
-  return result.build();
-}
 
 struct InstanceKeyEqual {
   wiring_detail::ScalarComparison observable_scalars;
 
   bool operator()(const InstanceKey &key, const InstanceKey &other) const {
-    const auto &[def, schema, inputs, scalars, component, released_scalars] = key;
-    if (component != other.component || def != other.def || !(schema == other.schema) ||
+    const auto &[def, schema, inputs, scalars, component, released] = key;
+    if (component != other.component || released != other.released || def != other.def || !(schema == other.schema) ||
         inputs != other.inputs) {
       return false;
     }
-    return same_scalars(observable_scalars, scalars, other.scalars) &&
-           same_scalars(observable_scalars, released_scalars, other.released_scalars);
+    if (scalars.has_value() != other.scalars.has_value()) {
+      return false;
+    }
+    if (!scalars.has_value()) {
+      return true;
+    }
+    return scalars.equals(other.scalars) && observable_scalars.equal(scalars, other.scalars);
   }
 };
 
@@ -137,6 +116,7 @@ struct InstanceKeyHash {
   std::size_t operator()(const InstanceKey &key) const {
     std::size_t h = std::hash<std::type_index>{}(key.def);
     combine(h, std::hash<std::string>{}(key.component));
+    combine(h, std::hash<std::string>{}(key.released));
     combine(h, std::hash<const void *>{}(key.schema.input));
     combine(h, std::hash<const void *>{}(key.schema.output));
     combine(h, std::hash<const void *>{}(key.schema.error_output));
@@ -256,6 +236,26 @@ void collect_passive_members(const WiringPortRef &source,
 output_schema_of(const WiringInstance &instance) {
   const auto *meta = instance.builder.type().schema();
   return meta != nullptr ? meta->output_schema : nullptr;
+}
+
+// The scalars as 0.9.41 signs them, where that is not as they are signed now.
+// A node that cannot be signed is refused where its identity is made.
+[[nodiscard]] std::string released_configuration(const NodeBuilder &builder, const Value &scalars) {
+  return fallback_on_exception(std::string{}, [&] {
+    NodeBuilder node = builder;
+    if (!node.scalars().has_value()) { node.scalars(Value{scalars}); }
+    const auto &ops = *node.type().ops_ref().checkpoint_ops;
+    const auto configuration = [&] {
+      manifest::CanonicalWriter writer;
+      if (!ops.supported) { sign_scalar_configuration(writer, node); }
+      else { writer.string_field(ops.signature_impl(node)); }
+      return std::string{reinterpret_cast<const char *>(writer.bytes().data()), writer.size()};
+    };
+    const auto present = configuration();
+    const manifest::ReleasedSigningScope signing;
+    auto released = configuration();
+    return released == present ? std::string{} : released;
+  });
 }
 
 struct StructuralRefNodeTag {};
@@ -1945,8 +1945,6 @@ struct Wiring::Impl {
   // builder whose schema name matches expected_label_operator, then cleared.
   // The operator-name guard keeps auxiliary nodes (const lifts) unlabeled.
   std::string pending_label{};
-  // The next ``const`` as 0.9.41 read it (``pending_released_value``).
-  std::optional<Value> pending_released{};
   std::string expected_label_operator{};
 
   std::deque<WiringInstance> instances{};
@@ -2221,9 +2219,8 @@ void Wiring::checkpoint_component_output(const WiringPortRef &output) {
   const auto with_output = [&](std::string_view own) {
     manifest::CanonicalWriter whole;
     whole.string_field(own);
-    std::string result{reinterpret_cast<const char *>(whole.bytes().data()), whole.size()};
-    result.append(reinterpret_cast<const char *>(signature.bytes().data()), signature.size());
-    return result;
+    whole.append(signature.bytes());
+    return std::string{reinterpret_cast<const char *>(whole.bytes().data()), whole.size()};
   };
   identity.signature = with_output(identity.signature);
   if (!identity.present_signature.empty()) { identity.present_signature = with_output(identity.present_signature); }
@@ -2233,11 +2230,10 @@ void Wiring::checkpoint_component_output(const WiringPortRef &output) {
   anchor->builder.checkpoint_identity(std::move(identity));
 }
 
-void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const WiringInputRef> inputs,
-                                        const Value &released_scalars) {
+void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const WiringInputRef> inputs) {
   if (impl_->checkpoint_component.empty()) { return; }
   if (!impl_->checkpoint_records_refusals) {
-    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs, released_scalars));
+    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs));
     return;
   }
   // A worker graph: what a component scope refuses is recorded, so the graph
@@ -2247,7 +2243,7 @@ void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const Wi
   // that raised, an allocation failure -- is a defect in the wiring, and on a
   // node no image selects a recorded refusal is never read: it would vanish.
   try {
-    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs, released_scalars));
+    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs));
   } catch (const std::invalid_argument &error) {
     // The id still has to be this node's alone: it names the node in the
     // message that reports the refusal, beside ids the user chose.
@@ -2260,9 +2256,7 @@ void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const Wi
   }
 }
 
-NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs,
-                                                       const Value &released_scalars) {
-  manifest::CanonicalWriter signature;
+NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs) {
   std::vector<std::string> input_components;
   const auto *schema = builder.type().schema();
   const auto &checkpoint_ops = *builder.type().ops_ref().checkpoint_ops;
@@ -2302,125 +2296,126 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
       throw std::invalid_argument("component checkpoint: unsupported endpoint in node '" + std::string{schema->name()} + "'");
     }
   }
-  signature.string_field(schema->name());
-  manifest::append_ts_descriptor(signature, schema->input_schema);
-  manifest::append_ts_descriptor(signature, schema->output_schema);
-  manifest::append_ts_descriptor(signature, schema->recordable_state_schema);
-  manifest::append_ts_descriptor(signature, schema->error_output_schema);
-  signature.varint(static_cast<std::uint8_t>(schema->node_kind));
-  const std::size_t configuration_begin = signature.size();
-  signature.string_field(checkpoint_ops.signature_impl(builder));
-  const std::size_t configuration_end = signature.size();
-  signature.varint(schema->active_inputs.has_value());
-  if (schema->active_inputs) {
-    signature.varint(schema->active_inputs->size());
-    for (auto slot : *schema->active_inputs) { signature.varint(slot); }
-  }
-  signature.varint(schema->valid_inputs.has_value());
-  if (schema->valid_inputs) {
-    signature.varint(schema->valid_inputs->size());
-    for (auto slot : *schema->valid_inputs) { signature.varint(slot); }
-  }
-  signature.varint(schema->all_valid_inputs.size());
-  for (auto slot : schema->all_valid_inputs) { signature.varint(slot); }
-  signature.varint(schema->structural_inputs.size());
-  for (auto slot : schema->structural_inputs) { signature.varint(slot); }
-  // Written only when present: every other signature stays as it was.
-  if (!schema->passive_members.empty()) {
-    signature.string_field("passive_members");
-    signature.varint(schema->passive_members.size());
-    for (const auto &path : schema->passive_members) {
-      signature.varint(path.size());
-      for (auto index : path) { signature.varint(index); }
+  // Written a second time where 0.9.41 read a scalar another way.
+  const auto contract = [&] {
+    manifest::CanonicalWriter signature;
+    signature.string_field(schema->name());
+    manifest::append_ts_descriptor(signature, schema->input_schema);
+    manifest::append_ts_descriptor(signature, schema->output_schema);
+    manifest::append_ts_descriptor(signature, schema->recordable_state_schema);
+    manifest::append_ts_descriptor(signature, schema->error_output_schema);
+    signature.varint(static_cast<std::uint8_t>(schema->node_kind));
+    signature.string_field(checkpoint_ops.signature_impl(builder));
+    signature.varint(schema->active_inputs.has_value());
+    if (schema->active_inputs) {
+      signature.varint(schema->active_inputs->size());
+      for (auto slot : *schema->active_inputs) { signature.varint(slot); }
     }
-  }
-  // Concrete nested owners carry runtime-only scalar handles; their child
-  // plans and typed custom checkpoint contract validate those independently.
-  if (!builder.type().ops_ref().checkpoint_ops->supported) {
-    sign_scalar_configuration(signature, builder);
-  }
-  // Empty maps still commit their complete child-plan contract. Otherwise an
-  // incompatible strategy could hide behind an empty membership at the cut.
-  builder.visit_child_graphs(&signature, [](void *context, ChildGraphInspectionView child) {
-    auto &writer = *static_cast<manifest::CanonicalWriter *>(context);
-    if (child.graph == nullptr) { throw std::invalid_argument("component checkpoint: missing child plan"); }
-    // Transient sinks are no part of the contract, not even by their number.
-    std::size_t signed_nodes = 0;
-    for (const auto &node : child.graph->nodes()) { signed_nodes += !node.checkpoint_identity().transient; }
-    writer.varint(signed_nodes);
-    for (const auto &node : child.graph->nodes()) {
-      const auto &identity = node.checkpoint_identity();
-      if (identity.transient) { continue; }
-      if (identity.component.empty()) { throw std::invalid_argument("component checkpoint: child outside managed ownership"); }
-      writer.string_field(identity.component);
-      writer.string_field(identity.id);
-      writer.string_field(identity.signature);
+    signature.varint(schema->valid_inputs.has_value());
+    if (schema->valid_inputs) {
+      signature.varint(schema->valid_inputs->size());
+      for (auto slot : *schema->valid_inputs) { signature.varint(slot); }
     }
-    if (child.output_binding == nullptr) { throw std::invalid_argument("component checkpoint: sink child is unsupported"); }
-    node_checkpoint_detail::append_output_binding(writer, *child.graph, *child.output_binding);
-  });
-  const auto append_source = [&](const auto &self, const WiringPortRef &source) -> void {
-    signature.varint(static_cast<std::uint8_t>(source.source_kind()));
-    if (const auto *producer = source.peered_node_or_null()) {
-      const auto &identity = producer->builder.checkpoint_identity();
-      // Preserve cross-scope producers: a selected ancestor can restore both
-      // ends, while an inner-only selection cannot. Runtime boundary scopes
-      // are included by a hosted selection, rather than exempted here.
-      const auto &scope = impl_->checkpoint_component;
-      const bool in_component = impl_->checkpoint_records_refusals && scope != worker_checkpoint_scope &&
-          scope != worker_boundary_checkpoint_scope;
-      const bool inside = identity.component == scope ||
-          (identity.component.starts_with(scope) && identity.component.size() > scope.size() &&
-           identity.component[scope.size()] == '.');
-      if (in_component && !inside &&
-          std::find(input_components.begin(), input_components.end(), identity.component) == input_components.end()) {
-        input_components.push_back(identity.component);
+    signature.varint(schema->all_valid_inputs.size());
+    for (auto slot : schema->all_valid_inputs) { signature.varint(slot); }
+    signature.varint(schema->structural_inputs.size());
+    for (auto slot : schema->structural_inputs) { signature.varint(slot); }
+    // Written only when present: every other signature stays as it was.
+    if (!schema->passive_members.empty()) {
+      signature.string_field("passive_members");
+      signature.varint(schema->passive_members.size());
+      for (const auto &path : schema->passive_members) {
+        signature.varint(path.size());
+        for (auto index : path) { signature.varint(index); }
       }
-      signature.varint(identity.component.empty());
-      if (identity.component.empty()) {
-        if (!checkpoint_ops.boundary_input) {
-          throw std::invalid_argument("component checkpoint: external sources must enter through component inputs");
+    }
+    // Concrete nested owners carry runtime-only scalar handles; their child
+    // plans and typed custom checkpoint contract validate those independently.
+    if (!builder.type().ops_ref().checkpoint_ops->supported) {
+      sign_scalar_configuration(signature, builder);
+    }
+    // Empty maps still commit their complete child-plan contract. Otherwise an
+    // incompatible strategy could hide behind an empty membership at the cut.
+    builder.visit_child_graphs(&signature, [](void *context, ChildGraphInspectionView child) {
+      auto &writer = *static_cast<manifest::CanonicalWriter *>(context);
+      if (child.graph == nullptr) { throw std::invalid_argument("component checkpoint: missing child plan"); }
+      // Transient sinks are no part of the contract, not even by their number.
+      std::size_t signed_nodes = 0;
+      for (const auto &node : child.graph->nodes()) { signed_nodes += !node.checkpoint_identity().transient; }
+      writer.varint(signed_nodes);
+      for (const auto &node : child.graph->nodes()) {
+        const auto &identity = node.checkpoint_identity();
+        if (identity.transient) { continue; }
+        if (identity.component.empty()) { throw std::invalid_argument("component checkpoint: child outside managed ownership"); }
+        writer.string_field(identity.component);
+        writer.string_field(identity.id);
+        writer.string_field(identity.signature);
+      }
+      if (child.output_binding == nullptr) { throw std::invalid_argument("component checkpoint: sink child is unsupported"); }
+      node_checkpoint_detail::append_output_binding(writer, *child.graph, *child.output_binding);
+    });
+    const auto append_source = [&](const auto &self, const WiringPortRef &source) -> void {
+      signature.varint(static_cast<std::uint8_t>(source.source_kind()));
+      if (const auto *producer = source.peered_node_or_null()) {
+        const auto &identity = producer->builder.checkpoint_identity();
+        // Preserve cross-scope producers: a selected ancestor can restore both
+        // ends, while an inner-only selection cannot. Runtime boundary scopes
+        // are included by a hosted selection, rather than exempted here.
+        const auto &scope = impl_->checkpoint_component;
+        const bool in_component = impl_->checkpoint_records_refusals && scope != worker_checkpoint_scope &&
+            scope != worker_boundary_checkpoint_scope;
+        const bool inside = identity.component == scope ||
+            (identity.component.starts_with(scope) && identity.component.size() > scope.size() &&
+             identity.component[scope.size()] == '.');
+        if (in_component && !inside &&
+            std::find(input_components.begin(), input_components.end(), identity.component) == input_components.end()) {
+          input_components.push_back(identity.component);
         }
-        const auto *producer_schema = producer->builder.type().schema();
-        auto probe = producer->builder.make_node();
-        auto producer_node = probe.view();
-        if (producer_schema->node_kind != NodeKind::PullSource ||
-            source.peered_output_kind_or_default() != GraphEdgeSourceKind::Output ||
-            !source.peered_path_or_empty().empty() || !producer_node.owns_output() ||
-            !ts_checkpoint_eligible(producer_node.output(MIN_DT).data_view())) {
-          throw std::invalid_argument("component checkpoint: external inputs require direct owned pull-source outputs");
+        signature.varint(identity.component.empty());
+        if (identity.component.empty()) {
+          if (!checkpoint_ops.boundary_input) {
+            throw std::invalid_argument("component checkpoint: external sources must enter through component inputs");
+          }
+          const auto *producer_schema = producer->builder.type().schema();
+          auto probe = producer->builder.make_node();
+          auto producer_node = probe.view();
+          if (producer_schema->node_kind != NodeKind::PullSource ||
+              source.peered_output_kind_or_default() != GraphEdgeSourceKind::Output ||
+              !source.peered_path_or_empty().empty() || !producer_node.owns_output() ||
+              !ts_checkpoint_eligible(producer_node.output(MIN_DT).data_view())) {
+            throw std::invalid_argument("component checkpoint: external inputs require direct owned pull-source outputs");
+          }
+          // The caller supplies only future events on each run, so source
+          // scalars/cursors are intentionally excluded. Its endpoint contract
+          // and producer implementation remain part of compatibility identity.
+          signature.string_field(producer_schema->name());
+          signature.varint(static_cast<std::uint8_t>(producer_schema->node_kind));
+          manifest::append_ts_descriptor(signature, producer_schema->output_schema);
+          manifest::append_ts_descriptor(signature, source.schema);
         }
-        // The caller supplies only future events on each run, so source
-        // scalars/cursors are intentionally excluded. Its endpoint contract
-        // and producer implementation remain part of compatibility identity.
-        signature.string_field(producer_schema->name());
-        signature.varint(static_cast<std::uint8_t>(producer_schema->node_kind));
-        manifest::append_ts_descriptor(signature, producer_schema->output_schema);
-        manifest::append_ts_descriptor(signature, source.schema);
+        signature.string_field(identity.component);
+        signature.string_field(identity.id);
+        signature.varint(static_cast<std::uint8_t>(source.peered_output_kind_or_default()));
+        signature.varint(source.peered_path_or_empty().size());
+        for (auto part : source.peered_path_or_empty()) { signature.varint(part); }
+      } else if (source.is_boundary_source()) {
+        if (source.is_captured_boundary_source()) {
+          throw std::invalid_argument("component checkpoint: implicit captured inputs are unsupported");
+        }
+        signature.varint(source.boundary_arg_index());
+        signature.varint(source.boundary_path().size());
+        for (auto part : source.boundary_path()) { signature.varint(part); }
+      } else if (source.is_structural_source()) {
+        signature.varint(source.structural_children().size());
+        for (const auto &child : source.structural_children()) { self(self, child); }
+      } else if (source.is_null_source()) {
+        // Statically bound to nothing, for good: the kind signed above is the
+        // whole contract, and there is no endpoint to restore. A partitioned
+        // fixed-size list gives each worker's boundary sink one of these for
+        // every index another worker owns.
+      } else {
+        throw std::invalid_argument("component checkpoint: unsupported delayed input binding");
       }
-      signature.string_field(identity.component);
-      signature.string_field(identity.id);
-      signature.varint(static_cast<std::uint8_t>(source.peered_output_kind_or_default()));
-      signature.varint(source.peered_path_or_empty().size());
-      for (auto part : source.peered_path_or_empty()) { signature.varint(part); }
-    } else if (source.is_boundary_source()) {
-      if (source.is_captured_boundary_source()) {
-        throw std::invalid_argument("component checkpoint: implicit captured inputs are unsupported");
-      }
-      signature.varint(source.boundary_arg_index());
-      signature.varint(source.boundary_path().size());
-      for (auto part : source.boundary_path()) { signature.varint(part); }
-    } else if (source.is_structural_source()) {
-      signature.varint(source.structural_children().size());
-      for (const auto &child : source.structural_children()) { self(self, child); }
-    } else if (source.is_null_source()) {
-      // Statically bound to nothing, for good: the kind signed above is the
-      // whole contract, and there is no endpoint to restore. A partitioned
-      // fixed-size list gives each worker's boundary sink one of these for
-      // every index another worker owns.
-    } else {
-      throw std::invalid_argument("component checkpoint: unsupported delayed input binding");
-    }
   };
   signature.varint(inputs.size());
   for (const auto &input : inputs) {
@@ -2428,18 +2423,15 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
     signature.varint(input.target_path.size());
     for (auto part : input.target_path) { signature.varint(part); }
   }
-  const std::string_view bytes{reinterpret_cast<const char *>(signature.bytes().data()), signature.size()};
-  std::string signed_form{bytes};
-  std::string present_form;
-  if (released_scalars.has_value()) {
-    NodeBuilder released = builder;
-    released.scalars(released_scalars);
-    manifest::CanonicalWriter configuration;
-    configuration.string_field(checkpoint_ops.signature_impl(released));
-    signed_form.replace(configuration_begin, configuration_end - configuration_begin,
-                        reinterpret_cast<const char *>(configuration.bytes().data()), configuration.size());
-    if (signed_form != bytes) { present_form = bytes; }
+  return std::string{reinterpret_cast<const char *>(signature.bytes().data()), signature.size()};
+  };
+  std::string present = contract();
+  std::string released;
+  if (manifest::active_released_forms() != nullptr) {
+    const manifest::ReleasedSigningScope signing;
+    released = contract();
   }
+  const bool reread = !released.empty() && released != present;
   auto id = checkpoint_ops.id_impl(builder);
   if (id.empty()) { id = std::to_string(impl_->checkpoint_node_counts[impl_->checkpoint_component]++); }
   if (!impl_->checkpoint_node_ids[impl_->checkpoint_component].insert(id).second) {
@@ -2447,9 +2439,9 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
   }
   return {.component = impl_->checkpoint_component,
       .id = std::move(id),
-      .signature = std::move(signed_form),
+      .signature = reread ? std::move(released) : present,
       .input_components = std::move(input_components),
-      .present_signature = std::move(present_form)};
+      .present_signature = reread ? std::move(present) : std::string{}};
 }
 
 GlobalSeed Wiring::seed() const noexcept { return impl_->seed; }
@@ -2837,19 +2829,10 @@ void Wiring::clear_pending_node_label() noexcept {
   impl_->expected_label_operator.clear();
 }
 
-void Wiring::pending_released_value(std::optional<Value> value) noexcept {
-  impl_->pending_released = std::move(value);
-}
-
 WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
                                std::span<const WiringInputRef> inputs,
                                Value scalars) {
   impl_->validate_node(builder);
-  Value released_scalars;
-  if (impl_->pending_released.has_value() && !impl_->checkpoint_component.empty() &&
-      builder.type().schema()->name() == "const" && scalars.has_value()) {
-    released_scalars = released_scalars_of(scalars, *std::exchange(impl_->pending_released, std::nullopt));
-  }
   // Diagnostic label hint (issue #247): consumed before the wiring-observer
   // event so wiring-trace sees the label too.
   if (!impl_->pending_label.empty()) {
@@ -2896,7 +2879,9 @@ WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
 
   InstanceKey key = make_key(def, schema, inputs, scalars);
   key.component = impl_->checkpoint_component;
-  key.released_scalars = released_scalars;
+  if (interns && !key.component.empty() && manifest::active_released_forms() != nullptr) {
+    key.released = released_configuration(builder, scalars);
+  }
   if (interns) {
     if (auto it = impl_->interned.find(key); it != impl_->interned.end()) {
       const WiringInstance *existing = it->second;
@@ -2908,7 +2893,7 @@ WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
   if (!builder.scalars().has_value()) {
     builder.scalars(std::move(scalars));
   }
-  assign_checkpoint_identity(builder, inputs, released_scalars);
+  assign_checkpoint_identity(builder, inputs);
 
   WiringInstance &instance = impl_->instances.emplace_back();
   instance.definition = def;

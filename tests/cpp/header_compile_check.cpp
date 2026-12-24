@@ -4,6 +4,7 @@
 // slot stores, and intern_table.
 
 #include <hgraph/manifest/canonical.h>
+#include <hgraph/manifest/released_forms.h>
 #include <hgraph/manifest/graph_manifest.h>
 #include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/types/metadata/ts_data_plan_factory.h>

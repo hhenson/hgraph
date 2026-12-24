@@ -204,6 +204,18 @@ namespace hgraph::python_bridge
                 default: throw nb::value_error("dmap_: unknown bootstrap time-series schema");
             }
         }
+        /** What the owner packed of its scalars (``_distributed_pack_scalar``). */
+        manifest::ReleasedForms released_forms(const nb::dict &recipe)
+        {
+            manifest::ReleasedForms forms;
+            if (!recipe.contains("released_durations")) return forms;
+            for (auto item : nb::cast<nb::list>(recipe["released_durations"]))
+            {
+                const auto pair = nb::cast<nb::list>(item);
+                forms.add_duration(nb::cast<std::int64_t>(pair[0]), nb::cast<std::int64_t>(pair[1]));
+            }
+            return forms;
+        }
         std::string output_identity(const TSValueTypeMetaData *schema)
         {
             if (schema == nullptr) return {};
@@ -234,7 +246,11 @@ namespace hgraph::python_bridge
             std::vector<const TSValueTypeMetaData *> inputs;
             for (auto input : nb::cast<nb::list>(recipe["inputs"]))
                 inputs.push_back(load_ts(nb::cast<nb::dict>(input)));
-            auto plan = prepare_spawn_worker(func.fn, inputs, decode);
+            const auto released = released_forms(recipe);
+            auto plan = [&] {
+                const manifest::ReleasedFormsScope released_scope{released};
+                return prepare_spawn_worker(func.fn, inputs, decode);
+            }();
             nb::gil_scoped_release release;
             serve_spawn_worker(channel.endpoint, std::move(plan),
                 DateTime{TimeDelta{start}}, DateTime{TimeDelta{end}}, &py_run_executor_phase, decode);
@@ -253,9 +269,21 @@ namespace hgraph::python_bridge
         m.def("_distributed_describe_ts", [](PyTsType schema) { return describe_ts(schema.meta); });
         m.def("_distributed_load_ts", [](nb::dict recipe) { return PyTsType{load_ts(recipe)}; });
         m.def("_distributed_pack_scalar", [](nb::handle object) {
-            auto value = py_to_value(object);
+            ReleasedReader reader;
+            auto value = reader.read(object);
             const auto bytes = to_binary_string(value.view());
-            return nb::make_tuple(scalar_recipe(value.schema()), nb::bytes{bytes.data(), bytes.size()});
+            // A worker signs what it wires from this, so it needs to know the
+            // durations that 0.9.41 read another way (hgraph#2650): those of
+            // the scalar and, in an overload, of the call it came with.
+            nb::list durations;
+            const auto append = [&](const manifest::ReleasedForms &forms) {
+                for (const auto &[present, released] : forms.durations())
+                    durations.append(nb::make_tuple(present, released));
+            };
+            append(reader.finish());
+            for (const auto *scope = manifest::active_released_forms(); scope != nullptr; scope = scope->enclosing())
+                append(scope->forms());
+            return nb::make_tuple(scalar_recipe(value.schema()), nb::bytes{bytes.data(), bytes.size()}, durations);
         });
         m.def("_distributed_unpack_scalar", [](nb::handle recipe, nb::bytes bytes) {
             auto value = from_binary_string(load_scalar(recipe), std::string_view{bytes.c_str(), bytes.size()});
@@ -275,7 +303,10 @@ namespace hgraph::python_bridge
             std::vector<distributed::DistributedMapInput> descriptors;
             std::vector<WiringPortRef> inputs;
             std::optional<std::string> key_arg;
-            for (auto &arg : build_args(args, kwargs))
+            manifest::ReleasedForms released;
+            auto wiring_args = build_args(args, kwargs, released);
+            const manifest::ReleasedFormsScope released_scope{released};
+            for (auto &arg : wiring_args)
             {
                 if (arg.name == "__key_arg__") { key_arg = arg.scalar_value.view().checked_as<Str>(); continue; }
                 if (arg.kind == WiringArg::Kind::Scalar)
@@ -341,8 +372,12 @@ namespace hgraph::python_bridge
             }
             std::optional<std::string> key_arg;
             if (!recipe["key_arg"].is_none()) key_arg = nb::cast<std::string>(recipe["key_arg"]);
-            auto plan = distributed::prepare_distributed_map(func.fn, inputs, key_arg,
-                nb::cast<std::size_t>(recipe["group"]), nb::cast<std::size_t>(recipe["groups"]), decode);
+            const auto released = released_forms(recipe);
+            auto plan = [&] {
+                const manifest::ReleasedFormsScope released_scope{released};
+                return distributed::prepare_distributed_map(func.fn, inputs, key_arg,
+                    nb::cast<std::size_t>(recipe["group"]), nb::cast<std::size_t>(recipe["groups"]), decode);
+            }();
             if (output_identity(plan.output) != nb::cast<std::string>(recipe["output"]))
                 throw nb::value_error("dmap_: worker result schema differs from caller");
             nb::gil_scoped_release release;

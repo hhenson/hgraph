@@ -29,29 +29,33 @@ namespace hgraph::python_bridge
         nb::tuple observers);
 
     /** Erased WiringArg assembly for the by-name wire path (defined in
-        py_wiring.cpp). */
-    [[nodiscard]] std::vector<WiringArg> build_args(nb::tuple args, nb::dict kwargs);
+        py_wiring.cpp). ``released``: what 0.9.41 read of them another way, to
+        keep active while the call wires (``manifest::ReleasedFormsScope``). */
+    [[nodiscard]] std::vector<WiringArg> build_args(nb::tuple args, nb::dict kwargs, manifest::ReleasedForms &released);
 
-    /** The value of ``const(source, target)``. ``released``: as 0.9.41 read it,
-        which is what a checkpoint signs (hgraph#2650). Nothing where neither
-        its value nor its delta can be read from ``source``. */
-    [[nodiscard]] inline std::optional<Value> const_from_python(const TSValueTypeMetaData &target, nb::handle source,
-                                                                bool released)
+    /** ``holds_unticked_position``, and false for a source that has another
+        shape than ``target``. */
+    [[nodiscard]] inline bool holds_quiet_position(const TSValueTypeMetaData &target, nb::handle source)
+    {
+        return fallback_on_exception(false, [&] { return holds_unticked_position(target, source); });
+    }
+
+    /** The value of ``const(source, target)``; nothing where neither its value
+        nor its delta can be read from ``source``. */
+    [[nodiscard]] inline std::optional<Value> const_from_python(const TSValueTypeMetaData &target, nb::handle source)
     {
         std::optional<Value> value;
-        if (!released)
+        // 0.9.41 took the whole value here, so the two readings differ however
+        // the delta is made.
+        if (holds_quiet_position(target, source) && !read_as_released())
         {
             // A mapping that ticks nothing under one of its positions,
             // {"a": {"b": None}}, is a delta only: as a whole value "a"
             // is an empty dictionary, which ticks (hgraph#2497).
             value = fallback_on_exception(std::optional<Value>{}, [&] {
-                std::optional<Value> delta;
-                if (holds_unticked_position(target, source))
-                {
-                    delta = initial_delta_from_python(target, source);
-                    // Nothing ticks at all: the whole value says that too.
-                    if (!delta->has_value()) { delta.reset(); }
-                }
+                std::optional<Value> delta{initial_delta_from_python(target, source)};
+                // Nothing ticks at all: the whole value says that too.
+                if (!delta->has_value()) { delta.reset(); }
                 return delta;
             });
         }
@@ -289,8 +293,7 @@ namespace hgraph::python_bridge
             // requested output or, absent one, the family's type argument
             // supplied positionally (const(1, TS[float]), RFC 0033): the
             // carried type is the output the dispatcher will bind.
-            std::optional<Value> target_const;
-            std::optional<Value> released_const;
+            std::optional<PyScalarValue> target_const;
             std::optional<PyTsType> target = output_type;
             if (name == "const" && !target.has_value())
             {
@@ -307,36 +310,32 @@ namespace hgraph::python_bridge
             if (name == "const" && target.has_value() && target->meta != nullptr &&
                 target->meta->value_schema != nullptr && nb::len(args) >= 1)
             {
-                const ReleasedReadingScope reading{false};
-                target_const = const_from_python(*target->meta, args[0], false);
-                // Only a component signs its constants.
-                if (target_const.has_value() && reading.differs() && !wiring_ref().checkpoint_component().empty())
-                {
-                    const ReleasedReadingScope released{true};
-                    released_const = const_from_python(*target->meta, args[0], true);
-                }
-                if (!target_const.has_value())
-                {
-                    // Legacy const retained its scalar as a Python object and
-                    // yielded it into the resolved output. Keep that path for
-                    // values whose target-directed conversion is necessarily
-                    // deferred (for example pre-inflation CompoundScalar
-                    // fields consumed through a retyped accessor).
-                    target_const = Value{PyObj{nb::borrow<nb::object>(args[0])}};
-                }
+                ReleasedReader reader;
+                Value value = reader.read_with([&] {
+                    auto converted = const_from_python(*target->meta, args[0]);
+                    return converted.has_value() ? std::move(*converted) : Value{};
+                });
+                // Legacy const retained its scalar as a Python object and
+                // yielded it into the resolved output. Keep that path for
+                // values whose target-directed conversion is necessarily
+                // deferred (for example pre-inflation CompoundScalar
+                // fields consumed through a retyped accessor).
+                if (!value.has_value()) { value = Value{PyObj{nb::borrow<nb::object>(args[0])}}; }
+                target_const = PyScalarValue{std::move(value), reader.finish()};
             }
+            manifest::ReleasedForms released;
             std::vector<WiringArg> wiring_args;
             if (target_const.has_value())
             {
                 nb::list converted_args;
-                converted_args.append(nb::cast(PyScalarValue{std::move(*target_const)}));
+                converted_args.append(nb::cast(std::move(*target_const)));
                 for (std::size_t index = 1; index < nb::len(args); ++index)
                 {
                     converted_args.append(args[index]);
                 }
-                wiring_args = build_args(nb::tuple(converted_args), kwargs);
+                wiring_args = build_args(nb::tuple(converted_args), kwargs, released);
             }
-            else { wiring_args = build_args(args, kwargs); }
+            else { wiring_args = build_args(args, kwargs, released); }
             const std::vector<std::size_t> size_hints = sizes.value_or(std::vector<std::size_t>{});
             ResolvedOperatorCall resolved = OperatorRegistry::instance().resolve(
                 name, std::span<const WiringArg>{wiring_args.data(), wiring_args.size()}, std::nullopt,
@@ -344,8 +343,7 @@ namespace hgraph::python_bridge
                 std::span<const std::size_t>{size_hints.data(), size_hints.size()},
                 wiring_ref().operator_state(), &wiring_ref(),
                 initial_resolution != nullptr ? &initial_resolution->map : nullptr);
-            wiring_ref().pending_released_value(std::move(released_const));
-            auto clear_released = make_scope_exit([&]() noexcept { wiring_ref().pending_released_value(std::nullopt); });
+            const manifest::ReleasedFormsScope released_scope{released};
             OperatorWireResult result =
                 resolved.impl->wire(wiring_ref(), resolved.map, resolved.args, resolved.kwargs);
             if (!result.has_output) { return nb::none(); }

@@ -622,13 +622,6 @@ namespace hgraph
                                       NodeBuilder &builder);
         void clear_pending_node_label() noexcept;
 
-        /** The ``value`` scalar of the next ``const`` node as 0.9.41 read it,
-         * where the node's own is another one: its checkpoint signature has the
-         * released value (``NodeCheckpointIdentity::present_signature``), and it
-         * is not merged with a constant that 0.9.41 kept apart. The caller
-         * clears it after the call it is meant for. */
-        void pending_released_value(std::optional<Value> value) noexcept;
-
         /** The supplied scalars identify the call and configure a builder that
          * has no scalar value of its own. A preconfigured builder keeps its value. */
         WiringPortRef add_node(std::type_index def, NodeBuilder builder, std::span<const WiringInputRef> inputs,
@@ -989,10 +982,8 @@ namespace hgraph
         void end_observation(const WiringScopeEvent &event, std::string_view error);
         void apply_service_rank_dependencies();
         void finalize_extensions();
-        void assign_checkpoint_identity(NodeBuilder &builder, std::span<const WiringInputRef> inputs,
-                                        const Value &released_scalars = Value{});
-        [[nodiscard]] NodeCheckpointIdentity checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs,
-                                                                     const Value &released_scalars);
+        void assign_checkpoint_identity(NodeBuilder &builder, std::span<const WiringInputRef> inputs);
+        [[nodiscard]] NodeCheckpointIdentity checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs);
         /** Shared body of finish()/snapshot(): validate + rank + build; the
             wiring GlobalState is moved when consuming, copied otherwise. */
         [[nodiscard]] GraphBuilder finish_top_level(bool consume_state);
