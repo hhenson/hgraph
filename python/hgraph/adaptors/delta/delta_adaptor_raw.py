@@ -166,12 +166,12 @@ def _stock_writers():
 
     An entry gives the ``_WaitingBatchDestination`` of a table. A path bound to
     another writer has none. The wiring of the run owns the mapping, so a run
-    cannot see the writers of another. A graph that is composed while a run is
-    already evaluating has no such wiring, and binds no writer either.
+    cannot see the writers of another. ``None`` where Python does not see that
+    wiring, as in the child of a ``dmap_`` over a ``TSD``.
     """
     wiring = _top_level_wiring()
     if wiring is None:
-        return {}
+        return None
     return wiring._acquire_extension_state(
         "hgraph.adaptors.delta.stock_writers", dict)
 
@@ -347,7 +347,9 @@ def delta_write_adaptor_raw_impl(
     partition: TSD[int, TS[tuple[str, ...]]],
 ) -> TSD[int, _TIME_STREAM]:
     bound_path, path = path, _base_path(path)
-    _stock_writers()[bound_path] = partial(_WaitingBatchDestination, path)
+    writers = _stock_writers()
+    if writers is not None:
+        writers[bound_path] = partial(_WaitingBatchDestination, path)
     sender_ref = {}
 
     @push_queue(TSD[int, _TIME_STREAM])

@@ -602,20 +602,6 @@ namespace
         return nb::cast<PyPort &>(result).ref;
     }
 
-    /**
-     * Identity of the top-level wiring that is being composed, or 0.
-     *
-     * An output probe compiles under a wiring of its own, so its parent does
-     * not name the run. The package's wiring stack does.
-     */
-    [[nodiscard]] std::uint64_t py_top_level_wiring_identity()
-    {
-        nb::gil_scoped_acquire gil;
-        const nb::object wiring =
-            nb::module_::import_("hgraph._wiring._core").attr("_top_level_wiring")();
-        return wiring.is_none() ? 0 : nb::cast<const PyWiring &>(wiring).raw->identity();
-    }
-
     [[nodiscard]] bool py_graph_fn_cache_matches(
         const PyGraphFnRecord &record, Wiring *parent,
         std::span<const TSValueTypeMetaData *const> input_schemas)
@@ -628,9 +614,8 @@ namespace
         // A graph body reads more than its input schemas while it is composed:
         // the current DataEnvironment, service paths, contexts. A compilation
         // left over from another run would bring that run's choices into this one.
-        // Without a known run, two uses cannot be shown to be of the same one.
-        const std::uint64_t root = py_top_level_wiring_identity();
-        if (root == 0 || record.retained_compilation_root != root) return false;
+        // Without a parent, two uses cannot be shown to be of the same run.
+        if (parent == nullptr || record.retained_compilation_root != parent->root_identity()) return false;
         return record.last_compiled_generation ==
                    TypeRegistry::instance().reset_generation() &&
                record.retained_compilation_options.is_realtime == options.is_realtime &&
@@ -685,7 +670,7 @@ namespace
         record.retained_compilation_options =
             parent != nullptr ? parent->options() : WiringOptions{};
         record.retained_compilation_wiring = parent != nullptr ? parent->identity() : 0;
-        record.retained_compilation_root = py_top_level_wiring_identity();
+        record.retained_compilation_root = parent != nullptr ? parent->root_identity() : 0;
         record.retained_compilation_component =
             parent != nullptr ? parent->checkpoint_component() : std::string_view{};
         // The Python wrapper emits the nested graph scope while invoking the
@@ -1507,6 +1492,9 @@ namespace hgraph::python_bridge
             return !wiring.finished && wiring.raw != nullptr &&
                    wiring.raw->kind() == WiringKind::TopLevel;
         }, "Whether this is the wiring of a run, not that of a nested graph.")
+        .def_prop_ro("_root_identity", [](const PyWiring &wiring) -> std::uint64_t {
+            return wiring.finished || wiring.raw == nullptr ? 0 : wiring.raw->root_identity();
+        }, "Identity of the wiring this composition started from.")
         .def_prop_ro("is_realtime", [](const PyWiring &wiring) {
             return wiring.raw->is_realtime();
         }, "Whether this context is wiring a real-time graph.")
