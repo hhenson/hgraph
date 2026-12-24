@@ -514,7 +514,10 @@ The following deliberate restrictions replace advanced Python-first code:
   that differ only in the columns named in ``filters``, and gives each request
   its own rows. A request that leaves a filter out uses the scope's default,
   adjusted as a given value is; with no default it gets no query, and the
-  missing value is logged. A changed scope renders the query again.
+  missing value is logged. A changed scope renders the query again. A
+  filter's ``adjust`` is given a list of the values that share the query, also
+  when there is only one; a scope with no ``adjust`` of its own puts that list
+  in the query.
 - The data catalogue routes a request by dataset and store class, the pair
   ``DataCatalogue.add_entry`` keeps unique.
 - Delta scheduled maintenance is omitted. TSD history publication holds the
