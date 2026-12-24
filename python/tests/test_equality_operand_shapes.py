@@ -34,7 +34,9 @@ from hgraph import (
     TimeSeriesSchema,
     WindowSize,
     WiringError,
+    component,
     compute_node,
+    const,
     eq_,
     graph,
     map_,
@@ -738,3 +740,42 @@ def test_an_overload_compares_list_elements_of_another_type(op, equal, declared,
 
     for swapped in (False, True):
         assert eval_node(g, [2, 3, 5], [4, None, 7], swapped) == [equal, not equal, equal]
+
+
+class WithComponent(TimeSeriesSchema):
+    component_parity_of: TS[int]
+
+
+@component
+def _parity_of(ts: TS[int]) -> TS[int]:
+    return ts % const(2)
+
+
+@graph(overloads=eq_)
+def eq_parity_component(lhs: TSB[WithComponent], rhs: TSB[WithComponent]) -> TS[bool]:
+    return _parity_of(lhs.component_parity_of) == rhs.component_parity_of % const(2)
+
+
+@compute_node
+def _with_component(a: TS[int]) -> TSB[WithComponent]:
+    return {"component_parity_of": a.value}
+
+
+@compute_node
+def _unnamed_with_component(a: TS[int]) -> TSB[ts_schema(component_parity_of=TS[int])]:
+    return {"component_parity_of": a.value}
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_an_overload_with_a_component_compares_every_element(nested):
+    """The element pairs share the component, as the indices of a ``map_`` do."""
+
+    def listed(make, ts):
+        elements = TSL[TSB[WithComponent], Size[2]].from_ts(make(ts), make(ts + const(2)))
+        return TSL[TSL[TSB[WithComponent], Size[2]], Size[2]].from_ts(elements, elements) if nested else elements
+
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        return eq_(listed(_with_component, a), listed(_unnamed_with_component, b))
+
+    assert eval_node(g, [2, 3, 5], [4, None, 7]) == [True, False, True]

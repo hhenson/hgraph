@@ -7916,26 +7916,62 @@ namespace declared_list
     {
         static void eval(In<"ts", TS<Int>> ts, Out<S> out)
         {
-            auto field = out.base().indexed_child_at(0);
-            static_cast<void>(field.begin_mutation(out.evaluation_time()).move_value_from(Value{ts.value()}));
+            const auto set = [&](auto &&self, const TSOutputView &output) -> void {
+                for (std::size_t index = 0; index < output.schema()->field_count(); ++index)
+                {
+                    auto        field  = output.indexed_child_at(index);
+                    const auto *schema = field.schema();
+                    if (schema->kind == TSTypeKind::TSB)
+                    {
+                        self(self, field);
+                        continue;
+                    }
+                    Value value = schema->value_schema == scalar_descriptor<Float>::value_meta()
+                                      ? Value{static_cast<Float>(ts.value())}
+                                      : Value{ts.value()};
+                    static_cast<void>(
+                        field.begin_mutation(out.evaluation_time()).move_value_from(std::move(value)));
+                }
+            };
+            set(set, out.base());
         }
     };
 
-    template <typename Operator>
+    /** Two lists that declare ``Declared``, of one ``Left`` and one ``Right``. */
+    template <typename Operator, typename Declared = Named, typename Left = Unnamed, typename Right = Named>
     struct ComparedLists
     {
         static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> lhs, Port<TS<Int>> rhs)
         {
-            // The list declares the named bundle, its element is an unnamed one.
-            const auto *declared = TypeRegistry::instance().tsl(schema_descriptor<Named>::ts_meta(), 1);
+            const auto *declared = TypeRegistry::instance().tsl(schema_descriptor<Declared>::ts_meta(), 1);
             const auto  list     = [&](WiringPortRef element) {
                 return Port<void>{w, WiringPortRef::structural_source(declared, {std::move(element)})};
             };
-            return wire<Operator>(w, list(wire<MakeBundle<Unnamed>>(w, lhs).erased()),
-                                  list(wire<MakeBundle<Named>>(w, rhs).erased()))
+            return wire<Operator>(w, list(wire<MakeBundle<Left>>(w, lhs).erased()),
+                                  list(wire<MakeBundle<Right>>(w, rhs).erased()))
                 .template as<TS<Bool>>();
         }
     };
+
+    using OtherName  = TSB<"tests.declared_list::OtherName", Field<"x", TS<Int>>>;
+    using OtherField = UnNamedTSB<Field<"y", TS<Int>>>;
+    using MoreFields = UnNamedTSB<Field<"x", TS<Int>>, Field<"y", TS<Int>>>;
+    using OtherType  = UnNamedTSB<Field<"x", TS<Float>>>;
+    using Outer      = UnNamedTSB<Field<"s", Unnamed>>;
+    using OtherOuter = UnNamedTSB<Field<"s", OtherField>>;
+
+    /** A list of signals takes any two bundles; ``Left`` and ``Right`` are unequal. */
+    template <typename Left, typename Right>
+    void check_unrelated()
+    {
+        using Equal    = ComparedLists<stdlib::eq_, SIGNAL, Left, Right>;
+        using Swapped  = ComparedLists<stdlib::eq_, SIGNAL, Right, Left>;
+        using NotEqual = ComparedLists<stdlib::ne_, SIGNAL, Left, Right>;
+        const auto lhs = values<Int>(1, 2, none), rhs = values<Int>(1, none, 2);
+        CHECK_OUTPUT(eval_node<Equal>(lhs, rhs), values<Bool>(false, false, false));
+        CHECK_OUTPUT(eval_node<Swapped>(lhs, rhs), values<Bool>(false, false, false));
+        CHECK_OUTPUT(eval_node<NotEqual>(lhs, rhs), values<Bool>(true, true, true));
+    }
 }  // namespace declared_list
 
 TEST_CASE("std operators: eq_ compares the elements of a list as the type the list declares")
@@ -7947,4 +7983,16 @@ TEST_CASE("std operators: eq_ compares the elements of a list as the type the li
                  values<Bool>(true, false, true));
     CHECK_OUTPUT(eval_node<ComparedLists<stdlib::ne_>>(values<Int>(1, 2, none), values<Int>(1, none, 2)),
                  values<Bool>(false, true, false));
+}
+
+TEST_CASE("std operators: eq_ finds two unrelated bundles in lists of signals unequal")
+{
+    using namespace declared_list;
+    stdlib::register_standard_operators();
+    // hgraph#2634: as released hgraph, and as eq_ over the two bundles themselves.
+    SECTION("another field name") { check_unrelated<Unnamed, OtherField>(); }
+    SECTION("another number of fields") { check_unrelated<Unnamed, MoreFields>(); }
+    SECTION("another field type") { check_unrelated<Unnamed, OtherType>(); }
+    SECTION("another bundle name") { check_unrelated<Named, OtherName>(); }
+    SECTION("another field name in a nested bundle") { check_unrelated<Outer, OtherOuter>(); }
 }

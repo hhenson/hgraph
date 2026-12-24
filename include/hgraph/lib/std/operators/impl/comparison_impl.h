@@ -167,6 +167,17 @@ namespace hgraph::stdlib
             return true;
         }
 
+        /** Whether two bundles are one type apart from its name and the order of
+            its fields, so that one could bind as the other. The elements of a
+            list are, unless it declares ``SIGNAL``, which takes any bundle. */
+        [[nodiscard]] inline bool bind_as_one_type(const WiringPortRef &lhs, const WiringPortRef &rhs)
+        {
+            const auto *left  = time_series_schema(lhs);
+            const auto *right = time_series_schema(rhs);
+            return graph_wiring_detail::input_accepts_output_schema(left, right) ||
+                   graph_wiring_detail::input_accepts_output_schema(right, left);
+        }
+
         /** Two lists of one type compared in one node, for elements that only
             the declared type makes comparable. Binding a list whole gives its
             elements the type it declares, as for the fields of a bundle. */
@@ -184,7 +195,8 @@ namespace hgraph::stdlib
             0.9.41 did for the two lists, node for node (hgraph#2634): one
             ``eq_`` per pair, in order, and then ``all_``. An application's own
             ``eq_`` over the elements applies as anywhere else; only hgraph's
-            comparisons of bundles and lists give way to the ones by name. */
+            comparisons of bundles and lists give way to the ones by name. Two
+            unrelated bundles stay unequal, as ``eq_tsb`` has them. */
         [[nodiscard]] inline Port<TS<Bool>> declared_lists_equal(Wiring &w, const WiringPortRef &lhs,
                                                                  const WiringPortRef &rhs)
         {
@@ -196,7 +208,7 @@ namespace hgraph::stdlib
                 const auto call = resolve_equality(a.erased(), b.erased(), w.operator_state(), &w);
                 if (time_series_schema(a.erased()) != time_series_schema(b.erased()))
                 {
-                    if (is_eq_tsb(*call.impl))
+                    if (is_eq_tsb(*call.impl) && bind_as_one_type(a.erased(), b.erased()))
                     {
                         return wire<tsb_equality_detail::eq_tsb_by_name>(w, a, b).template as<TS<Bool>>();
                     }
@@ -209,7 +221,16 @@ namespace hgraph::stdlib
             };
             std::vector<Port<TS<Bool>>> pairs;
             pairs.reserve(left->fixed_size());
-            for (std::size_t index = 0; index < left->fixed_size(); ++index) { pairs.push_back(equal(index)); }
+            {
+                // As ``map_`` over the list: a component in an application's
+                // ``eq_`` is one component with an instance per pair.
+                Wiring::InlineRepeat unrolled{w};
+                for (std::size_t index = 0; index < left->fixed_size(); ++index)
+                {
+                    unrolled.next_index();
+                    pairs.push_back(equal(index));
+                }
+            }
             return all_pairs_equal(w, pairs, left->element_ts());
         }
 
