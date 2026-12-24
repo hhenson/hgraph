@@ -1029,6 +1029,62 @@ struct MissedKeysGroupFn {
   }
 };
 
+// The first node of the instance waits for a peer. The reader of the mesh's key
+// set comes after it, and is also due when ``group`` ticks.
+struct FirstNodeReader {
+  static constexpr auto name = "mesh_first_node_reader";
+  static void eval(In<"key", TS<Int>> key, In<"group", TSD<Int, TS<Int>>> group, In<"keys", TSS<Int>> keys,
+                   DateTime now) {
+    MissedKeys::add("reader", key.value(), now,
+                    "+" + MissedKeys::join(keys.base().as_set().added()) + (group.modified() ? " group" : ""));
+  }
+};
+
+template <bool Map>
+struct FirstNodeWaitsFn {
+  static constexpr auto name = Map ? "mesh_first_node_map_fn" : "mesh_first_node_switch_fn";
+  struct ChildG {
+    static constexpr auto name = "mesh_first_node_child_g";
+    static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> link) {
+      return wire<stdlib::switch_, TS<Int>>(
+                 w, link, stdlib::switch_cases({{Value{Int{0}}, fn<LateKeyNoneG>()}}, fn<LateKeyPeerG>()), link)
+          .template as<TS<Int>>();
+    }
+  };
+  static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TSD<Int, TS<Int>>> group,
+                               Port<TS<Int>> link) {
+    const auto read = [&] {
+      wire<FirstNodeReader>(w, key, group, stdlib::mesh_keys_ref<Int>(w, "late_key_mesh"));
+    };
+    if constexpr (Map) {
+      auto mapped = wire<stdlib::map_>(w, fn<ChildG>(), group).template as<TSD<Int, TS<Int>>>();
+      read();
+      return wire<stdlib::len_>(w, mapped).template as<TS<Int>>();
+    } else {
+      auto peer = ChildG::compose(w, link);
+      read();
+      return peer;
+    }
+  }
+};
+
+template <bool Map>
+struct FirstNodeWaitsG {
+  static constexpr auto name = "mesh_first_node_waits_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TSD<Int, TS<Int>>>> group,
+                                         Port<TSD<Int, TS<Int>>> link) {
+    return wire<stdlib::mesh_>(w, fn<FirstNodeWaitsFn<Map>>(), group, link, arg<"__name__">(Str{"late_key_mesh"}))
+        .template as<TSD<Int, TS<Int>>>();
+  }
+};
+
+// Graph evaluations begun and not yet ended.
+struct GraphEvaluationBalance : LifecycleObserver {
+  int open{0};
+  void on_before_graph_evaluation(const GraphView &) override { ++open; }
+  void on_after_graph_evaluation(const GraphView &) override { --open; }
+};
+
 // Only ``keys`` are requested; every other link of the chain is created on
 // demand by the instance above it.
 struct TopDownChainG {
@@ -1706,6 +1762,33 @@ TEST_CASE("mesh_: a key asked for by one map_ child reaches its siblings", "[hgr
     CHECK(MissedKeys::log["own " + std::to_string(asking)] == Log{"2 +7 -", "5 +7,9 -"});
     CHECK(MissedKeys::log["own " + std::to_string(3 - asking)] == Log{"2 +7 -", "4 +9 -"});
   }
+}
+
+TEST_CASE("mesh_: an instance paused at its first node keeps what is due after it", "[hgraph#2613]") {
+  using namespace hgraph;
+  using Log = std::vector<std::string>;
+  stdlib::register_standard_operators();
+  const auto run = []<bool Map>(std::bool_constant<Map>) {
+    const auto group = [](Int one, Int five) {
+      return std::optional<Value>{dict_delta<Int, TSD<Int, TS<Int>>>(
+          {{Int{1}, dict_delta<Int, TS<Int>>({{Int{1}, one}})}, {Int{5}, dict_delta<Int, TS<Int>>({{Int{1}, five}})}})};
+    };
+    const auto link = [](Int one, Int five) {
+      return std::optional<Value>{dict_delta<Int, TS<Int>>({{Int{1}, one}, {Int{5}, five}})};
+    };
+    MissedKeys::log.clear();
+    GraphEvaluationBalance evaluations;
+    // Cycle 4: 1 waits for 5, and 5 creates 6. That is the cycle's first key change.
+    static_cast<void>(eval_node_with_options<FirstNodeWaitsG<Map>>(
+        EvalNodeRunOptions{.observer = &evaluations},
+        std::vector<std::optional<Value>>{none, group(0, 0), none, group(5, 6)},
+        std::vector<std::optional<Value>>{none, link(0, 0), none, link(5, 6)}));
+    CHECK(MissedKeys::log["reader 1"] == Log{"2 +1,5 group", "4 +6 group"});
+    // A resumed pass is the same pass: it does not begin again.
+    CHECK(evaluations.open == 0);
+  };
+  SECTION("a map_") { run(std::true_type{}); }
+  SECTION("a switch_") { run(std::false_type{}); }
 }
 
 TEST_CASE("mesh_: explicit keys can drive a key-only function") {

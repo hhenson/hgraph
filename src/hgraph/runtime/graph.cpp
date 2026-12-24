@@ -254,6 +254,11 @@ struct GraphRuntimeBaseStorage {
 
   DateTime next_scheduled_time{MAX_DT};
   DateTime evaluation_time{MIN_DT};
+  // The node that the pass at ``evaluation_time`` is at. While the graph is
+  // idle, a cursor on a node means that the pass is paused there (or failed
+  // there), the first node included. A pass that is over leaves the cursor
+  // past the last node. ``invalid_cursor`` until a pass reaches a node
+  // (hgraph#2613).
   std::size_t evaluation_cursor{invalid_cursor};
   // The first pass of a started graph: a failure moves the evaluation of each
   // due node it did not reach one step on, instead of retiring it. Nodes from
@@ -1006,11 +1011,13 @@ void retire_failed_pass(const GraphRuntimeContext &runtime, GraphRuntimeBaseStor
                         DateTime now) noexcept {
   const DateTime next_step = now + MIN_TD;
   if (state.evaluation_time == now && state.evaluation_cursor != invalid_cursor) {
-    if (state.first_pass_from != invalid_cursor) {
+    // A cursor past the last node says nothing of what this pass reached: the
+    // graph was retired before in this cycle.
+    if (state.first_pass_from != invalid_cursor && state.evaluation_cursor < runtime.layout.node_count) {
       state.first_pass_from =
           std::max(state.first_pass_from, state.evaluation_cursor + (state.evaluation_failed ? 1U : 0U));
     }
-    state.evaluation_cursor = 0;
+    state.evaluation_cursor = runtime.layout.node_count;
   }
   // A graph that this pass never came to keeps only what its start, or an
   // earlier failed pass, made due now.
@@ -1242,9 +1249,8 @@ void propagate_nested_parent_schedule(NestedGraphRuntimeStorage &state, bool not
   NestedGraphRuntimeStorage *state = &nested;
   while (state->started && !state->stopping) {
     if (state->evaluation_time == now && state->evaluation_cursor != invalid_cursor) {
-      // Idle with the cursor at 0 is a completed pass. Otherwise it runs, or
-      // is paused, at its cursor.
-      return (!state->evaluating && state->evaluation_cursor == 0) || index < state->evaluation_cursor;
+      // It runs, or is paused, at its cursor. A completed pass is past them all.
+      return index < state->evaluation_cursor;
     }
     const auto host = state->parent_node();
     const auto graph = host.graph();
@@ -1291,8 +1297,7 @@ void nested_schedule_node_impl(const void *context, const GraphView &graph,
   // own host's graph has passed. Recorded for now it would replace a later
   // wake and then be discarded unserved (hgraph#2432).
   if (state.started && !state.evaluating && !state.stopping && when == parent_time) {
-    if (when == state.evaluation_time && state.evaluation_cursor != invalid_cursor &&
-        state.evaluation_cursor != 0 && node_index >= state.evaluation_cursor) {
+    if (when == state.evaluation_time && node_index >= state.evaluation_cursor) {
       // Still ahead of the pause: the resumed pass finds the node due. The
       // cached next wake holds only later times and must stay that way.
       schedule_node_impl<NestedGraphRuntimeStorage>(context, graph, node_index, when);
@@ -1718,10 +1723,9 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
   // pause: the cursor is already sitting on that node, we return false, and the
   // next evaluate at the same time continues from there WITHOUT redoing the
   // per-cycle setup (next_scheduled accumulation / push-source pass). A
-  // completed cycle resets the cursor to 0. (A cursor of 0 or the initial
-  // invalid sentinel means "fresh".)
-  const bool resuming =
-      state.evaluation_cursor != 0 && state.evaluation_cursor != invalid_cursor;
+  // completed cycle leaves the cursor past the last node, so it is on a node
+  // only after a pause or a failure, and a failed pass is not resumed.
+  const bool resuming = state.evaluation_cursor < runtime.layout.node_count && !state.evaluation_failed;
 
   state.evaluation_time = evaluation_time;
   state.evaluation_failed = false;
@@ -1745,6 +1749,7 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
   }
 
   if (!resuming) {
+    state.evaluation_cursor = invalid_cursor; // no node reached yet
     state.lifecycle_observers->notify_before_graph_evaluation(graph);
     if (std::exchange(state.first_pass_deferred, false)) {
       sample_first_evaluation(runtime, graph.data(), state.first_pass_from, evaluation_time);
@@ -1824,6 +1829,7 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
       if (!completed) {
         // Pause requested: hold the cursor on this node and propagate upward
         // (the enclosing mesh node resolves the dependency and resumes us).
+        paused = true;
         return false;
       }
       consume_node_wake(state, scheduled, state.evaluation_cursor);
@@ -1832,7 +1838,7 @@ bool evaluate_nodes(const void *context, const GraphView &graph,
         next_node_wake(state, scheduled, state.evaluation_cursor, evaluation_time + MIN_TD));
   }
 
-  state.evaluation_cursor = 0; // completed: reset the cursor
+  // Completed: the loop left the cursor past the last node.
   state.first_pass_from = invalid_cursor;
 
   return true;

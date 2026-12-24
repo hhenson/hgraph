@@ -339,7 +339,8 @@ and pointer implementation without depending on core scalar metadata.
 
 HGL capture uses the existing node error-output endpoint for a runtime node and
 the existing nested graph wrapper for a graph. The wrapper finishes a failed
-child pass, resets its evaluation cursor, and recomputes its next wakeup from
+child pass, moves its evaluation cursor past the last node, and recomputes its
+next wakeup from
 future schedule entries. It preserves earlier mutations and child instances.
 Legacy ``NodeError`` adapters keep their bundle output and diagnostic fields.
 
