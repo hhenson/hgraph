@@ -14,6 +14,7 @@
 #include <nanobind/stl/string_view.h>
 
 #include <sstream>
+#include <type_traits>
 
 namespace nb = nanobind;
 using namespace hgraph;
@@ -323,6 +324,27 @@ namespace hgraph::python_bridge
         register_type(datetime.attr("date"), "date");
         register_type(datetime.attr("time"), "time");
         register_type(datetime.attr("timedelta"), "timedelta");
+
+        // The bridge's own classes, bound once by bind_type_system.
+        const auto register_bound = []<typename... Scalars>(std::type_identity<Scalars>...) {
+            (python_bridge::register_native_scalar_type(nb::type<Scalars>(),
+                                                        scalar_descriptor<Scalars>::value_meta()),
+             ...);
+        };
+        register_bound(std::type_identity<CivilDateTime>{},
+                       std::type_identity<Tenor>{},
+                       std::type_identity<Period>{},
+                       std::type_identity<ZoneId>{},
+                       std::type_identity<ZonedDateTime>{},
+                       std::type_identity<ZonedTime>{},
+                       std::type_identity<InstantRange>{},
+                       std::type_identity<CivilDateRange>{},
+                       std::type_identity<InstantRangeSet>{},
+                       std::type_identity<CivilDateRangeSet>{},
+                       std::type_identity<MonthEndPolicy>{},
+                       std::type_identity<AmbiguousTimePolicy>{},
+                       std::type_identity<NonexistentTimePolicy>{},
+                       std::type_identity<Boundary>{});
     }
 
     void bind_type_system(nb::module_ &m)
@@ -927,49 +949,6 @@ namespace hgraph::python_bridge
           nb::arg("value"));
     m.def("_temporal_format_civil_datetime",
           &format_civil_datetime, nb::arg("value"));
-
-    const auto register_temporal_type =
-        [&](const char *python_name,
-            const ValueTypeMetaData *native_meta) {
-            python_bridge::register_native_scalar_type(
-                m.attr(python_name), native_meta);
-        };
-    register_temporal_type(
-        "CivilDateTime",
-        scalar_descriptor<CivilDateTime>::value_meta());
-    register_temporal_type("Tenor", scalar_descriptor<Tenor>::value_meta());
-    register_temporal_type("Period",
-                           scalar_descriptor<Period>::value_meta());
-    register_temporal_type("ZoneId",
-                           scalar_descriptor<ZoneId>::value_meta());
-    register_temporal_type(
-        "ZonedDateTime",
-        scalar_descriptor<ZonedDateTime>::value_meta());
-    register_temporal_type("ZonedTime", scalar_descriptor<ZonedTime>::value_meta());
-    register_temporal_type(
-        "InstantRange",
-        scalar_descriptor<InstantRange>::value_meta());
-    register_temporal_type(
-        "CivilDateRange",
-        scalar_descriptor<CivilDateRange>::value_meta());
-    register_temporal_type(
-        "InstantRangeSet",
-        scalar_descriptor<InstantRangeSet>::value_meta());
-    register_temporal_type(
-        "CivilDateRangeSet",
-        scalar_descriptor<CivilDateRangeSet>::value_meta());
-    register_temporal_type(
-        "MonthEndPolicy",
-        scalar_descriptor<MonthEndPolicy>::value_meta());
-    register_temporal_type(
-        "AmbiguousTimePolicy",
-        scalar_descriptor<AmbiguousTimePolicy>::value_meta());
-    register_temporal_type(
-        "NonexistentTimePolicy",
-        scalar_descriptor<NonexistentTimePolicy>::value_meta());
-    register_temporal_type(
-        "Boundary",
-        scalar_descriptor<Boundary>::value_meta());
 
     nb::class_<PyTsType>(m, "TsType")
         .def("__eq__", [](const PyTsType &self, nb::handle other) {

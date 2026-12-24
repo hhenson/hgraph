@@ -193,7 +193,8 @@ NB_MODULE(_hgraph, m)
     stdlib::io_write_slot() = [](std::string_view line, bool to_stdout) {
         nb::gil_scoped_acquire gil;
         nb::object stream = nb::module_::import_("sys").attr(to_stdout ? "stdout" : "stderr");
-        stream.attr("write")(nb::str((std::string{line} + "\n").c_str()));
+        const std::string text = std::string{line} + "\n";
+        stream.attr("write")(nb::str(text.data(), text.size()));  // the text may hold a NUL
     };
     register_python_overloads();
 

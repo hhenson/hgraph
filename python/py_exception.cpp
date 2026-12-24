@@ -14,8 +14,18 @@ namespace hgraph::python_bridge
         }
     } // namespace
 
+    std::string python_error_text(const nb::python_error &error)
+    {
+        if (error.traceback().is_valid()) { return error.what(); }
+        return fallback_on_exception(std::string{error.what()}, [&] {
+            const nb::object lines = nb::module_::import_("traceback").attr("format_exception")(
+                error.type(), error.value(), nb::none());
+            return nb::cast<std::string>(nb::str("\n").attr("join")(lines));
+        });
+    }
+
     PythonCallbackError::PythonCallbackError(const nb::python_error &error)
-        : std::runtime_error(error.what()),
+        : std::runtime_error(python_error_text(error)),
           value_(error.value().inc_ref().ptr(), &release_python_exception)
     {
     }
