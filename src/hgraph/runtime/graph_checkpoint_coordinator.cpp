@@ -3,6 +3,7 @@
 #include <hgraph/runtime/node.h>
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/manifest/canonical.h>
+#include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/types/time_series_reference.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/util/scope.h>
@@ -904,5 +905,26 @@ namespace hgraph
         // is independent of the restored scheduler's earliest alarm.
         if (saved->scheduler && active_input_changed)
             node.graph().schedule_node(node.node_index(), impl_->start);
+    }
+
+    void sign_scalar_configuration(manifest::CanonicalWriter &writer, const NodeBuilder &builder)
+    {
+        if (!builder.scalars().has_value()) { return; }
+        const auto refuse = [&](const std::exception &error) {
+            throw std::invalid_argument("component checkpoint: the scalar configuration of node '" +
+                std::string{builder.type().schema()->name()} +
+                "' cannot be signed, so the node cannot be recovered: " + error.what());
+        };
+        // The signer reports a value with no canonical form in two ways: as
+        // unsupported, and as the logic_error of a type mismatch where a scalar
+        // is stored another way than its flags say (a Python Enum is flagged
+        // Enum and is not an Int, #2647). Left as they were, a worker graph
+        // that nobody will ever capture stopped wiring.
+        annotate_on_exception<manifest::UnsupportedManifestValue>(
+            [&] {
+                annotate_on_exception<std::logic_error>(
+                    [&] { manifest::encode_manifest_scalar(writer, builder.scalars().view()); }, refuse);
+            },
+            refuse);
     }
 }

@@ -223,7 +223,7 @@ namespace hgraph::stdlib
                 .signature_impl = +[](const NodeBuilder &builder) {
                     manifest::CanonicalWriter writer;
                     writer.varint(1);
-                    manifest::encode_manifest_scalar(writer, builder.scalars().view());
+                    sign_scalar_configuration(writer, builder);
                     const auto &bytes = writer.bytes();
                     return std::string{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
                 },
@@ -3488,10 +3488,7 @@ namespace hgraph::stdlib
                 .signature_impl = +[](const NodeBuilder &builder) {
                     manifest::CanonicalWriter writer;
                     writer.varint(1);
-                    if (builder.scalars().has_value())
-                    {
-                        manifest::encode_manifest_scalar(writer, builder.scalars().view());
-                    }
+                    sign_scalar_configuration(writer, builder);
                     const auto &bytes = writer.bytes();
                     return std::string{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
                 },

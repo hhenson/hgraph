@@ -1383,7 +1383,7 @@ namespace hgraph::python_bridge
             nb::object value = value_to_py(state.get(key));
             static_cast<void>(state.erase(key));
             return value;
-        }, nb::arg("key"), nb::arg("default"),
+        }, nb::arg("key"), nb::arg("default").none(),
         "Remove and return a value, or return the default when absent.");
     nb::class_<PyTraits>(
         m, "Traits",
