@@ -4,12 +4,17 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/primitive_types.h>
 #include <hgraph/types/static_schema.h>
+#include <hgraph/types/value/bundle_builder.h>
 #include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/types/value/specialized_views.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <compare>
+#include <initializer_list>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace polymorphic_value_builder_repro
@@ -713,4 +718,137 @@ TEST_CASE("list builders publish only the extent a fixed list declares", "[value
         for (std::size_t index = 0; index < count; ++index) { any.push_back(Int{static_cast<Int>(index)}); }
         CHECK(any.build().as_list().size() == count);
     }
+}
+
+namespace
+{
+    /** Two containers of one type, where ``longer`` begins with ``shorter``. */
+    void check_shorter_is_less(const hgraph::Value &shorter, const hgraph::Value &longer)
+    {
+        CHECK_FALSE(shorter.view().equals(longer.view()));
+        CHECK_FALSE(longer.view().equals(shorter.view()));
+        CHECK(shorter.view().compare(longer.view()) == std::partial_ordering::less);
+        CHECK(longer.view().compare(shorter.view()) == std::partial_ordering::greater);
+        CHECK(shorter.view().equals(shorter.view()));
+        CHECK(longer.view().equals(longer.view()));
+    }
+
+    /** Two types of different field counts have no order. */
+    void check_never_equal(const hgraph::Value &shorter, const hgraph::Value &longer)
+    {
+        CHECK_FALSE(shorter.view().equals(longer.view()));
+        CHECK_FALSE(longer.view().equals(shorter.view()));
+        CHECK(shorter.view().compare(longer.view()) == std::partial_ordering::unordered);
+        CHECK(longer.view().compare(shorter.view()) == std::partial_ordering::unordered);
+    }
+}  // namespace
+
+TEST_CASE("lists of different lengths differ in both orders", "[hgraph#2626]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_descriptor<Int>::value_meta();
+    const auto  element  = ValuePlanFactory::instance().type_for(int_meta);
+
+    // The compact list, the tuple[int, ...] and the slot-backed list. The last
+    // shares the schema of the first, so the two also compare across layouts.
+    const auto *list_meta  = registry.list(int_meta);
+    const auto *tuple_meta = scalar_descriptor<HomogeneousTuple<Int>>::value_meta();
+    const auto  compact    = compact_list_type(element, *list_meta);
+    const auto  slots      = intern_value_type(*list_meta, mutable_list_plan(element), mutable_list_ops());
+    const auto  tuple      = compact_list_type(element, *tuple_meta);
+    const auto  make       = [&](const ValueTypeRef &type, std::initializer_list<Int> items, bool unset_tail = false) {
+        ListBuilder builder{element, *type.schema()};
+        for (const Int item : items) { builder.push_back(item); }
+        if (unset_tail) { builder.push_back_unset(); }
+        return builder.build(type);
+    };
+
+    for (const auto &[left, right] : {std::pair{compact, compact}, std::pair{slots, slots}, std::pair{tuple, tuple},
+                                      std::pair{compact, slots}, std::pair{slots, compact}})
+    {
+        check_shorter_is_less(make(left, {1}), make(right, {1, 2}));
+        check_shorter_is_less(make(left, {}), make(right, {1}));
+        // An unset element is still an element.
+        check_shorter_is_less(make(left, {1}), make(right, {1}, true));
+        check_shorter_is_less(make(left, {}), make(right, {}, true));
+        CHECK(make(left, {}).equals(make(right, {})));
+        CHECK(make(left, {1, 2}).equals(make(right, {1, 2})));
+    }
+
+    const auto nested = [&](std::initializer_list<Int> items) {
+        ListBuilder builder{compact, *registry.list(list_meta)};
+        builder.push_back(make(compact, items));
+        return builder.build();
+    };
+    check_shorter_is_less(nested({1}), nested({1, 2}));
+    check_shorter_is_less(nested({}), nested({1}));
+}
+
+TEST_CASE("queues and cyclic buffers of different lengths differ in both orders", "[hgraph#2626]")
+{
+    using namespace hgraph;
+
+    const auto element = ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta());
+    const auto queue   = [&](std::initializer_list<Int> items) {
+        QueueBuilder builder{element};
+        for (const Int item : items) { builder.push(item); }
+        return builder.build();
+    };
+    const auto cyclic = [&](std::initializer_list<Int> items) {
+        CyclicBufferBuilder builder{element, 3};
+        for (const Int item : items) { builder.push_back(item); }
+        return builder.build();
+    };
+    check_shorter_is_less(queue({1}), queue({1, 2}));
+    check_shorter_is_less(queue({}), queue({1}));
+    check_shorter_is_less(cyclic({1}), cyclic({1, 2}));
+    check_shorter_is_less(cyclic({}), cyclic({1}));
+}
+
+TEST_CASE("tuples and records of different lengths differ in both orders", "[hgraph#2626]")
+{
+    using namespace hgraph;
+
+    auto       &registry = TypeRegistry::instance();
+    const auto *int_meta = scalar_descriptor<Int>::value_meta();
+    const auto  make     = [](const ValueTypeMetaData *schema, std::initializer_list<Int> fields) {
+        BundleBuilder builder{ValuePlanFactory::instance().type_for(schema)};
+        std::size_t   index = 0;
+        for (const Int field : fields) { builder.set(index++, Value{field}); }
+        return builder.build();
+    };
+
+    const auto *no_items = registry.tuple({});
+    const auto *one_item = registry.tuple({int_meta});
+    const auto *two_items = registry.tuple({int_meta, int_meta});
+    check_never_equal(make(one_item, {1}), make(two_items, {1, 2}));
+    check_never_equal(make(one_item, {1}), make(two_items, {1}));
+    check_never_equal(make(no_items, {}), make(one_item, {1}));
+
+    const auto *no_fields  = registry.un_named_bundle({});
+    const auto *one_field  = registry.un_named_bundle({{"a", int_meta}});
+    const auto *two_fields = registry.un_named_bundle({{"a", int_meta}, {"b", int_meta}});
+    const auto *named_one  = registry.bundle("tests.lengths", "One", {{"a", int_meta}});
+    const auto *named_two  = registry.bundle("tests.lengths", "Two", {{"a", int_meta}, {"b", int_meta}});
+    check_never_equal(make(one_field, {1}), make(two_fields, {1, 2}));
+    check_never_equal(make(one_field, {1}), make(two_fields, {1}));
+    check_never_equal(make(no_fields, {}), make(one_field, {1}));
+    check_never_equal(make(named_one, {1}), make(named_two, {1, 2}));
+    // A named record compares with an unnamed one by its fields.
+    check_never_equal(make(named_one, {1}), make(two_fields, {1, 2}));
+    check_never_equal(make(one_field, {1}), make(named_two, {1, 2}));
+    CHECK(make(named_two, {1, 2}).equals(make(two_fields, {1, 2})));
+
+    // Of one type, the field that only one side has set decides.
+    for (const auto *schema : {two_items, two_fields, named_two})
+    {
+        CHECK_FALSE(make(schema, {1}).equals(make(schema, {1, 2})));
+        CHECK_FALSE(make(schema, {1, 2}).equals(make(schema, {1})));
+        CHECK_FALSE(make(schema, {}).equals(make(schema, {1})));
+        CHECK_FALSE(make(schema, {1}).equals(make(schema, {})));
+    }
+    CHECK_FALSE(make(named_two, {1}).equals(make(two_fields, {1, 2})));
+    CHECK_FALSE(make(two_fields, {1, 2}).equals(make(named_two, {1})));
 }
