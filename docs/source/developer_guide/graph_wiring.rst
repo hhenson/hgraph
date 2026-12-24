@@ -512,6 +512,13 @@ The observer and event interfaces are C++ APIs. Python may configure the bound
 native ``WiringTracer``, but cannot implement an observer or receive the event
 records through Python callbacks.
 
+The Python bridge keeps the last such probe of a graph, so that the selected
+overload takes it and the body is composed once. A body reads more than its
+input schemas while it is composed, such as the current ``DataEnvironment`` and
+service paths, so the probe serves only the use it was made for. It is reused
+only under the same top-level wiring, and it is dropped when the caller wires
+the graph inline instead, as ``map_`` over a fixed-size ``TSL`` does (#2632).
+
 Failure reports
 ~~~~~~~~~~~~~~~
 

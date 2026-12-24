@@ -170,6 +170,78 @@ def test_switch_reuses_inferred_output_between_overload_candidates():
     assert calls == 1  # the selected switch consumes its retained output probe
 
 
+def _graph_that_reads_a_wiring_choice():
+    """A graph whose body reads a choice of the caller, and that choice."""
+    choice = {}
+
+    @hg.graph
+    def scaled(value: hg.TS[int]) -> hg.TS[int]:
+        return value * choice["factor"]
+
+    return scaled, choice
+
+
+def _map_over_list(func):
+    @hg.graph
+    def mapped(values: hg.TSL[hg.TS[int], hg.Size[1]]) -> hg.TSL[hg.TS[int], hg.Size[1]]:
+        return hg.map_(func, values)
+
+    return mapped
+
+
+def _map_over_dict(func):
+    @hg.graph
+    def mapped(values: hg.TSD[str, hg.TS[int]]) -> hg.TSD[str, hg.TS[int]]:
+        return hg.map_(func, values)
+
+    return mapped
+
+
+@pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
+def test_a_run_does_not_take_the_output_probe_of_an_earlier_run(in_session):
+    from contextlib import nullcontext
+
+    from hgraph.notebook import session
+
+    scaled, choice = _graph_that_reads_a_wiring_choice()
+    with session() if in_session else nullcontext():
+        choice["factor"] = 2
+        assert hg.eval_node(_map_over_list(scaled), [{0: 1}]) == [{0: 2}]
+        choice["factor"] = 3
+        assert hg.eval_node(_map_over_dict(scaled), [{"a": 1}]) == [{"a": 3}]
+
+
+def test_a_map_does_not_take_the_output_probe_of_an_earlier_map():
+    scaled, choice = _graph_that_reads_a_wiring_choice()
+
+    @hg.graph
+    def app(
+        listed: hg.TSL[hg.TS[int], hg.Size[1]], keyed: hg.TSD[str, hg.TS[int]],
+    ) -> hg.TSD[str, hg.TS[int]]:
+        choice["factor"] = 2
+        hg.null_sink(hg.map_(scaled, listed))
+        choice["factor"] = 3
+        return hg.map_(scaled, keyed)
+
+    assert hg.eval_node(app, [{0: 1}], [{"a": 1}]) == [{"a": 3}]
+
+
+def test_a_run_does_not_take_the_probe_of_a_run_that_failed_to_wire():
+    scaled, choice = _graph_that_reads_a_wiring_choice()
+
+    @hg.graph
+    def wrong_output(
+        values: hg.TSL[hg.TS[int], hg.Size[1]],
+    ) -> hg.TSL[hg.TS[str], hg.Size[1]]:
+        return hg.map_(scaled, values)
+
+    choice["factor"] = 2
+    with pytest.raises(Exception):
+        hg.eval_node(wrong_output, [{0: 1}])
+    choice["factor"] = 3
+    assert hg.eval_node(_map_over_dict(scaled), [{"a": 1}]) == [{"a": 3}]
+
+
 def test_resolution_callable_signature_is_cached(monkeypatch):
     def resolver(mapping, scalar):
         return int

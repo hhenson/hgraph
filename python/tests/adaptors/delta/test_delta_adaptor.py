@@ -420,6 +420,34 @@ def test_tsd_delta_publisher_uses_only_the_writer_of_its_own_run(
     assert versions == [0, 0, 1, 1, 2]
 
 
+@pytest.mark.integration
+def test_tsd_delta_publisher_uses_only_the_path_of_its_own_run(tmp_path):
+    """A nested graph composed for one run must not bring its path to another."""
+    @hg.graph
+    def publish(tsd: hg.TSD[int, hg.TS[_Row]]) -> hg.TSB[
+            hg.stream.Stream[hg.stream.Data[datetime]]]:
+        return publish_tsd_to_delta_table("history", tsd, max_rows=100)
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    wires = {
+        first: lambda source: hg.null_sink(hg.map_(publish, hg.TSL.from_ts(source))),
+        second: lambda source: hg.null_sink(
+            hg.map_(publish, hg.TSD.from_ts(only=source))),
+    }
+    with hg.GlobalContext(hg.GlobalState()):
+        for path, wire in wires.items():
+            path.mkdir()
+
+            def register():
+                hg.register_adaptor(None, delta_write_adaptor_raw_impl)
+                hg.register_adaptor(f"{path}/", _capture_writer([]))
+
+            _publish_two_rows(path, register, wire=wire)
+
+    assert list(first.iterdir()) == []
+    assert list(second.iterdir()) == []
+
+
 def _expected_tsd_batch(rows, as_of):
     return pa.Table.from_pylist([
         {
