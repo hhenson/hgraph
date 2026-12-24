@@ -2374,6 +2374,10 @@ namespace hgraph
                 .to_python_impl = &input_to_python,
                 .delta_to_python_impl = &input_delta_to_python,
                 .value_as_delta_to_python_impl = &input_value_as_delta_to_python,
+                .moved_delta_to_python_impl =
+                    context->schema->kind == TSTypeKind::TSB
+                        ? &python_ops_detail::forwarder<&PythonOps::TSData::moved_bundle_delta_to_python>::call
+                        : &python_ops_detail::forwarder<&PythonOps::TSData::moved_list_delta_to_python>::call,
             };
             if (list_delta) {
                 context->ts_data_ops.removed_positions_impl = [](const void *root, const void *memory) {

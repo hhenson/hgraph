@@ -1609,6 +1609,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     .delta_to_python_impl      = &python_ops_detail::forwarder<&PythonOps::TSData::tss_delta_to_python>::call,
                     .value_as_delta_to_python_impl =
                         &python_ops_detail::forwarder<&PythonOps::TSData::tss_value_as_delta_to_python>::call,
+                    .moved_delta_to_python_impl =
+                        &python_ops_detail::forwarder<&PythonOps::TSData::moved_set_delta_to_python>::call,
                 };
                 set_ops.size_impl                      = &tss_size;
                 set_ops.slot_capacity_impl             = &tss_slot_capacity;
@@ -2935,6 +2937,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 base_ops.delta_to_python_impl = &python_ops_detail::forwarder<&PythonOps::TSData::tsd_delta_to_python>::call;
                 base_ops.value_as_delta_to_python_impl =
                     &python_ops_detail::forwarder<&PythonOps::TSData::tsd_value_as_delta_to_python>::call;
+                base_ops.moved_delta_to_python_impl =
+                    &python_ops_detail::forwarder<&PythonOps::TSData::moved_dict_delta_to_python>::call;
 
                 dict_ops.structural_delta_current_impl = &tsd_structural_delta_current;
                 dict_ops.child_at_slot_impl = &tsd_child_at_slot;

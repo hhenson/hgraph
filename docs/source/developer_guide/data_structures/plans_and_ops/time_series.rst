@@ -219,8 +219,10 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     ``Output`` roles. Data and Output select mutable role-specific ops; an
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
-    ``TS_DATA_OPS_ABI_VERSION`` is 33. Rebuild native extensions against TS
-    ABI 33 and value ABI 13. ABI 33 adds ``key_removed_impl`` to the set ops
+    ``TS_DATA_OPS_ABI_VERSION`` is 34. Rebuild native extensions against TS
+    ABI 34 and value ABI 13. ABI 34 adds ``moved_delta_to_python_impl``, the
+    Python delta of a position that a link moved
+    (see :doc:`../../python_bridge`). ABI 33 adds ``key_removed_impl`` to the set ops
     (see "TSS Storage" below). ABI 32 adds ``sample_has_delta``: false for a
     window, whose sample has no delta (TYPE-11, hgraph#2240), so a caller
     chooses a window's sampled read without exporting its value. ABI 31

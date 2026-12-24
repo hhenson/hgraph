@@ -151,7 +151,7 @@ registration signatures also prevent older unversioned callers from linking.
      - 13
      - ``include/hgraph/types/value/value_type_ref.h``
    * - ``TS_DATA_OPS_ABI_VERSION``
-     - 32
+     - 34
      - ``include/hgraph/types/time_series/ts_type_ref.h``
    * - ``NODE_OPS_ABI_VERSION``
      - 10

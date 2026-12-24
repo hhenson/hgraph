@@ -2010,6 +2010,16 @@ namespace hgraph::detail
                 }
                 return &ts_data_detail::capture_delta_ts;
             }();
+            const auto moved_delta = [&]() -> PyNewRef (*)(const detail::SampledMove &) {
+                switch (context.schema->kind)
+                {
+                case TSTypeKind::TSS: return &python_ops_detail::forwarder<&PythonOps::TSData::moved_set_delta_to_python>::call;
+                case TSTypeKind::TSD: return &python_ops_detail::forwarder<&PythonOps::TSData::moved_dict_delta_to_python>::call;
+                case TSTypeKind::TSL: return &python_ops_detail::forwarder<&PythonOps::TSData::moved_list_delta_to_python>::call;
+                case TSTypeKind::TSB: return &python_ops_detail::forwarder<&PythonOps::TSData::moved_bundle_delta_to_python>::call;
+                default: return &ts_data_detail::missing_moved_delta_to_python;
+                }
+            }();
             return TSDataOps{
                 .context                    = &context,
                 .kind                       = context.schema->kind,
@@ -2043,6 +2053,7 @@ namespace hgraph::detail
                 .delta_to_python_impl = &python_ops_detail::forwarder<&PythonOps::TSData::target_link_delta_to_python>::call,
                 .value_as_delta_to_python_impl =
                     &python_ops_detail::forwarder<&PythonOps::TSData::target_link_value_as_delta_to_python>::call,
+                .moved_delta_to_python_impl = moved_delta,
             };
         }
 
@@ -2230,6 +2241,8 @@ namespace hgraph::detail
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_key_set_to_python>::call;
             key_set_base_ops.value_as_delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_key_set_value_as_delta_to_python>::call;
+            key_set_base_ops.moved_delta_to_python_impl =
+                &python_ops_detail::forwarder<&PythonOps::TSData::moved_set_delta_to_python>::call;
             key_set_base_ops.delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_set_delta_to_python>::call;
             key_set_base_ops.capture_delta_impl = &ts_data_detail::capture_delta_tss;

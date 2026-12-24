@@ -28,6 +28,10 @@ namespace hgraph
 {
     class ValueTypeRef;
     struct ValueArraySource;
+    namespace detail
+    {
+        struct SampledMove;
+    }
 
     /** The three value-ops slots of one C++ scalar type, as the bridge
         registers them (``register_python_scalar_conversion<T>``). */
@@ -165,6 +169,14 @@ namespace hgraph
             ToPythonFn      input_bundle_value_as_delta_to_python{nullptr};
             ToPythonFn      input_list_value_as_delta_to_python{nullptr};
             ToPythonFn      target_link_value_as_delta_to_python{nullptr};
+            // The delta of a position that a link moved, one entry for each
+            // shape: what ``TSDataOps::moved_delta_to_python_impl`` forwards
+            // to. The pair of views carries both contexts (hgraph#2620).
+            using MovedDeltaToPythonFn = PyNewRef (*)(const detail::SampledMove &move);
+            MovedDeltaToPythonFn moved_set_delta_to_python{nullptr};
+            MovedDeltaToPythonFn moved_dict_delta_to_python{nullptr};
+            MovedDeltaToPythonFn moved_bundle_delta_to_python{nullptr};
+            MovedDeltaToPythonFn moved_list_delta_to_python{nullptr};
             DeltaToPythonFn fixed_bundle_delta_to_python{nullptr};
             FromPythonFn    fixed_list_from_python{nullptr};
             ToPythonFn      fixed_list_to_python{nullptr};

@@ -453,6 +453,9 @@ namespace hgraph::ts_data_plan_factory_detail
                     bundle
                         ? &python_ops_detail::forwarder<&PythonOps::TSData::fixed_bundle_value_as_delta_to_python>::call
                         : &python_ops_detail::forwarder<&PythonOps::TSData::fixed_list_value_as_delta_to_python>::call,
+                .moved_delta_to_python_impl =
+                    bundle ? &python_ops_detail::forwarder<&PythonOps::TSData::moved_bundle_delta_to_python>::call
+                           : &python_ops_detail::forwarder<&PythonOps::TSData::moved_list_delta_to_python>::call,
             };
             if (!bundle) ops.removed_positions_impl = &ListDeltaProjection<FixedTSDataContext>::removed_indices;
             ops.size_impl                   = &fixed_indexed_size;
