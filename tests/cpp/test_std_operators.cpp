@@ -1112,6 +1112,24 @@ namespace
         }
     };
 
+    struct FormatFloatGraph
+    {
+        static constexpr auto name = "format_float_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Float>> value)
+        {
+            return wire<stdlib::format_>(w, Str{"{}"}, value).as<TS<Str>>();
+        }
+    };
+
+    struct FloatToTextGraph
+    {
+        static constexpr auto name = "float_to_text_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Float>> value)
+        {
+            return wire<stdlib::convert, TS<Str>>(w, value);
+        }
+    };
+
     struct FormatBoolGraph
     {
         static constexpr auto name = "format_bool_graph";
@@ -5928,6 +5946,25 @@ TEST_CASE("std operators: a recorded rendering deviation keeps its native spelli
     CHECK_OUTPUT((eval_node<stdlib::str_, TSD<Str, TS<Int>>>(
                      values<Value>(dict_delta<Str, TS<Int>>({{"a", 1}})))),
                  values<Str>(Str{"{'a': 1}"}));
+}
+
+TEST_CASE("std operators: a NaN renders as nan whatever its sign bit (hgraph#2281)")
+{
+    stdlib::register_standard_operators();
+
+    // x86 sets the sign bit on ``inf - inf``; set it here, so that the test
+    // does not depend on the processor.
+    const Float nan      = std::copysign(std::numeric_limits<Float>::quiet_NaN(), -1.0);
+    const Str   expected = Str{"nan"};
+    REQUIRE(std::signbit(nan));
+
+    CHECK_OUTPUT(eval_node<stdlib::str_>(values<Float>(nan)), values<Str>(expected));
+    CHECK_OUTPUT(eval_node<FloatToTextGraph>(values<Float>(nan)), values<Str>(expected));
+    CHECK_OUTPUT(eval_node<FormatFloatGraph>(values<Float>(nan)), values<Str>(expected));
+    CHECK(Value{nan}.view().to_string() == "nan");
+    const Value converted =
+        ValueConversionRegistry::instance().convert(Value{nan}.view(), scalar_descriptor<Str>::value_meta());
+    CHECK(converted.view().checked_as<Str>() == expected);
 }
 
 TEST_CASE("std operators: a float renders as the shortest string that reads back")

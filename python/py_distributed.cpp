@@ -1,3 +1,4 @@
+#include "py_exception.h"
 #include "py_bindings.h"
 #include "py_wiring.h"
 
@@ -36,7 +37,7 @@ namespace hgraph::python_bridge
                 type = nb::cast<std::string>(nb::str(qualname));
             }
             throw std::runtime_error(std::string{"binary codec: cannot "} + what + " a Python '" + type +
-                                     "': " + error.what());
+                                     "': " + python_error_text(error));
         }
 
         void pickle_write(const void *value, const void *, std::string &out)

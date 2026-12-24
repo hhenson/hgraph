@@ -1029,19 +1029,40 @@ namespace hgraph
 
     namespace type_resolution_detail
     {
+        /** A TSB schema variable's constraints still apply to the pack it binds
+            (WIR-11): compared through references for an input, and exactly for
+            a requested output that states a REF, as the bare variable's are. */
+        template <fixed_string VarName, typename... C>
+        void require_allowed_tsb_field_pack(const TSValueTypeMetaData *pack, bool exact)
+        {
+            if constexpr (sizeof...(C) > 0)
+            {
+                const auto allows = [&](const TSValueTypeMetaData *constraint) {
+                    return exact ? time_series_schema_equivalent(pack, constraint)
+                                 : time_series_value_equivalent(pack, constraint);
+                };
+                if (!(allows(schema_descriptor<C>::ts_meta()) || ...))
+                {
+                    throw std::logic_error(
+                        fmt::format("type variable '{}' resolved outside its constraints", VarName.sv()));
+                }
+            }
+        }
+
         /** Bind a TSB schema variable to ``pack``, or check an earlier
             binding against the supplied pack. An earlier binding (bound up
             front, or by another parameter) matches the pack as supplied or
             ``also`` -- compared structurally, as the runtime matcher's TSB
             schema variable does (``tsb_schema_var_match``). */
-        template <fixed_string VarName>
+        template <fixed_string VarName, typename... C>
         void bind_tsb_field_pack(const TSValueTypeMetaData *pack, const TSValueTypeMetaData *also,
-                                 ResolutionMap &m)
+                                 bool exact_constraints, ResolutionMap &m)
         {
             if (pack == nullptr || pack->kind != TSTypeKind::TSB)
             {
                 throw std::logic_error(fmt::format("type variable '{}' requires a TSB", VarName.sv()));
             }
+            require_allowed_tsb_field_pack<VarName, C...>(pack, exact_constraints);
             if (const TSValueTypeMetaData *bound = m.find_ts(VarName.sv()))
             {
                 if (time_series_schema_equivalent(bound, pack) ||
@@ -1057,10 +1078,10 @@ namespace hgraph
         /** An input pack: the variable binds the dereferenced pack, and an
             earlier binding also matches the pack as supplied (see
             ts_unifier<TsVar>). */
-        template <fixed_string VarName>
+        template <fixed_string VarName, typename... C>
         void unify_tsb_field_pack(const TSValueTypeMetaData *c, ResolutionMap &m)
         {
-            bind_tsb_field_pack<VarName>(TypeRegistry::instance().dereference(c), unify_dereference(c), m);
+            bind_tsb_field_pack<VarName, C...>(TypeRegistry::instance().dereference(c), unify_dereference(c), false, m);
         }
 
         /** A requested output pack is the caller stating it, so its schema
@@ -1068,10 +1089,11 @@ namespace hgraph
             the runtime matcher's ``output_ts_pattern_match``. A REF around the
             whole bundle is followed: a bundle pattern cannot produce a
             reference. */
-        template <fixed_string VarName>
+        template <fixed_string VarName, typename... C>
         void unify_requested_tsb_field_pack(const TSValueTypeMetaData *c, ResolutionMap &m)
         {
-            bind_tsb_field_pack<VarName>(unify_dereference(c), nullptr, m);
+            c = unify_dereference(c);
+            bind_tsb_field_pack<VarName, C...>(c, nullptr, c != nullptr && TypeRegistry::contains_ref(c), m);
         }
 
         template <typename Field>
@@ -1106,7 +1128,7 @@ namespace hgraph
     {
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
-            type_resolution_detail::unify_tsb_field_pack<VarName>(c, m);
+            type_resolution_detail::unify_tsb_field_pack<VarName, C...>(c, m);
         }
     };
 
@@ -1138,7 +1160,7 @@ namespace hgraph
     {
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m, MatchMode = MatchMode::Strict)
         {
-            type_resolution_detail::unify_tsb_field_pack<VarName>(c, m);
+            type_resolution_detail::unify_tsb_field_pack<VarName, C...>(c, m);
         }
     };
 
@@ -1203,7 +1225,7 @@ namespace hgraph
     {
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
         {
-            type_resolution_detail::unify_requested_tsb_field_pack<VarName>(c, m);
+            type_resolution_detail::unify_requested_tsb_field_pack<VarName, C...>(c, m);
         }
     };
 
@@ -1212,7 +1234,7 @@ namespace hgraph
     {
         static void unify(const TSValueTypeMetaData *c, ResolutionMap &m)
         {
-            type_resolution_detail::unify_requested_tsb_field_pack<VarName>(c, m);
+            type_resolution_detail::unify_requested_tsb_field_pack<VarName, C...>(c, m);
         }
     };
 

@@ -1,8 +1,10 @@
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/runtime/evaluation_trace.h>
 #include <hgraph/runtime/executor.h>
+#include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/static_node.h>
+#include <hgraph/util/scope.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -87,4 +89,87 @@ TEST_CASE("evaluation trace: filter restricts output to matching node paths")
     {
         CHECK_THAT(line, Catch::Matchers::ContainsSubstring("trace_add_one"));
     }
+}
+
+namespace
+{
+    struct TraceSum
+    {
+        static constexpr auto name = "trace_sum";
+
+        static void eval(In<"a", TS<Int>> a, In<"b", TS<Int>, InputValidity::Unchecked> b,
+                         In<"c", TSS<Int>, InputValidity::Unchecked> c, Out<TS<Int>> out)
+        {
+            out.set(a.value() + (b.valid() ? b.value() : 0) + (c.valid() ? 1 : 0));
+        }
+    };
+
+    /** Ticks 1, 2, 3 in the first three cycles. */
+    struct TraceSteps
+    {
+        static void eval(In<"seed", TS<Int>> seed, NodeScheduler scheduler, State<Int> count, Out<TS<Int>> out)
+        {
+            const Int step = seed.modified() ? 1 : count.get() + 1;
+            count.set(step);
+            out.set(step);
+            if (step < 3) { scheduler.schedule(scheduler.now() + MIN_TD); }
+        }
+    };
+
+    struct TraceSecondOnly
+    {
+        static void eval(In<"step", TS<Int>> step, Out<TS<Int>> out)
+        {
+            if (step.value() == 2) { out.set(7); }
+        }
+    };
+
+    struct TraceFirstAndThird
+    {
+        static void eval(In<"step", TS<Int>> step, Out<TSS<Int>> out)
+        {
+            if (step.value() != 2) { out.add(step.value() + 3); }
+        }
+    };
+
+    /** The inputs ``trace_sum`` was traced with, one entry per evaluation. */
+    [[nodiscard]] std::vector<std::string> traced_inputs(bool print_all_values)
+    {
+        stdlib::register_standard_operators();
+        std::vector<std::string> inputs;
+        EvaluationTraceOptions   options;
+        options.filter = "trace_sum";
+        EvaluationTrace trace{std::move(options), [&](std::string_view line) {
+                                  const auto from = line.find("*inputs*=");
+                                  const auto to   = line.rfind(") [IN]");
+                                  if (from != line.npos && to != line.npos) { inputs.emplace_back(line.substr(from + 9, to - from - 9)); }
+                              }};
+        EvaluationTrace::set_print_all_values(print_all_values);
+        auto reset = make_scope_exit([]() noexcept { EvaluationTrace::set_print_all_values(false); });
+
+        Wiring     wiring;
+        const auto step = wire<TraceSteps>(wiring, wire<stdlib::const_>(wiring, Int{0}).as<TS<Int>>());
+        const auto sum  = wire<TraceSum>(wiring, step, wire<TraceSecondOnly>(wiring, step), wire<TraceFirstAndThird>(wiring, step));
+        static_cast<void>(wire<stdlib::null_sink>(wiring, sum));
+
+        GraphExecutorBuilder executor_builder;
+        executor_builder.graph_builder(std::move(wiring).finish()).add_lifecycle_observer(&trace);
+        GraphExecutorValue executor = executor_builder.make_executor();
+        executor.view().run();
+        return inputs;
+    }
+}  // namespace
+
+TEST_CASE("evaluation trace: print-all shows the value of each valid input that did not tick")
+{
+    CHECK(traced_inputs(false) == std::vector<std::string>{
+                                      "{'a': 1, 'b': <null>, 'c': {'added': {4}, 'removed': {}}}",
+                                      "{'a': 2, 'b': 7, 'c': <null>}",
+                                      "{'a': 3, 'b': <null>, 'c': {'added': {6}, 'removed': {}}}",
+                                  });
+    CHECK(traced_inputs(true) == std::vector<std::string>{
+                                     "{'a': 1, 'b': <UnSet>, 'c': {'added': {4}, 'removed': {}}}",
+                                     "{'a': 2, 'b': 7, 'c': {4}}",
+                                     "{'a': 3, 'b': 7, 'c': {'added': {6}, 'removed': {}}}",
+                                 });
 }

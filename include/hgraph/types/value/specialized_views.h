@@ -301,13 +301,7 @@ namespace hgraph
             void *element = ops_->mutable_element_at != nullptr
                                 ? ops_->mutable_element_at(ops_->context, mutable_data(), index)
                                 : const_cast<void *>(ops_->element_at(ops_->context, data(), index));
-            ValueView result{ops_->element_binding(ops_->context, data(), index), element};
-            // A live element with no in-place mutation (a compact container)
-            // comes back writable: it can be replaced whole, e.g. by a typed
-            // ``set`` of a mapped standard container. An unset element still
-            // throws from ``begin_mutation``.
-            if (result.valid() && !result.can_begin_mutation()) { return result; }
-            return result.begin_mutation();
+            return writable_element(ValueView{ops_->element_binding(ops_->context, data(), index), element});
         }
 
         [[nodiscard]] ValueView operator[](std::size_t index) const { return at(index); }
@@ -720,9 +714,8 @@ namespace hgraph
         [[nodiscard]] ValueView front() const
         {
             if (empty()) { throw std::out_of_range("MutableQueueView::front on empty queue"); }
-            return ValueView{queue_ops_->element_binding(queue_ops_->context, data(), 0),
-                             const_cast<void *>(queue_ops_->front(data()))}
-                .begin_mutation();
+            return writable_element(ValueView{queue_ops_->element_binding(queue_ops_->context, data(), 0),
+                                              const_cast<void *>(queue_ops_->front(data()))});
         }
 
         [[nodiscard]] std::size_t max_capacity() const noexcept { return schema()->fixed_size; }
@@ -979,6 +972,8 @@ namespace hgraph
          * Mutable view of the value at ``key``, creating a default-valued entry
          * when ``key`` is absent. Lets callers assign the value in place (e.g.
          * ``m.value(k).as_mutable_any().set(v)``) without building a temporary.
+         * A value with no in-place mutation (a compact container) comes back
+         * writable, to be replaced whole, as ``writable_element`` says.
          */
         [[nodiscard]] ValueView value(const ValueView &key) const
         {
@@ -987,7 +982,7 @@ namespace hgraph
             void       *slot = specialized_view_detail::require_mutation_hook(
                 ops->value_or_emplace, "MutableMapView", "value", "value_or_emplace")(
                 nullptr, mutable_data(), key.data());
-            return ValueView{ops->value_binding(nullptr, mutable_data()), slot}.begin_mutation();
+            return writable_element(ValueView{ops->value_binding(nullptr, mutable_data()), slot});
         }
 
         /** Remove ``key`` if present; returns whether a key was removed. */

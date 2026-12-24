@@ -508,7 +508,9 @@ class _LifecyclePlan:
             elif code == "s":
                 entries.append(("s", param))
         self.entries = tuple(entries)
-        self.config = "".join(codes)
+        self.config = _config_string(codes, [
+            param.name for param in parameters
+            if param.kind is inspect.Parameter.KEYWORD_ONLY])
 
 
 def _is_stop_output(phase, param):
@@ -1744,14 +1746,15 @@ class _Generator:
             keyword_names=True,
         )
         config = _config_string(layout, keyword_names)
-        stop_layout, stop_scalars = [], []
+        stop_layout, stop_scalars, stop_keyword_names = [], [], []
         if self._stop_fn is not None:
-            stop_layout, stop_scalars, _, _ = _lifecycle_layout(
+            stop_layout, stop_scalars, stop_keyword_names, _ = _lifecycle_layout(
                 inspect.signature(self._stop_fn, eval_str=True).parameters.values(),
                 annotation_of=self._stop_annotation,
                 scalar_for=lambda parameter: _bound_or_default(
                     bound_call, parameter,
                     f"{self.__name__}.stop: scalar '{parameter.name}' is not supplied by the generator call"),
+                keyword_names=True,
             )
         return wire(
             "__py_generator",
@@ -1761,7 +1764,7 @@ class _Generator:
             scalars=_hgraph.any_list(scalars),
             stop_fn=_node_ref(self._stop_fn or self.fn),
             stop_enabled=self._stop_fn is not None,
-            stop_config="".join(stop_layout),
+            stop_config=_config_string(stop_layout, stop_keyword_names),
             stop_scalars=_hgraph.any_list(stop_scalars),
             output_type=out_tp,
         )

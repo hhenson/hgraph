@@ -151,7 +151,7 @@ registration signatures also prevent older unversioned callers from linking.
      - 13
      - ``include/hgraph/types/value/value_type_ref.h``
    * - ``TS_DATA_OPS_ABI_VERSION``
-     - 32
+     - 34
      - ``include/hgraph/types/time_series/ts_type_ref.h``
    * - ``NODE_OPS_ABI_VERSION``
      - 10
@@ -291,7 +291,9 @@ argument** to every slot. Groups of slots:
      the factories select them once. Consolidating would re-architect
      the factory split for locality alone; navigate via this catalogue.
    - Compact container storages carry their element binding both in the
-     plan's state and per instance (8+ bytes each). Removing the copy
+     plan's state and per instance (8+ bytes each). Default construction
+     copies it from the state, so a default container is an empty container
+     of its type: equal to itself and to a built empty one, and hashable. Removing the copy
      means per-instantiation ops contexts instead of shared statics —
      deferred until a measured need; do not add new per-instance
      duplicates.

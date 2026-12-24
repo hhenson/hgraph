@@ -809,6 +809,28 @@ TEST_CASE("dmap_ recovery: a worker process serves the control frames", "[checkp
     }
 }
 
+TEST_CASE("dmap_ recovery: a worker that cannot start refuses a first frame of either kind", "[checkpoint][dmap]")
+{
+    stdlib::register_standard_operators();
+    hgraph_test::register_distributed_test_recipes();
+    const auto recipe = prepared_worker_recipe_key(hgraph_test::prepared_failing_start_name, 0, 1);
+    const auto slots  = prepared_worker_recipe(hgraph_test::prepared_failing_start_name)->build(0, 1, {}).slots;
+    const auto why    = Catch::Matchers::ContainsSubstring("cannot open feed file /data/x.csv");
+    const auto first  = [&](const std::string &frame) {
+        WorkerProcess worker = spawn_worker(HGRAPH_TEST_WORKER_PROGRAM, recipe, MIN_ST, MIN_ST + TimeDelta{10000});
+        worker.channel().send(frame);
+        std::string payload;
+        REQUIRE(worker.channel().receive(payload));
+        CHECK(worker.wait_for_exit() == 0);
+        return payload;
+    };
+
+    CycleRequest request;
+    request.evaluation_time = MIN_ST;
+    CHECK_THAT(decode_reply(slots, first(encode_request(slots, request))).error, why);
+    CHECK_THROWS_WITH(decode_checkpoint_reply(first(encode_checkpoint_frame())), why);
+}
+
 TEST_CASE("dmap_ recovery: the frame limit bounds a worker's image, and is configurable",
           "[checkpoint][dmap]")
 {

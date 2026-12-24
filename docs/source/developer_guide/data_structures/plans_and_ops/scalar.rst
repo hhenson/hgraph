@@ -477,7 +477,10 @@ the interned schema. Its forms:
   canonical spelling is accepted, so each type has one cache entry; and the
   cache is also the admission set -- after 4096 distinct forms a new one is
   refused before it is parsed, so decoding interns a bounded number of
-  schemas.
+  schemas. The codecs write a type through ``encode_type_value``, which
+  refuses a name outside the reader's two bounds, so a value that is stored can
+  be loaded. Hashing and display use ``serialise_type_value``, which has no
+  bound.
 
 A plain ``TS[T]`` may expose a read-only ``TS[Optional[T]]`` output alternative.
 Its nullable value ops borrow the source's value and its TS ops share tracking.

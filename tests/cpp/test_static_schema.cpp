@@ -7,7 +7,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/static_schema.h>
+#include <hgraph/types/value/value.h>
 
 #include <cstdint>
 #include <string>
@@ -427,4 +429,27 @@ TEST_CASE("static_schema: Edge registers recursive NominalBundles as closures", 
     CHECK(owned_target(add, 0) == expr);
     CHECK(registry.value_is_a(add, expr));
     CHECK(registry.bundle("tests.static_edge", "Add", {{"lhs", registry.owned(expr)}}, {expr}) == add);
+}
+
+TEST_CASE("static_schema: a generic Bundle prints its own name, not the end of its argument's")
+{
+    using namespace hgraph;
+    static_cast<void>(TypeRegistry::instance().register_scalar<Int>("int"));
+
+    using Node      = NominalBundle<"tests.label", "Node", false, BundleParents<>, BundleArguments<>, Field<"id", Int>>;
+    using OfFloat   = NominalBundle<"tests.label", "Pair", false, BundleParents<>, BundleArguments<Float>, Field<"id", Int>>;
+    using OfNode    = NominalBundle<"tests.label", "Pair", false, BundleParents<>, BundleArguments<Node>, Field<"id", Int>>;
+    using OfTwo     = NominalBundle<"tests.label", "Both", false, BundleParents<>, BundleArguments<Node, OfNode>, Field<"id", Int>>;
+    const auto text = [](const ValueTypeMetaData *meta) { return Value{ValuePlanFactory::instance().type_for(meta)}.to_string(); };
+
+    CHECK(text(scalar_descriptor<Node>::value_meta()) == "Node(id=<unset>)");
+    CHECK(text(scalar_descriptor<OfFloat>::value_meta()) == "Pair[float](id=<unset>)");
+    CHECK(text(scalar_descriptor<OfNode>::value_meta()) == "Pair[tests.label::Node](id=<unset>)");
+    CHECK(text(scalar_descriptor<OfTwo>::value_meta()) ==
+          "Both[tests.label::Node, tests.label::Pair[tests.label::Node]](id=<unset>)");
+
+    // A specialization can come before the name too (hgraph#2608).
+    auto       &registry = TypeRegistry::instance();
+    const auto *leading  = registry.bundle("tests.label::[TS[tests.label::Node]]::Answer", {{"id", registry.value_type("int")}});
+    CHECK(text(leading) == "Answer(id=<unset>)");
 }

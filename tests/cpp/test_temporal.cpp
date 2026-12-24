@@ -874,3 +874,62 @@ TEST_CASE("tenor distinguishes signed calendar counts from business days", "[tem
     CHECK(registry.time_series_type("TS[tenor]") == schema_descriptor<TS<Tenor>>::ts_meta());
     CHECK(registry.time_series_type("TSS[tenor]") == schema_descriptor<TSS<Tenor>>::ts_meta());
 }
+
+TEST_CASE("scaling a duration by a double rounds the exact result once")
+{
+    constexpr std::int64_t largest  = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t smallest = std::numeric_limits<std::int64_t>::min();
+    const auto times = [](std::int64_t count, double factor) { return checked_multiply(Duration{count}, factor).count(); };
+    const auto over  = [](std::int64_t count, double divisor) { return checked_divide(Duration{count}, divisor).count(); };
+
+    // The expected values are Python's: timedelta(microseconds=count) * factor.
+    CHECK(times(1266427604390202, 1.359) == 1721075114366285);
+    CHECK(times(-2497164705525, 0.7) == -1748015293867);
+    CHECK(times(9007199254740993, 1.0) == 9007199254740993);
+    CHECK(over(9007199254740993, 1.0) == 9007199254740993);
+
+    // The ends of the range, and one step past them.
+    CHECK(times(largest, 1.0) == largest);
+    CHECK(times(largest, -1.0) == -largest);
+    CHECK(times(smallest, 1.0) == smallest);
+    CHECK(over(largest, 1.0) == largest);
+    CHECK(over(smallest, 1.0) == smallest);
+    CHECK(times(std::int64_t{1} << 62, -2.0) == smallest);
+    CHECK_THROWS_AS(times(std::int64_t{1} << 62, 2.0), std::overflow_error);
+    CHECK_THROWS_AS(times(smallest, -1.0), std::overflow_error);
+    CHECK_THROWS_AS(over(smallest, -1.0), std::overflow_error);
+    CHECK_THROWS_AS(times(largest, std::nextafter(1.0, 2.0)), std::overflow_error);
+    CHECK_THROWS_AS(times(largest, 2.0), std::overflow_error);
+    CHECK_THROWS_AS(times(largest, 2.0000000000000004), std::overflow_error);
+    CHECK_THROWS_AS(times(1, 0x1p63), std::overflow_error);
+    CHECK_THROWS_AS(times(1, std::numeric_limits<double>::max()), std::overflow_error);
+    CHECK_THROWS_AS(over(1, std::numeric_limits<double>::denorm_min()), std::overflow_error);
+    CHECK(times(-1, 0x1p63) == smallest);
+
+    // Ties go to even, and a result just off a tie does not.
+    CHECK(times(5, 0.5) == 2);
+    CHECK(times(7, 0.5) == 4);
+    CHECK(times(-5, 0.5) == -2);
+    CHECK(over(5, 2.0) == 2);
+    CHECK(over(7, -2.0) == -4);
+    CHECK(times(1, std::nextafter(0.5, 1.0)) == 1);
+    CHECK(times(1, std::nextafter(0.5, 0.0)) == 0);
+    CHECK(times(std::int64_t{1} << 62, 0x1p-63) == 0);
+    CHECK(times((std::int64_t{1} << 62) + 1, 0x1p-63) == 1);
+    CHECK(times(std::int64_t{3} << 61, 0x1p-62) == 2);
+    CHECK(times(largest, 0x1p-64) == 0);
+    CHECK(times(smallest, 0x1p-64) == 0);
+    CHECK(over(largest, 0x1p64) == 0);
+    CHECK(over(smallest, 0x1p64) == 0);
+    CHECK(over(smallest, 0x1.fffffffffffffp63) == -1);
+
+    CHECK(times(largest, std::numeric_limits<double>::denorm_min()) == 0);
+    CHECK(over(largest, std::numeric_limits<double>::max()) == 0);
+    CHECK(over(largest, std::numeric_limits<double>::infinity()) == 0);
+    CHECK(times(0, 1e300) == 0);
+    CHECK(times(largest, 0.0) == 0);
+    CHECK(over(0, 1e-300) == 0);
+    CHECK_THROWS_AS(times(0, std::numeric_limits<double>::infinity()), std::invalid_argument);
+    CHECK_THROWS_AS(over(1, 0.0), std::invalid_argument);
+    CHECK_THROWS_AS(over(1, std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+}

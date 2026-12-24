@@ -1674,7 +1674,7 @@ namespace hgraph::python_bridge
                 }
             }
             Value delta = py_to_delta(value, view.schema());
-            apply_delta(view, delta.view());
+            if (delta.has_value()) { apply_delta(view, delta.view()); }
         }
 
         [[nodiscard]] PyRecordableState child(nb::handle key) const

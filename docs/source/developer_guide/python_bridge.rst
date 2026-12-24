@@ -647,6 +647,15 @@ Value and reference crossings
     the direct and per-key rebind contracts that hgraph keeps as
     documented differences from TYPE-11 (ruling on hgraph#2248;
     hgraph#2240).
+  * A position whose link, or a link above it, re-pointed reads its delta
+    against what the input showed there before (TS-15).
+    ``sampled_move_delta_to_python`` takes the pair of views, prior and
+    current. Data with no prior view, or with no set or dictionary in it,
+    reads its sampled value as above. Everything else goes through the
+    current endpoint's ``TSDataOps::moved_delta_to_python_impl``, which its
+    factory selects once by shape, and each child goes back through its own
+    pair and its own operation (hgraph#2620). A structural strategy that
+    installs none throws; the bridge switches on no kind.
   * A PEP 695 alias that names an ``Optional`` is looked through before the
     annotation is read, so ``TS[Maybe]`` of ``type Maybe = int | None`` is
     ``TS[Optional[int]]``.

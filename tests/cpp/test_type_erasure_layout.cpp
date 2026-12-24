@@ -98,10 +98,11 @@ TEST_CASE("current type-erasure records retain their baseline layouts")
     // ABI 31 adds the producer current-state delta view.
     // ABI 32 adds sample_has_delta (a window's sample has no delta).
     // ABI 33 adds the set removal lookup by key.
-    static_assert(TS_DATA_OPS_ABI_VERSION == 33);
+    // ABI 34 adds moved_delta_to_python_impl (hgraph#2620).
+    static_assert(TS_DATA_OPS_ABI_VERSION == 34);
     static_assert(sizeof(TSWDataOps) == sizeof(TSDataOps) + 18 * sizeof(void *),
                   "TSWDataOps changed shape: update the TSData ABI ledger");
-    static_assert(sizeof(TSDataOps) == 296,
+    static_assert(sizeof(TSDataOps) == 304,
                   "TSDataOps changed shape: bump TS_DATA_OPS_ABI_VERSION and this size");
     static_assert(std::is_same_v<decltype(TSDataLayout::canonical_delta_binding), ValueTypeRef>);
     static_assert(std::is_same_v<decltype(TSDataOps::python_family), PythonTSDataFamily>);

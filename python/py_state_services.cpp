@@ -225,11 +225,17 @@ namespace hgraph::python_bridge
             if (logger_kwarg_truthy(kwargs, "exc_info", exception_default))
             {
                 nb::tuple details;
-                if (PyObject *value = PyDict_GetItemString(kwargs.ptr(), "exc_info");
-                    value != nullptr && PyTuple_Check(value) != 0 &&
-                    PyTuple_Size(value) == 3)
+                PyObject *value = PyDict_GetItemString(kwargs.ptr(), "exc_info");
+                if (value != nullptr && PyTuple_Check(value) != 0 && PyTuple_Size(value) == 3)
                 {
                     details = nb::borrow<nb::tuple>(nb::handle(value));
+                }
+                else if (value != nullptr && PyExceptionInstance_Check(value))
+                {
+                    // Python's logging takes the exception itself, which may
+                    // no longer be the one being handled.
+                    const nb::handle error{value};
+                    details = nb::make_tuple(error.type(), error, nb::object(error.attr("__traceback__")));
                 }
                 else
                 {

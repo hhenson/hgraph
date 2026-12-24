@@ -177,7 +177,7 @@ namespace hgraph
         void write_type(const BinaryConverter &, const ValueView &view, BinaryWriter &writer)
         {
             auto      &out  = writer.out;
-            const auto text = serialise_type_value(view.checked_as<TypeCarrier>());
+            const auto text = encode_type_value(view.checked_as<TypeCarrier>());
             write_varint(text.size(), out);
             out.append(text);
         }

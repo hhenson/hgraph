@@ -4,10 +4,12 @@
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_type_meta_data.h>
 #include <hgraph/types/utils/counted_mutex.h>
+#include <hgraph/util/scope.h>
 
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <mutex>
@@ -113,8 +115,9 @@ namespace hgraph
     {
         // Bounds for decoding a name that may come from an untrusted peer
         // (a type value in a REST payload): a name no longer than
-        // ``max_name_length`` and nested no deeper than ``max_depth`` -- a
-        // registry-printed name is far inside both.
+        // ``max_name_length`` and nested no deeper than ``max_depth``. The
+        // registry can print a name outside both (an un-named TSB of many
+        // fields), so ``encode_type_value`` holds a writer to the same bounds.
         constexpr std::size_t max_name_length = 1024;
         constexpr int         max_depth       = 32;
 
@@ -341,6 +344,38 @@ namespace hgraph
                 if (*type.size() == unbounded_tsl_size) { return "size:-1"; }
                 return "size:" + std::to_string(*type.size());
         }
+    }
+
+    std::string encode_type_value(const TypeCarrier &type)
+    {
+        std::string text = serialise_type_value(type);
+        if (type.kind() != ResolutionKind::TimeSeries && type.kind() != ResolutionKind::Scalar) { return text; }
+
+        const std::string_view name = std::string_view{text}.substr(text.find(':') + 1);
+        int                    nesting = 0;
+        int                    deepest = 0;
+        for (const char c : name)
+        {
+            if (c == '[' || c == '{') { deepest = std::max(deepest, ++nesting); }
+            else if (c == ']' || c == '}') { --nesting; }
+        }
+        // The reader descends at most one level per bracket. It stops at a
+        // registered name, though, whose own brackets then do not count: only
+        // the reader can say how deep a name with more brackets really goes.
+        if (name.size() > max_name_length || deepest > max_depth)
+        {
+            annotate_on_exception<std::invalid_argument>(
+                [&] {
+                    if (type.kind() == ResolutionKind::TimeSeries) { static_cast<void>(parse_ts(name, 0)); }
+                    else { static_cast<void>(parse_value(name, 0)); }
+                },
+                [&](const std::invalid_argument &error) {
+                    throw std::invalid_argument(fmt::format(
+                        "type value: '{}...' cannot be written, because it could not be read back: {}",
+                        name.substr(0, 64), error.what()));
+                });
+        }
+        return text;
     }
 
     TypeCarrier parse_type_value(std::string_view serialised)
