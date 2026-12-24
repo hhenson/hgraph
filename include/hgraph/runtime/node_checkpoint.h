@@ -79,6 +79,22 @@ namespace hgraph
          * image selection. A parent component's image may include both ends
          * of a dependency that an inner-only image must refuse. */
         std::vector<std::string> input_components{};
+        /** The signature with the constant as it is read now, where 0.9.41 read
+         * it another way (hgraph#2650); empty elsewhere. ``signature`` then has
+         * the constant of 0.9.41, and is what an owner of this node signs. A
+         * new image records this one, so it tells the two constants apart. */
+        std::string present_signature{};
+
+        /** What a new image of this node records. */
+        [[nodiscard]] const std::string &recorded_signature() const noexcept
+        {
+            return present_signature.empty() ? signature : present_signature;
+        }
+        /** Whether an image that recorded ``saved`` is one of this node. */
+        [[nodiscard]] bool accepts_signature(std::string_view saved) const noexcept
+        {
+            return saved == signature || (!present_signature.empty() && saved == present_signature);
+        }
     };
 
     struct HGRAPH_CLASS_EXPORT EndpointBindingCheckpoint

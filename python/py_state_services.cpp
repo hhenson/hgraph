@@ -835,9 +835,12 @@ namespace hgraph::python_bridge
         {
             WiringArg arg;
             arg.kind         = WiringArg::Kind::Scalar;
-            arg.scalar_value = py_to_value_as(key, key_type);
+            ReleasedReader reader;
+            arg.scalar_value = reader.read_with([&] { return py_to_value_as(key, key_type); });
             arg.scalar_meta  = key_type;
-            const std::array<WiringArg, 1> args{std::move(arg)};
+            const std::array<WiringArg, 1>      args{std::move(arg)};
+            const manifest::ReleasedForms       released = reader.finish();
+            const manifest::ReleasedFormsScope  released_scope{released};
             key_ref = wire_operator(w.wiring_ref(), "const", args, true,
                                     TypeRegistry::instance().ts(key_type)).output.erased();
         }
@@ -1667,13 +1670,18 @@ namespace hgraph::python_bridge
         const auto type = ValuePlanFactory::instance().type_for(schema);
         Value      result{type};
         MutableListView list{result.begin_mutation()};
+        ReleasedReader reader;
         for (nb::handle item : values)
         {
             Value boxed_value{ValuePlanFactory::instance().type_for(registry.any())};
-            MutableAnyView{boxed_value.begin_mutation()}.set(py_to_value(item));
+            MutableAnyView{boxed_value.begin_mutation()}.set(reader.read(item));
             list.push_back(boxed_value.view());
         }
-        return PyScalarValue{std::move(result)};
+        if (reader.differs())
+        {
+            for (std::size_t index = 0; index < list.size(); ++index) { reader.same(list.at(index).as_any().get()); }
+        }
+        return PyScalarValue{std::move(result), reader.finish()};
     });
 
     nb::class_<PyLogger>(

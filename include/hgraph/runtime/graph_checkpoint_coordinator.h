@@ -55,8 +55,10 @@ namespace hgraph
         GraphCheckpointCoordinator(const GraphCheckpointCoordinator &) = delete;
         GraphCheckpointCoordinator &operator=(const GraphCheckpointCoordinator &) = delete;
 
-        /** Identities and contract signatures only: what an image must match. */
-        [[nodiscard]] GraphCheckpointImage shape(const GraphView &graph);
+        /** Identities and contract signatures only: what an image must match.
+         * ``released``: what an image of 0.9.41 must match, which differs where
+         * a constant is read another way now (``NodeCheckpointIdentity::present_signature``). */
+        [[nodiscard]] GraphCheckpointImage shape(const GraphView &graph, bool released = false);
         /** The owned image at ``graph.evaluation_time()``, a completed cycle. */
         [[nodiscard]] GraphCheckpointImage capture(const GraphView &graph);
         /** Import ``image`` into the unstarted ``graph``. Every restored

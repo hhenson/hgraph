@@ -1,8 +1,10 @@
 #include "ts_child_delta.h"
 
+#include <hgraph/manifest/released_forms.h>
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
 #include <hgraph/python/native_scalar_registration.h>
+#include <hgraph/python/released_reading.h>
 
 #include <hgraph/types/metadata/value_type_meta_data.h>
 #include <hgraph/types/time_series/ts_data/ops.h>
@@ -17,6 +19,7 @@ namespace hgraph::python_bridge
     namespace
     {
         thread_local bool g_exporting_output_delta = false;
+        thread_local ReleasedReadingScope *g_released_reading = nullptr;
         // Every conversion entry point is in this unit, so linking any of
         // them links this initializer and, through it, the provider table
         // (``python_ops.cpp``). That is what makes the conversions active in
@@ -30,6 +33,27 @@ namespace hgraph::python_bridge
             return true;
         }();
     }  // namespace
+
+    ReleasedReadingScope::ReleasedReadingScope(bool released) noexcept
+        : enclosing_(std::exchange(g_released_reading, this)), released_(released)
+    {
+    }
+
+    ReleasedReadingScope::~ReleasedReadingScope() { g_released_reading = enclosing_; }
+
+    bool read_as_released() noexcept
+    {
+        // A Python object that a scalar keeps is read when it is signed.
+        if (g_released_reading == nullptr) { return manifest::sign_as_released(); }
+        g_released_reading->differs_ = true;
+        return g_released_reading->released_;
+    }
+
+    bool read_duration_as_released(std::int64_t present, std::int64_t released)
+    {
+        if (g_released_reading != nullptr) { g_released_reading->durations_.emplace_back(present, released); }
+        return read_as_released();
+    }
 
     nb::object take(PyNewRef result)
     {

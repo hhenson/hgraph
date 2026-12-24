@@ -24,6 +24,8 @@
 #include <limits>
 #include <optional>
 
+#include <hgraph/python/released_reading.h>
+
 #include <nanobind/stl/detail/chrono.h>
 
 [[nodiscard]] constexpr bool python_datetime_representable(
@@ -263,9 +265,16 @@ public:
         is_float = PyFloat_Check(src.ptr());
 #endif
         if (is_float) {
-            const auto rounded = python_float_seconds(PyFloat_AsDouble(src.ptr()));
+            const double seconds = PyFloat_AsDouble(src.ptr());
+            auto rounded = python_float_seconds(seconds);
             if (!rounded)
                 return false;
+            // 0.9.41 cut the seconds off below the microsecond, and a
+            // checkpoint of it signs the constant it read that way.
+            const std::chrono::microseconds truncated{static_cast<std::int64_t>(seconds * 1e6)};
+            if (*rounded != truncated &&
+                hgraph::python_bridge::read_duration_as_released(rounded->count(), truncated.count()))
+                rounded = truncated;
             value = type(ch::duration_cast<duration_t>(*rounded));
             return true;
         }

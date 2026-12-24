@@ -80,8 +80,10 @@ namespace hgraph
         if (impl_->config->load) { impl_->loaded = impl_->config->load(); }
         if (!impl_->loaded) { return; }
         const auto &saved = *impl_->loaded;
+        const auto &revision = impl_->config->revision;
         if (saved.version != ComponentCheckpoint::current_version || saved.component_id != impl_->config->component_id ||
-            saved.graph_signature != GraphCheckpointCoordinator::signature(expected, impl_->config->revision))
+            (saved.graph_signature != GraphCheckpointCoordinator::signature(expected, revision) &&
+             saved.graph_signature != GraphCheckpointCoordinator::signature(impl_->coordinator->shape(graph, true), revision)))
         {
             throw std::runtime_error("component checkpoint: incompatible component, revision or graph signature");
         }
