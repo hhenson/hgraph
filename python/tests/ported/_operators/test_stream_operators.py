@@ -33,6 +33,7 @@ from hgraph import (
     drop,
     WindowResult,
     window,
+    WiringError,
     MIN_ST,
     TSB,
     gate,
@@ -1131,6 +1132,25 @@ def test_window_timedelta():
     ]
 
     assert eval_node(g, [1, 2, 3, 4, 5], MIN_TD * 2, MIN_TD) == expected
+
+
+@pytest.mark.parametrize("period", [-1, timedelta(microseconds=-1)])
+def test_window_rejects_a_negative_period(period):
+    @graph
+    def g(ts: TS[int]) -> TSB[WindowResult]:
+        return window(ts, period)
+
+    with pytest.raises(WiringError, match="window: period must not be negative"):
+        eval_node(g, [1, 2])
+
+
+def test_batch_with_a_negative_buffer_length_has_no_room():
+    @graph
+    def g(condition: TS[bool], ts: TS[int]) -> TS[tuple[int, ...]]:
+        return batch(condition, ts, MIN_TD, buffer_length=-1)
+
+    with pytest.raises(Exception, match="batch buffer length exceeded"):
+        eval_node(g, [False], [1])
 
 
 def test_to_window_removed_int():

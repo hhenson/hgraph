@@ -481,6 +481,41 @@ def test_dispatch_reports_ambiguous_multiple_inheritance():
         eval_node(app, [Hybrid()])
 
 
+def test_dispatch_reaches_the_case_of_a_sibling_class():
+    """A ``TS[Left]`` can hold a value that is a ``Right`` too (hgraph#2367)."""
+
+    class Animal(CompoundScalar): ...
+
+    class Left(Animal): ...
+
+    class Right(Animal): ...
+
+    class Other(Animal): ...
+
+    class Hybrid(Left, Right): ...
+
+    def app_over(*cases):
+        @dispatch
+        def sound(animal: TS[Animal]) -> TS[str]:
+            return const("default")
+
+        for case in cases:
+            @graph(overloads=sound)
+            def one(animal: TS[case]) -> TS[str]:
+                return const(case.__name__)
+
+        @graph
+        def app(animal: TS[Left]) -> TS[str]:
+            return sound(animal)
+
+        return app
+
+    assert eval_node(app_over(Right), [Hybrid(), Left()]) == ["Right", "default"]
+    assert eval_node(app_over(Other), [Hybrid(), Left()]) == ["default", None]
+    with pytest.raises(RuntimeError, match="Ambiguous dispatch"):
+        eval_node(app_over(Left, Right), [Hybrid()])
+
+
 def test_dispatch_prefers_a_later_exact_multiple_inheritance_case():
     class Animal(CompoundScalar): ...
 

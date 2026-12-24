@@ -462,7 +462,9 @@ namespace hgraph::stdlib
             constexpr auto day = std::chrono::days{1};
             if (start > end)
             {
-                if (now < end) { start -= day; }
+                // Both ends are in the window, so at its exact end this is
+                // still the window that opened yesterday.
+                if (now <= end) { start -= day; }
                 else { end += day; }
             }
             if (now < start)

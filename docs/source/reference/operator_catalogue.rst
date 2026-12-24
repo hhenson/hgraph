@@ -89,7 +89,7 @@ are fixed when the graph is built.
    Policy used when adding a calendar period to a date whose day does not exist in the target month. Optional in overloads that show ``= ...``.
 
 ``__strict__`` : scalar; ``bool``
-   When true, wait until both operands are valid. Non-strict overloads may forward the valid operand when the other is absent. Optional in overloads that show ``= ...``.
+   Accepted by the tuple overload only. When true, the default, wait until both tuples are valid; when false, forward the valid one while the other is absent. Optional in overloads that show ``= ...``.
 
 Returns
 ~~~~~~~
@@ -390,7 +390,7 @@ Accepted native overloads
 ``batch``
 ---------
 
-Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if a positive ``buffer_length`` is exceeded.
+Queue ticks while ``condition`` is false, then drain them in batches separated by ``delay``. Raises if ``buffer_length`` is exceeded; zero or less leaves no room.
 
 Python exposure: lazy native operator proxy.
 
@@ -769,7 +769,7 @@ Accepted native overloads
 ``combine``
 -----------
 
-Build one composite time-series value from component ports. The selected output type determines whether inputs become tuple/list elements, bundle fields, mapping entries, set members, temporal components, or JSON fields. Strict structural forms wait for every required component to become valid.
+Build one composite time-series value from component ports. The selected output type determines whether inputs become tuple/list elements, bundle fields, mapping entries, set members, temporal components, or JSON fields. Strict structural forms wait for every required component to become valid. A date or duration that its components put out of range raises.
 
 Python entry point: ``combine(*args, **kwargs)`` (explicit helper).
 
@@ -1570,7 +1570,7 @@ Accepted native overloads
 ``dispatch_``
 -------------
 
-``dispatch_`` — select a child graph from the active concrete Bundle leaf types of one or more ``TS[Bundle]`` arguments. The small native selector feeds the existing ``switch_`` runtime; branch arguments are checked-downcast to their declared case types inside the child graph. @note The selector retains O(C·A) type pointers for C cases and A dispatch arguments. Per-tick selection is O(C·A·H), where H is the maximum cost of walking the fixed Bundle parent graph, without allocation or registry lookup. The shared switch runtime reserves exactly two child payload regions, each sized and aligned for the largest branch (2·Bmax plus alignment); it never reserves one payload per case. Compiled branch descriptions remain part of the immutable graph definition. Registered Bundle descendants do not increase the plan size.
+``dispatch_`` — select a child graph from the active concrete Bundle leaf types of one or more ``TS[Bundle]`` arguments. The small native selector feeds the existing ``switch_`` runtime; branch arguments are checked-downcast to their declared case types inside the child graph. A case whose class is a sibling of the argument's own class takes part when a registered class derives from both. @note The selector retains O(C·A) type pointers for C cases and A dispatch arguments. Per-tick selection is O(C·A·H), where H is the maximum cost of walking the fixed Bundle parent graph, without allocation or registry lookup. The shared switch runtime reserves exactly two child payload regions, each sized and aligned for the largest branch (2·Bmax plus alignment); it never reserves one payload per case. Compiled branch descriptions remain part of the immutable graph definition. Registered Bundle descendants do not increase the plan size.
 
 Python entry point: ``dispatch_(overloaded, *args, __on__=None, __output_type=None, **kwargs)`` (explicit helper).
 
@@ -1696,6 +1696,9 @@ are fixed when the graph is built.
 ``rhs`` : time-series; ``TS[int]``, ``TS[float]``
    Divisor.
 
+``divide_by_zero`` : scalar; ``DivideByZero``
+   Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick. Optional in overloads that show ``= ...``.
+
 Returns
 ~~~~~~~
 
@@ -1712,10 +1715,10 @@ Accepted native overloads
 
 .. code-block:: text
 
-   divmod_(lhs: TS[int], rhs: TS[int]) -> TSL[TS[int], 2]
-   divmod_(lhs: TS[float], rhs: TS[float]) -> TSL[TS[float], 2]
-   divmod_(lhs: TS[int], rhs: TS[float]) -> TSL[TS[float], 2]
-   divmod_(lhs: TS[float], rhs: TS[int]) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[int], 2]
+   divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
 
 .. _python-operator-downcast_:
 
@@ -1942,7 +1945,7 @@ Accepted native overloads
 ``evaluation_time_in_range``
 ----------------------------
 
-``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads).
+``evaluation_time_in_range`` — where the evaluation time sits relative to [start, end]: LT / EQ / GT, self-scheduling at the boundaries (datetime / date / daily-recurring time overloads). A daily window whose start is after its end crosses midnight.
 
 Python exposure: lazy native operator proxy.
 
@@ -4395,7 +4398,7 @@ Accepted native overloads
 ``merge``
 ---------
 
-Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do.
+Forward the first input modified in each evaluation cycle. Input order is the tie-breaker when several streams tick together. For keyed dictionaries, distinct keys from all ticking inputs are combined; the leftmost input wins a same-key conflict. Bundles select per field and fixed lists per position in the same way. Sets publish the union of the inputs instead: a member leaves when no input holds it, and the set is empty, not invalid, when the last valid input goes away. To switch between sets, select one with ``switch_`` or ``if_then_else``. When a source disappears without another valid source ticking, select the most recently modified original source still valid, breaking ties by input order. An equal fallback value does not tick; explicit equal writes do. A checkpoint records when each source last changed, so the choice is the same after a restart.
 
 Python exposure: lazy native operator proxy.
 
@@ -4874,7 +4877,7 @@ Accepted native overloads
 ``mul_``
 --------
 
-Multiply two values, including numeric promotion and collection broadcasting. Python's ``lhs * rhs`` syntax uses the normal strict overload. Call ``mul_`` directly to select non-strict validity behaviour where it is supported.
+Multiply two values, including numeric promotion and collection broadcasting. Python's ``lhs * rhs`` syntax wires this operator.
 
 Python exposure: lazy native operator proxy.
 
@@ -4900,7 +4903,7 @@ Python example
 
 .. code-block:: python
 
-   scaled = hg.mul_(price, quantity, __strict__=True)
+   scaled = price * quantity  # equivalent to hg.mul_(price, quantity)
 
 Accepted native overloads
 
@@ -5276,7 +5279,7 @@ are fixed when the graph is built.
    Exponent.
 
 ``divide_by_zero`` : scalar; ``DivideByZero``
-   Policy used by overloads where a negative exponent would divide by a zero base.
+   Policy used when a zero base has a negative exponent. An integer result has no NaN or infinity, so those two raise.
 
 Returns
 ~~~~~~~
@@ -8217,10 +8220,10 @@ are fixed when the graph is built.
    Values to retain.
 
 ``period`` : scalar; ``int``, ``timedelta``
-   Maximum tick count or elapsed horizon.
+   Maximum tick count or elapsed horizon. Wiring rejects a negative period.
 
 ``min_window_period`` : scalar; ``int``, ``timedelta``
-   Optional minimum population before output becomes valid. Optional in overloads that show ``= ...``.
+   Minimum tick count or elapsed span before output becomes valid. Omission waits for the full period; an explicit zero is ready on the first tick. Optional in overloads that show ``= ...``.
 
 Returns
 ~~~~~~~

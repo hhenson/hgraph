@@ -59,8 +59,9 @@ namespace hgraph::stdlib
         @param lhs Left-hand value. A tick triggers a new result once the overload's
                    validity requirements are met.
         @param rhs Right-hand value; compatible plain values are lifted to constants.
-        @param __strict__ When true, wait until both operands are valid. Non-strict
-                          overloads may forward the valid operand when the other is absent.
+        @param __strict__ Accepted by the tuple overload only. When true, the default, wait
+                          until both tuples are valid; when false, forward the valid one
+                          while the other is absent.
         @param month_end_policy Policy used when adding a calendar period to a date
                                 whose day does not exist in the target month.
         @return The sum, with its schema selected from both operand schemas. For
@@ -78,7 +79,6 @@ namespace hgraph::stdlib
         ``lhs - rhs`` syntax wires this operator.
         @param lhs Value from which ``rhs`` is subtracted.
         @param rhs Value to subtract; compatible plain values are lifted to constants.
-        @param __strict__ When true, require both operands to be valid before ticking.
         @param month_end_policy Policy used when subtracting a calendar period near month end.
         @return The difference, with its schema selected from both operand schemas.
         @par Python example
@@ -90,16 +90,13 @@ namespace hgraph::stdlib
     };
 
     /** Multiply two values, including numeric promotion and collection broadcasting.
-        Python's ``lhs * rhs`` syntax uses the normal strict overload. Call ``mul_``
-        directly to select non-strict validity behaviour where it is supported.
+        Python's ``lhs * rhs`` syntax wires this operator.
         @param lhs Left-hand multiplicand.
         @param rhs Right-hand multiplicand.
-        @param __strict__ When true, an invalid operand suppresses output. When false,
-                          an overload may forward the valid operand instead.
         @return The product selected from the operand schemas.
         @par Python example
         @code{.py}
-        scaled = hg.mul_(price, quantity, __strict__=True)
+        scaled = price * quantity  # equivalent to hg.mul_(price, quantity)
         @endcode */
     struct mul_ : Operator<"mul_", In<"lhs", TsVar<"L">>, In<"rhs", TsVar<"R">>, Out<TsVar<"O">>>
     {
@@ -150,6 +147,9 @@ namespace hgraph::stdlib
     /** Compute floor quotient and remainder together.
         @param lhs Dividend.
         @param rhs Divisor.
+        @param divide_by_zero Behaviour for a zero divisor: raise (the default) or suppress
+                              the tick. No other policy has a value for both results: with
+                              one, integers raise and floating-point values suppress the tick.
         @return A two-element time-series list containing quotient then remainder.
         @par Python example
         @code{.py}
@@ -163,8 +163,8 @@ namespace hgraph::stdlib
         this operator; overloads select integer or floating-point result semantics.
         @param lhs Base value.
         @param rhs Exponent.
-        @param divide_by_zero Policy used by overloads where a negative exponent
-                              would divide by a zero base.
+        @param divide_by_zero Policy used when a zero base has a negative exponent. An
+                              integer result has no NaN or infinity, so those two raise.
         @return ``lhs`` raised to ``rhs``.
         @par Python example
         @code{.py}

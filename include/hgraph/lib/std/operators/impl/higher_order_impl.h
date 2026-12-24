@@ -1548,8 +1548,14 @@ namespace hgraph::stdlib
                                                ? dispatch_bundle_schema(
                                                      slot_schemas[cases.dispatch_args[i]])
                                                : cases.declared_types[i];
-                    if (target == nullptr || !target->is_named_bundle() ||
-                        !TypeRegistry::instance().value_is_a(target, declared))
+                    // Without a declared type the argument's own one stands in,
+                    // and that can be a sibling of the case.
+                    const bool admissible =
+                        target != nullptr && target->is_named_bundle() &&
+                        (cases.declared_types.empty()
+                             ? TypeRegistry::instance().bundles_share_leaf(target, declared)
+                             : TypeRegistry::instance().value_is_a(target, declared));
+                    if (!admissible)
                     {
                         throw std::invalid_argument(
                         "dispatch_: case types must derive from their selected argument type");
@@ -1918,11 +1924,9 @@ namespace hgraph::stdlib
                         {
                             return false;
                         }
-                        if (!TypeRegistry::instance().value_is_a(source, target) &&
-                            !TypeRegistry::instance().value_is_a(target, source))
-                        {
-                            return true;
-                        }
+                        // A sibling's case stays when one value can be both
+                        // (hgraph#2367).
+                        if (!TypeRegistry::instance().bundles_share_leaf(source, target)) { return true; }
                     }
                     return false;
                 });

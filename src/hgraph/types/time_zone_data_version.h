@@ -4,6 +4,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace hgraph::detail
 {
@@ -26,5 +27,18 @@ namespace hgraph::detail
             return version;
         }
         return std::nullopt;
+    }
+
+    /**
+     * The zoneinfo directory in the target of an ``/etc/localtime`` link, as
+     * date/tz takes it: ``/usr/share/zoneinfo`` for
+     * ``/usr/share/zoneinfo/Asia/Dubai``. Empty where the target names none.
+     */
+    [[nodiscard]] inline std::optional<std::string> zone_directory_of(std::string_view link_target)
+    {
+        const auto name = link_target.find("zoneinfo");
+        const auto end  = name == std::string_view::npos ? name : link_target.find('/', name);
+        if (end == std::string_view::npos) { return std::nullopt; }
+        return std::string{link_target.substr(0, end)};
     }
 }  // namespace hgraph::detail

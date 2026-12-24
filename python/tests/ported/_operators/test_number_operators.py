@@ -147,6 +147,21 @@ def test_pow_numbers(lhs, rhs, expected):
 
 
 @pytest.mark.parametrize(
+    ["divide_by_zero", "expected"],
+    [(DivideByZero.ZERO, 0), (DivideByZero.ONE, 1), (DivideByZero.NONE, None)],
+)
+def test_pow_int_zero_to_a_negative_power(divide_by_zero, expected):
+    @graph
+    def g(lhs: TS[int], rhs: TS[int]) -> TS[int]:
+        return pow_(lhs, rhs, divide_by_zero=divide_by_zero)
+
+    actual = eval_node(g, [0, 2], [-1, 3])
+    assert actual == [expected, 8]
+    assert all(type(value) is int for value in actual if value is not None)
+
+
+
+@pytest.mark.parametrize(
     ["lhs", "rhs", "expected", "epsilon"],
     [
         (1.0, 1.0, True, None),

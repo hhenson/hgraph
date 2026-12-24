@@ -566,7 +566,8 @@ wraps per its mode:
   input published: the pass-through uses ``forward_delta``, so the body sees
   the same withdrawal as without Recover. A part of the input that has not
   ticked keeps its recorded value. ``Recover | Record`` continues
-  recording; ``Recover`` combined with replay modes is rejected.
+  recording; ``Recover`` combined with **Replay**, **ReplayOutput** or
+  **Compare** is rejected.
 - **Compare** — inputs are replaced by their recordings, the output is
   recomputed, and per-tick equality against the recorded ``__out__`` lands
   in the store — the backtesting regression check (see *The Compare sink*).

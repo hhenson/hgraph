@@ -160,6 +160,22 @@ def test_record_recovery():
             assert len(b_ts := gs.get(f":memory:my_component.__out__")) == 4
 
 
+def test_recover_with_compare_is_rejected():
+    @component
+    def my_component(ts: TS[float]) -> TS[float]:
+        return ts + 1.0
+
+    with GlobalState():
+        set_record_replay_model(IN_MEMORY)
+
+        with RecordReplayContext(mode=RecordReplayEnum.RECORD):
+            assert eval_node(my_component, ts=[1.0]) == [2.0]
+
+        with RecordReplayContext(mode=RecordReplayEnum.COMPARE | RecordReplayEnum.RECOVER):
+            with pytest.raises(Exception, match="cannot recover and replay at the same time"):
+                eval_node(my_component, ts=[])
+
+
 def test_recorded_state():
 
     class SimpleState(TimeSeriesSchema, Generic[SCALAR]):

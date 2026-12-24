@@ -2,6 +2,7 @@
 #define HGRAPH_LIB_STD_OPERATORS_IMPL_STREAM_IMPL_H
 
 #include <hgraph/types/value/value_hash.h>
+#include <hgraph/lib/std/lifted_kernels.h>
 #include <hgraph/lib/std/operators/stream.h>
 #include <hgraph/types/operator_type_resolution.h>
 #include <hgraph/lib/std/operators/arithmetic.h>    // sub_ / div_ (rolling_average)
@@ -267,7 +268,7 @@ namespace hgraph::stdlib
                     times.reserve(window.size());
                     for (std::size_t i = 0; i < window.size(); ++i)
                     {
-                        values.push_back(Value{std::abs(window.at(i).checked_as<T>())});
+                        values.push_back(Value{lifted_kernel_detail::wrapping_abs(window.at(i).checked_as<T>())});
                         times.push_back(window.time_at(i));
                     }
                     mutation.replace_samples(values.build().view(), times);
@@ -276,7 +277,7 @@ namespace hgraph::stdlib
 
                 const auto arrival = window.delta_value(now);
                 Value added;
-                if (arrival.has_value()) { added = Value{std::abs(arrival.checked_as<T>())}; }
+                if (arrival.has_value()) { added = Value{lifted_kernel_detail::wrapping_abs(arrival.checked_as<T>())}; }
                 const auto removals = window.removed_values(now);
                 // The common append needs no transient delta materialization. A
                 // delayed input may still retain a sample past its local deadline.
@@ -303,7 +304,7 @@ namespace hgraph::stdlib
                 for (const auto value : removals)
                 {
                     BundleBuilder sample{sample_type};
-                    sample.set("value", Value{std::abs(value.checked_as<T>())});
+                    sample.set("value", Value{lifted_kernel_detail::wrapping_abs(value.checked_as<T>())});
                     sample.set("time", Value{*time});
                     removed.push_back(sample.build());
                     ++time;
@@ -495,15 +496,18 @@ namespace hgraph::stdlib
                     T total{};
                     if (seeded)
                     {
-                        total = erased.value().checked_as<T>();
-                        total += arrival.checked_as<T>();
-                        if (evicted) { total -= window.removed_value(now).checked_as<T>(); }
+                        total = lifted_kernel_detail::wrapping_add(erased.value().checked_as<T>(), arrival.checked_as<T>());
+                        if (evicted)
+                        {
+                            total = lifted_kernel_detail::wrapping_subtract(total,
+                                                                            window.removed_value(now).checked_as<T>());
+                        }
                     }
                     else
                     {
                         for (std::size_t index = 0; index < size; ++index)
                         {
-                            total += window.at(index).checked_as<T>();
+                            total = lifted_kernel_detail::wrapping_add(total, window.at(index).checked_as<T>());
                         }
                     }
                     auto mutation = output.begin_mutation(now);
@@ -1798,6 +1802,24 @@ namespace hgraph::stdlib
             };
         }
 
+        /** Refuse a negative window period while wiring. Zero is a window of the current value alone
+            (duration form) or of nothing (tick form). */
+        template <typename Period>
+        inline void require_window_period(OperatorCallContext context)
+        {
+            const auto *period = context.scalar_as<Period>("period");
+            if (period != nullptr && *period < Period{})
+            {
+                throw std::invalid_argument("window: period must not be negative");
+            }
+        }
+
+        /** ``min_window_period`` of a ``window`` call that does not give one: the
+            window then waits for the full period. Any given minimum is used as it
+            is, so zero is ready on the first tick (hgraph#2494). */
+        inline constexpr Int       omitted_window_minimum_ticks = std::numeric_limits<Int>::min();
+        inline constexpr TimeDelta omitted_window_minimum_span  = TimeDelta::min();
+
         /** Emit the {buffer, index} bundle for the queued (time, value) entries. */
         inline void emit_window_result(const TSOutputView &out, const WindowState &state)
         {
@@ -1827,6 +1849,7 @@ namespace hgraph::stdlib
 
         static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
         {
+            stream_impl_detail::require_window_period<Int>(context);
             if (output_bound(resolution)) { return; }
             const auto *schema = time_series_schema_at_as<AnyTS>(context, 0);
             if (schema == nullptr || context.scalar_as<Int>("period") == nullptr) { return; }
@@ -1850,9 +1873,10 @@ namespace hgraph::stdlib
             {
                 current.buffer.pop_front();
             }
-            const auto minimum = static_cast<std::size_t>(
-                min_window_period.value() > 0 ? min_window_period.value() : period.value());
-            if (current.buffer.size() >= minimum)
+            const Int minimum = min_window_period.value() == stream_impl_detail::omitted_window_minimum_ticks
+                                    ? period.value()
+                                    : min_window_period.value();
+            if (std::cmp_greater_equal(current.buffer.size(), minimum))
             {
                 stream_impl_detail::emit_window_result(static_cast<const TSOutputView &>(out), current);
             }
@@ -1860,7 +1884,7 @@ namespace hgraph::stdlib
 
         static auto defaults()
         {
-            return std::tuple{arg<"min_window_period">(Int{0})};
+            return std::tuple{arg<"min_window_period">(stream_impl_detail::omitted_window_minimum_ticks)};
         }
     };
 
@@ -1871,6 +1895,7 @@ namespace hgraph::stdlib
 
         static void resolve_default_types(ResolutionMap &resolution, OperatorCallContext context)
         {
+            stream_impl_detail::require_window_period<TimeDelta>(context);
             if (output_bound(resolution)) { return; }
             const auto *schema = time_series_schema_at_as<AnyTS>(context, 0);
             if (schema == nullptr || context.scalar_as<TimeDelta>("period") == nullptr) { return; }
@@ -1895,7 +1920,9 @@ namespace hgraph::stdlib
                 current.buffer.pop_front();
             }
             const TimeDelta minimum =
-                min_window_period.value() > TimeDelta{0} ? min_window_period.value() : period.value();
+                min_window_period.value() == stream_impl_detail::omitted_window_minimum_span
+                    ? period.value()
+                    : min_window_period.value();
             if (now - current.buffer.front().first >= minimum)
             {
                 stream_impl_detail::emit_window_result(static_cast<const TSOutputView &>(out), current);
@@ -1904,7 +1931,7 @@ namespace hgraph::stdlib
 
         static auto defaults()
         {
-            return std::tuple{arg<"min_window_period">(TimeDelta{0})};
+            return std::tuple{arg<"min_window_period">(stream_impl_detail::omitted_window_minimum_span)};
         }
     };
 
@@ -1939,7 +1966,7 @@ namespace hgraph::stdlib
             auto &current = state.modify();
             if (ts.modified() && ts.valid())
             {
-                if (current.buffer.size() >= static_cast<std::size_t>(buffer_length.value()))
+                if (std::cmp_greater_equal(current.buffer.size(), buffer_length.value()))
                 {
                     throw std::overflow_error("batch buffer length exceeded");
                 }

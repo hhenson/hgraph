@@ -601,3 +601,34 @@ def test_an_operand_that_never_ticked_has_no_result(kind, op, equal):
     assert not eval_node(g, [None, None], [value, value])
     assert eval_node(g, [None, value], [value, None]) == [None, equal]
     assert eval_node(g, [value, None], [None, value]) == [None, equal]
+
+
+@compute_node
+def _named(a: TS[int]) -> Named:
+    return {"a": a.value, "b": 2}
+
+
+@compute_node
+def _unnamed(a: TS[int]) -> Unnamed:
+    return {"a": a.value, "b": 2}
+
+
+@compute_node
+def _reordered(a: TS[int]) -> Reordered:
+    return {"b": 2, "a": a.value}
+
+
+@pytest.mark.parametrize("lhs, rhs", list(itertools.product([_named, _unnamed, _reordered], repeat=2)))
+def test_list_elements_compare_as_the_declared_bundle(lhs, rhs):
+    """The list names the bundle, whatever node supplies the element (hgraph#2549)."""
+    declared = TSL[Named, Size[1]]
+
+    def compare(operator):
+        @graph
+        def g(a: TS[int], b: TS[int]) -> TS[bool]:
+            return operator(declared.from_ts(lhs(a)), declared.from_ts(rhs(b)))
+
+        return eval_node(g, [2, 2, 3], [2, 3, 3])
+
+    assert compare(eq_) == [True, False, True]
+    assert compare(ne_) == [False, True, False]

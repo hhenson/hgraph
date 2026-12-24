@@ -571,6 +571,14 @@ namespace hgraph
         return result;
     }
 
+    bool TypeRegistry::bundles_share_leaf(const ValueTypeMetaData *lhs, const ValueTypeMetaData *rhs) const
+    {
+        if (value_is_a(lhs, rhs) || value_is_a(rhs, lhs)) { return true; }
+        if (lhs == nullptr || rhs == nullptr || !lhs->is_named_bundle() || !rhs->is_named_bundle()) { return false; }
+        return std::ranges::any_of(bundle_descendants(lhs),
+                                   [&](const ValueTypeMetaData *leaf) { return value_is_a(leaf, rhs); });
+    }
+
     std::vector<const ValueTypeMetaData *> TypeRegistry::named_bundles() const
     {
         const std::lock_guard lock(mutex_);

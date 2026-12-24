@@ -170,6 +170,49 @@ struct UnionBody {
         return wire<SumOfValues>(w, wire<stdlib::bit_or>(w, moving, b).as<KeyedValues>());
     }
 };
+// merge of a re-pointed input, one that stands still and one that ticks last and
+// then loses its value. ``pick`` drives the last: 2 sets it and 3 clears it.
+struct MoveOnly {
+    static void eval(In<"pick", TS<Int>> pick, Out<TS<Int>> out) { if (pick.value() < 2) { out.set(pick.value()); } }
+};
+template<typename S> const TSOutputView &erased_output(const Out<S> &out) {
+    if constexpr (requires { out.base(); }) { return out.base(); }
+    else { return out; }
+}
+template<typename S> void set_only(const TSOutputView &view, Int value) {
+    const auto put = [&](const TSOutputView &target) {
+        static_cast<void>(target.data_view().begin_mutation(view.evaluation_time()).move_value_from(Value{value}));
+    };
+    if constexpr (std::is_same_v<S, TS<Int>>) { put(view); }
+    else { put(view.indexed_child_at(0)); }
+}
+template<typename S> struct MergeSource {
+    static void eval(In<"ts", TS<Int>> ts, Out<S> out) { set_only<S>(erased_output(out), ts.value()); }
+};
+template<typename S> struct Withdrawn {
+    static void eval(In<"pick", TS<Int>> pick, Out<S> out) {
+        const TSOutputView &view = erased_output(out);
+        if (pick.value() == 2) { set_only<S>(view, 99); }
+        else if (pick.value() == 3) {
+            const auto cleared = [&](const TSOutputView &target) {
+                static_cast<void>(target.data_view().begin_mutation(view.evaluation_time()).invalidate());
+            };
+            if constexpr (std::is_same_v<S, TS<Int>>) { cleared(view); }
+            else { cleared(view.indexed_child_at(0)); }
+        }
+    }
+};
+template<typename S> struct MergeBody {
+    static Port<TS<Int>> compose(Wiring &w, NamedPort<"pick", TS<Int>> pick,
+                                NamedPort<"left", TS<Int>> left, NamedPort<"right", TS<Int>> right) {
+        auto a = wire<MergeSource<S>>(w, left);
+        auto b = wire<MergeSource<S>>(w, right);
+        auto moving = wire<SelectAggregate<S>>(w, wire<MoveOnly>(w, pick), a, b);
+        auto merged = wire<stdlib::merge>(w, moving, b, wire<Withdrawn<S>>(w, pick)).template as<S>();
+        if constexpr (std::is_same_v<S, TS<Int>>) { return wire<CopyValue>(w, merged); }
+        else { return wire<stdlib::sum_>(w, merged).template as<TS<Int>>(); }
+    }
+};
 template<typename Body> struct ReferenceComponent {
     static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> pick, Port<TS<Int>> left, Port<TS<Int>> right) {
         return stdlib::component<Body>(w, "references", pick, left, right);
@@ -179,9 +222,10 @@ EvalNodeRunOptions interval(std::size_t begin, std::size_t end) {
     return {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
             .end_time = MIN_ST + MIN_TD * static_cast<Int>(end)};
 }
-template<typename Body> void compare_restarts(const std::vector<std::optional<Int>> &pick) {
-    const auto left = values<Int>(none, 2, none, 4, none, none, 7, none);
-    const auto right = values<Int>(10, none, 30, none, 50, none, none, 80);
+template<typename Body>
+void compare_restarts(const std::vector<std::optional<Int>> &pick,
+                      const std::vector<std::optional<Int>> &left = values<Int>(none, 2, none, 4, none, none, 7, none),
+                      const std::vector<std::optional<Int>> &right = values<Int>(10, none, 30, none, 50, none, none, 80)) {
     std::vector<std::optional<Int>> expected;
     {
         GlobalContext context;
@@ -267,6 +311,50 @@ TEST_CASE("component reference recovery keeps the operand a union took from a mo
     // At index 5 the union moves to ``left``, whose key 1 is older than that of
     // ``right``, and takes it. At index 6 only key 2 changes (hgraph#2544).
     compare_restarts<UnionBody>(values<Int>(1, none, none, none, none, 0, none, none));
+}
+
+TEST_CASE("component reference recovery keeps the input merge falls back to", "[checkpoint][reference]") {
+    stdlib::register_standard_operators();
+    // At index 3 the first input moves to ``left``, whose own tick is older than
+    // that of ``right``. When the last input is cleared, at 5 and again at 8, the
+    // first is the latest of the rest (hgraph#2550).
+    const auto pick  = values<Int>(1, none, none, 0, 2, 3, none, 2, 3);
+    const auto left  = values<Int>(none, 2, none, none, none, none, none, none, none);
+    const auto right = values<Int>(10, none, 30, none, none, none, none, none, none);
+    {
+        GlobalContext context;
+        CHECK_OUTPUT(eval_node<ReferenceComponent<MergeBody<TS<Int>>>>(pick, left, right),
+                     values<Int>(10, none, 30, 2, 99, 2, none, 99, 2));
+    }
+    SECTION("scalar") { compare_restarts<MergeBody<TS<Int>>>(pick, left, right); }
+    SECTION("fixed list") { compare_restarts<MergeBody<TSL<TS<Int>, 1>>>(pick, left, right); }
+}
+
+TEST_CASE("component reference recovery loads a merge image without its input times", "[checkpoint][reference]") {
+    stdlib::register_standard_operators();
+    using Body = ReferenceComponent<MergeBody<TS<Int>>>;
+    std::optional<ComponentCheckpoint> saved;
+    const auto run = [&](std::size_t begin, const auto &pick, const auto &left, const auto &right) {
+        GlobalContext context;
+        configure_component_recovery(context.state().view(), {
+            .component_id = "references", .load = [&] { return saved; },
+            .commit = [&](const auto &image) { saved = image; }});
+        return eval_node_with_options<Body>(interval(begin, begin + 3), pick, left, right);
+    };
+    CHECK_OUTPUT(run(0, values<Int>(1, none, none), values<Int>(none, 2, none), values<Int>(10, none, 30)),
+                 values<Int>(10, none, 30));
+
+    // The image as 0.9.39 wrote it: no payload on the merge node.
+    REQUIRE(saved.has_value());
+    std::size_t stripped = 0;
+    for (auto &node : saved->graph.nodes) {
+        if (node.signature.find("merge_list") == std::string::npos || !node.custom.payload.has_value()) { continue; }
+        node.custom.payload = Value{};
+        ++stripped;
+    }
+    REQUIRE(stripped == 1);
+    CHECK_OUTPUT(run(3, values<Int>(2, 3, none), values<Int>(none, none, none), values<Int>(none, none, 31)),
+                 values<Int>(99, 30, 31));
 }
 
 TEST_CASE("component reference recovery rejects a missing node before starting", "[checkpoint][reference]") {

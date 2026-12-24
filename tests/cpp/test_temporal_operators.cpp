@@ -1,10 +1,12 @@
 #include <hgraph/lib/std/std_operators.h>
+#include <hgraph/lib/std/value_util.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/runtime/global_state.h>
 #include <hgraph/types/temporal.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <chrono>
 
@@ -20,7 +22,102 @@ namespace
         return CivilDate{
             year{year_value}, month{month_value}, day{day_value}};
     }
+
+    struct TimeInRangeGraph
+    {
+        static Port<TS<hgraph::stdlib::CmpResult>> compose(Wiring &w, Port<TS<Time>> open, Port<TS<Time>> close)
+        {
+            return wire<hgraph::stdlib::evaluation_time_in_range>(w, open, close).as<TS<hgraph::stdlib::CmpResult>>();
+        }
+    };
+
+    using IntWindow = TSB<"WindowResult[int]", Field<"buffer", TS<HomogeneousTuple<Int>>>,
+                          Field<"index", TS<HomogeneousTuple<DateTime>>>>;
+
+    template <typename PeriodType>
+    struct WindowBufferGraph
+    {
+        static Port<TS<HomogeneousTuple<Int>>> compose(Wiring &w, Port<TS<Int>> ts, Scalar<"period", PeriodType> period)
+        {
+            auto window = wire<hgraph::stdlib::window>(w, ts, period.value());
+            return wire<hgraph::stdlib::getattr_>(w, window, Str{"buffer"}).template as<TS<HomogeneousTuple<Int>>>();
+        }
+    };
+
+    struct BatchGraph
+    {
+        static Port<TS<HomogeneousTuple<Int>>> compose(Wiring &w, Port<TS<Bool>> condition, Port<TS<Int>> ts,
+                                                       Scalar<"buffer_length", Int> length)
+        {
+            return wire<hgraph::stdlib::batch, TS<HomogeneousTuple<Int>>>(w, condition, ts, MIN_TD, length.value());
+        }
+    };
+
+    struct NegativeWindowGraph
+    {
+        static Port<IntWindow> compose(Wiring &w, Port<TS<Int>> ts)
+        {
+            return wire<hgraph::stdlib::window, IntWindow>(w, ts, Int{-1});
+        }
+    };
 }  // namespace
+
+TEST_CASE("evaluation_time_in_range includes both ends of a daily window that crosses midnight")
+{
+    using hgraph::stdlib::CmpResult;
+    hgraph::stdlib::register_standard_operators();
+
+    // The state of the window [open, close] when a run starts ``at`` past
+    // midnight, and one microsecond later if it changes then.
+    const auto states = [](Time open, Time close, TimeDelta at) {
+        const DateTime start = DateTime{} + days{1} + at;
+        return eval_node_with_options<TimeInRangeGraph>(
+            EvalNodeRunOptions{.start_time = start, .end_time = start + 2 * MIN_TD}, values<Time>(open),
+            values<Time>(close));
+    };
+    const TimeDelta two    = hours{2};
+    const Time      ten_pm = time_of_day(22, 0);
+    const Time      two_am = time_of_day(2, 0);
+
+    CHECK_OUTPUT(states(ten_pm, two_am, two - 2 * MIN_TD), values<CmpResult>(CmpResult::EQ));
+    CHECK_OUTPUT(states(ten_pm, two_am, two - MIN_TD), values<CmpResult>(CmpResult::EQ));
+    // At the exact end, then out of the window one tick later.
+    CHECK_OUTPUT(states(ten_pm, two_am, two), values<CmpResult>(CmpResult::EQ, CmpResult::LT));
+    CHECK_OUTPUT(states(ten_pm, two_am, two + MIN_TD), values<CmpResult>(CmpResult::LT));
+    CHECK_OUTPUT(states(ten_pm, two_am, hours{22} - MIN_TD),
+                 values<CmpResult>(CmpResult::LT, CmpResult::EQ));
+    // A window within one day already included its end.
+    CHECK_OUTPUT(states(time_of_day(1, 0), two_am, two), values<CmpResult>(CmpResult::EQ, CmpResult::LT));
+}
+
+TEST_CASE("window refuses a negative period while wiring and keeps a zero one")
+{
+    using Catch::Matchers::ContainsSubstring;
+    hgraph::stdlib::register_standard_operators();
+    const auto buffer = [](std::initializer_list<Int> items) { return hgraph::stdlib::make_list<Int>(items); };
+
+    CHECK_THROWS_WITH(eval_node<WindowBufferGraph<Int>>(values<Int>(1, 2), Int{-1}),
+                      ContainsSubstring("window: period must not be negative"));
+    CHECK_THROWS_WITH(eval_node<WindowBufferGraph<TimeDelta>>(values<Int>(1, 2), -MIN_TD),
+                      ContainsSubstring("window: period must not be negative"));
+    CHECK_THROWS_WITH(eval_node<NegativeWindowGraph>(values<Int>(1, 2)),
+                      ContainsSubstring("window: period must not be negative"));
+
+    CHECK_OUTPUT(eval_node<WindowBufferGraph<Int>>(values<Int>(1, 2), Int{0}), values<Value>(buffer({}), buffer({})));
+    CHECK_OUTPUT(eval_node<WindowBufferGraph<TimeDelta>>(values<Int>(1, 2), TimeDelta{0}),
+                 values<Value>(buffer({1}), buffer({2})));
+}
+
+TEST_CASE("batch treats a negative buffer length as no room")
+{
+    hgraph::stdlib::register_standard_operators();
+    // As in 0.5.41, the first buffered tick overflows. It does not mean unlimited.
+    for (const Int length : {Int{0}, Int{-1}})
+    {
+        CHECK_THROWS_WITH(eval_node<BatchGraph>(values<Bool>(false), values<Int>(1), length),
+                          Catch::Matchers::ContainsSubstring("batch buffer length exceeded"));
+    }
+}
 
 TEST_CASE("temporal graph operators use checked arithmetic and wiring-time policies")
 {

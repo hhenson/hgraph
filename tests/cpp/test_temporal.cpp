@@ -744,6 +744,16 @@ TEST_CASE("tzdata.zi yields the release its first line states")
     CHECK_FALSE(read(""));
 }
 
+TEST_CASE("a localtime link names the directory of its zone data")
+{
+    using hgraph::detail::zone_directory_of;
+    CHECK(zone_directory_of("/var/db/timezone/zoneinfo/Asia/Dubai") == "/var/db/timezone/zoneinfo");
+    CHECK(zone_directory_of("/usr/share/zoneinfo.default/UTC") == "/usr/share/zoneinfo.default");
+    CHECK_FALSE(zone_directory_of("/etc/zone"));
+    CHECK_FALSE(zone_directory_of("/usr/share/zoneinfo"));
+    CHECK_FALSE(zone_directory_of(""));
+}
+
 TEST_CASE("provider reports the release where the host's tzdata.zi states one")
 {
     std::ifstream input{"/usr/share/zoneinfo/tzdata.zi"};
