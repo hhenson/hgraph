@@ -288,21 +288,13 @@ namespace hgraph::stdlib
         }
     };
 
-    /** ``divmod_`` with a zero divisor, as released hgraph has it: ``NoTick``
-        leaves the result as it was. The two parts have no one value that the
-        other policies could give, so for integers those raise as ``Error``
-        does, and for floats they publish nothing (hgraph#2494). */
+    /** ``divmod_`` without a policy raises on a zero divisor. These nodes have
+        no scalar, because a checkpoint signs a node's scalars and 0.9.41 had
+        none here: its images load only while this stays so (hgraph#2634). */
     struct divmod_ints
     {
-        static auto defaults()
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs, Out<TSL<TS<Int>, 2>> out)
         {
-            return std::tuple{arg<"divide_by_zero">(DivideByZero::Error)};
-        }
-
-        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs,
-                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TSL<TS<Int>, 2>> out)
-        {
-            if (rhs.value() == 0 && on_zero.value() == DivideByZero::NoTick) { return; }
             out.set(0, floor_divide_int(lhs.value(), rhs.value()));
             out.set(1, modulo_int(lhs.value(), rhs.value()));
         }
@@ -311,19 +303,37 @@ namespace hgraph::stdlib
     template <typename L, typename R>
     struct divmod_numbers
     {
-        static auto defaults()
+        static void eval(In<"lhs", TS<L>> lhs, In<"rhs", TS<R>> rhs, Out<TSL<TS<Float>, 2>> out)
         {
-            return std::tuple{arg<"divide_by_zero">(DivideByZero::Error)};
-        }
-
-        static void eval(In<"lhs", TS<L>> lhs, In<"rhs", TS<R>> rhs,
-                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TSL<TS<Float>, 2>> out)
-        {
-            if (static_cast<Float>(rhs.value()) == Float{0} && on_zero.value() != DivideByZero::Error) { return; }
             const auto [quotient, remainder] =
                 divmod_float(static_cast<Float>(lhs.value()), static_cast<Float>(rhs.value()));
             out.set(0, quotient);
             out.set(1, remainder);
+        }
+    };
+
+    /** ``divmod_`` with a given policy for a zero divisor, as released hgraph
+        has it: ``NoTick`` leaves the result as it was. The two parts have no one
+        value that the other policies could give, so for integers those raise as
+        ``Error`` does, and for floats they publish nothing (hgraph#2494). */
+    struct divmod_ints_with_policy
+    {
+        static void eval(In<"lhs", TS<Int>> lhs, In<"rhs", TS<Int>> rhs,
+                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TSL<TS<Int>, 2>> out)
+        {
+            if (rhs.value() == 0 && on_zero.value() == DivideByZero::NoTick) { return; }
+            divmod_ints::eval(std::move(lhs), std::move(rhs), std::move(out));
+        }
+    };
+
+    template <typename L, typename R>
+    struct divmod_numbers_with_policy
+    {
+        static void eval(In<"lhs", TS<L>> lhs, In<"rhs", TS<R>> rhs,
+                         Scalar<"divide_by_zero", DivideByZero> on_zero, Out<TSL<TS<Float>, 2>> out)
+        {
+            if (static_cast<Float>(rhs.value()) == Float{0} && on_zero.value() != DivideByZero::Error) { return; }
+            divmod_numbers<L, R>::eval(std::move(lhs), std::move(rhs), std::move(out));
         }
     };
 

@@ -14,7 +14,7 @@ import json
 import sys
 from datetime import timedelta
 from pathlib import Path
-from typing import Generic
+from typing import Generic, Optional
 
 import hgraph as hg
 import hgraph_persistence as persistence
@@ -181,6 +181,41 @@ def table_of_results(ts: INT) -> TABLES:
     return BOXES_TABLE
 
 
+# The same bundle without its name, and with its fields in the other order.
+UNNAMED = hg.TSB[hg.ts_schema(a=hg.TS[int], b=hg.TS[int])]
+REORDERED = hg.TSB[hg.ts_schema(b=hg.TS[int], a=hg.TS[int])]
+PAIR_LIST, PAIR_BY_KEY = hg.TSL[PAIR, hg.Size[2]], hg.TSD[int, PAIR]
+OPTIONAL = hg.TS[Optional[int]]
+
+
+def named(ts: INT) -> PAIR:
+    return {"a": ts.value, "b": 0}
+
+
+def unnamed(ts: INT) -> UNNAMED:
+    return {"a": ts.value, "b": 0}
+
+
+def reordered(ts: INT) -> REORDERED:
+    return {"b": 0, "a": ts.value}
+
+
+def unnamed_reference(ts: hg.REF[UNNAMED]) -> hg.REF[UNNAMED]:
+    return ts.value
+
+
+def unnamed_list(ts: INT) -> hg.TSL[UNNAMED, hg.Size[2]]:
+    return {0: {"a": ts.value, "b": 0}, 1: {"a": 0, "b": 0}}
+
+
+def named_by_key(ts: INT) -> PAIR_BY_KEY:
+    return {1: {"a": ts.value, "b": 0}}
+
+
+def unnamed_by_key(ts: INT) -> hg.TSD[int, UNNAMED]:
+    return {1: {"a": ts.value, "b": 0}}
+
+
 def _node(function):
     function.__module__ = MODULE
     return hg.compute_node(function)
@@ -192,11 +227,53 @@ box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref
     _node, (box, box_of_dict, box_of_list, box_of_box, box_of_map, box_of_choice, box_of_ref))
 boxed_ref, boxed_true, result_out, table_of_result, table_of_results, mark = map(
     _node, (boxed_ref, boxed_true, result_out, table_of_result, table_of_results, mark))
+named, unnamed, reordered, unnamed_reference, unnamed_list, named_by_key, unnamed_by_key = map(
+    _node, (named, unnamed, reordered, unnamed_reference, unnamed_list, named_by_key, unnamed_by_key))
 
 
 def _zero():
     return PAIR.from_ts(a=hg.const(0), b=hg.const(0))
 
+
+class Windowed(hg.TimeSeriesSchema):
+    __module__ = MODULE
+
+    b: hg.TS[int]
+    w: hg.TSW[int, hg.WindowSize[1], hg.WindowSize[1]]
+
+
+WINDOWED = hg.TSB[Windowed]
+REORDERED_WINDOWED = hg.TSB[hg.ts_schema(w=hg.TSW[int, hg.WindowSize[1], hg.WindowSize[1]], b=hg.TS[int])]
+
+
+def reordered_windowed_reference(ts: hg.REF[REORDERED_WINDOWED]) -> hg.REF[REORDERED_WINDOWED]:
+    return ts.value
+
+
+reordered_windowed_reference = _node(reordered_windowed_reference)
+
+
+def windowed(tp):
+    return lambda ts: tp.from_ts(b=ts, w=hg.to_window(ts, 1, 1))
+
+
+def compared(declared, left, right, operator=hg.eq_):
+    """Two lists that declare one type, whose elements ``left`` and ``right``
+    supply. They are equal at the end of the second day only."""
+
+    def compose(x):
+        lhs, rhs = x["a"], x["b"] * hg.const(2) - hg.const(5)
+        return operator(hg.TSL[declared, hg.Size[2]].from_ts(left(lhs), left(lhs)),
+                        hg.TSL[declared, hg.Size[2]].from_ts(right(rhs), right(rhs)))
+
+    return PAIR, hg.TS[bool], compose
+
+
+def nested(first, second):
+    return lambda ts: PAIR_LIST.from_ts(first(ts), second(ts))
+
+
+FLOATS = hg.TSL[hg.TS[float], hg.Size[2]]
 
 # name: input shape, output shape, what the component holds
 CASES = {
@@ -241,6 +318,25 @@ CASES = {
     # A type held as a value is stored by its name only.
     "table-of-result": (INT, TABLES, lambda x: table_of_result(x)),
     "table-of-boxes-by-key": (INT, TABLES, lambda x: table_of_results(x)),
+    # Neither had a policy for a zero divisor (hgraph#2634).
+    "divmod-int": (PAIR, LIST, lambda x: hg.divmod_(x["a"], x["b"])),
+    "divmod-float": (PAIR, FLOATS, lambda x: hg.divmod_(x["a"] * hg.const(1.0), x["b"] * hg.const(1.0))),
+    "divmod-int-float": (PAIR, FLOATS, lambda x: hg.divmod_(x["a"], x["b"] * hg.const(1.0))),
+    "divmod-float-int": (PAIR, FLOATS, lambda x: hg.divmod_(x["a"] * hg.const(1.0), x["b"])),
+    # Each element of these lists compared in a node of its own (hgraph#2634).
+    "eq-named-unnamed": compared(PAIR, named, unnamed),
+    "eq-unnamed-named": compared(PAIR, unnamed, named),
+    "eq-unnamed-unnamed": compared(PAIR, unnamed, unnamed),
+    "eq-named-reordered": compared(PAIR, named, reordered),
+    "eq-reordered-unnamed": compared(PAIR, reordered, unnamed),
+    "eq-named-reference": compared(PAIR, named, lambda ts: unnamed_reference(unnamed(ts))),
+    "ne-named-unnamed": compared(PAIR, named, unnamed, hg.ne_),
+    "eq-lists": compared(PAIR_LIST, nested(named, reordered), nested(unnamed, named)),
+    "eq-list-of-unnamed": compared(PAIR_LIST, nested(named, lambda ts: named(ts * hg.const(0))), unnamed_list),
+    "eq-by-key": compared(PAIR_BY_KEY, named_by_key, unnamed_by_key),
+    "eq-optional": compared(OPTIONAL, lambda ts: ts, lambda ts: ts),
+    "eq-windowed": compared(
+        WINDOWED, windowed(WINDOWED), lambda ts: reordered_windowed_reference(windowed(REORDERED_WINDOWED)(ts))),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),

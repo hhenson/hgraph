@@ -1543,7 +1543,7 @@ class _divmod__Operator(_Protocol):
        Divisor.
 
     ``divide_by_zero`` : scalar; ``DivideByZero``
-       Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick. Optional in overloads that show ``= ...``.
+       Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick.
 
     Returns
     ~~~~~~~
@@ -1559,10 +1559,14 @@ class _divmod__Operator(_Protocol):
 
     Accepted native overloads:
 
-    - ``divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[int], 2]``
-    - ``divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]``
-    - ``divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]``
-    - ``divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[int]) -> TSL[TS[int], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[float]) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[float]) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[int]) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero) -> TSL[TS[int], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]``
+    - ``divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]``
 
     Time-series parameters accept wiring ports and compatible plain
     values that can be lifted to constant sources. Generic names use
@@ -1570,13 +1574,21 @@ class _divmod__Operator(_Protocol):
     ``SIZE``, ``OUT``, ``K`` and ``V``."""
 
     @_overload
-    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | int, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | int) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | float, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | float) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | float, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | float) -> _WiringPort: ...
     @_overload
-    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | int, divide_by_zero: _DivideByZero = ...) -> _WiringPort: ...
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | int) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | int, divide_by_zero: _DivideByZero) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | float, divide_by_zero: _DivideByZero) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | int, rhs: _WiringPort | float, divide_by_zero: _DivideByZero) -> _WiringPort: ...
+    @_overload
+    def __call__(self, lhs: _WiringPort | float, rhs: _WiringPort | int, divide_by_zero: _DivideByZero) -> _WiringPort: ...
     def __getitem__(self, item: _Any, /) -> _Self: ...
 
 divmod_: _divmod__Operator

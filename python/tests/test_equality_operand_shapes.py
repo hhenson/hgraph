@@ -632,3 +632,50 @@ def test_list_elements_compare_as_the_declared_bundle(lhs, rhs):
 
     assert compare(eq_) == [True, False, True]
     assert compare(ne_) == [False, True, False]
+
+
+@pytest.mark.parametrize("op, equal", [(eq_, True), (ne_, False)], ids=["eq_", "ne_"])
+@pytest.mark.parametrize("swapped", [False, True], ids=["reordered_right", "reordered_left"])
+def test_list_elements_with_a_window_compare_whole(op, equal, swapped):
+    """The fields pair by name, and one missing on both sides is equal, as for
+    two bundles of the declared type (hgraph#2634)."""
+    declared, other = TSB[WithWindow], TSB[ts_schema(w=Window, b=TS[int])]
+
+    @compute_node
+    def through_ref(ts: REF[other]) -> REF[other]:
+        return ts.value
+
+    @graph
+    def g(a: TS[int], b: TS[int], a_field: TS[int], b_field: TS[int]) -> TS[bool]:
+        sides = [
+            declared.from_ts(b=a_field, w=to_window(a, 2, 1)),
+            through_ref(other.from_ts(w=to_window(b, 2, 1), b=b_field)),
+        ]
+        lists = [TSL[declared, Size[1]].from_ts(side) for side in sides]
+        return op(*(reversed(lists) if swapped else lists))
+
+    results = eval_node(g, [1, None, 2, None], [1, None, 3, None], [None, 5, None, None], [None, None, None, 5])
+    assert results[:3] == [equal, not equal, not equal]
+    results = eval_node(g, [1, 2, None], [1, 2, None], [None, None, 5], [None, None, 5])
+    assert results == [equal, equal, equal]
+
+
+def test_list_elements_of_nested_bundles_compare_by_name():
+    """At every depth: the fields of a bundle in a bundle can be in another order too."""
+    other = TSB[ts_schema(b=TS[int], x=Reordered)]
+
+    @compute_node
+    def deep(a: TS[int]) -> TSB[Deep]:
+        return {"x": {"a": a.value, "b": 2}, "b": 3}
+
+    @compute_node
+    def reordered_deep(a: TS[int]) -> other:
+        return {"b": 3, "x": {"b": 2, "a": a.value}}
+
+    declared = TSL[TSB[Deep], Size[2]]
+
+    @graph
+    def g(a: TS[int], b: TS[int]) -> TS[bool]:
+        return eq_(declared.from_ts(deep(a), deep(a)), declared.from_ts(reordered_deep(b), deep(a)))
+
+    assert eval_node(g, [2, 3, None], [2, None, 3]) == [True, False, True]
