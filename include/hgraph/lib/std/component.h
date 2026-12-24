@@ -2,6 +2,7 @@
 #define HGRAPH_LIB_STD_COMPONENT_H
 
 #include <hgraph/lib/std/operators/io.h>
+#include <hgraph/runtime/checkpoint_scalars.h>
 #include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/manifest/schema_descriptor.h>
@@ -70,7 +71,7 @@ namespace hgraph::stdlib
                     .signature_impl = +[](const NodeBuilder &builder) {
                         manifest::CanonicalWriter writer;
                         writer.varint(3); // Bind value endpoints before first observation, including invalid values.
-                        manifest::encode_manifest_scalar(writer, builder.scalars().view());
+                        sign_scalar_configuration(writer, builder);
                         const auto &bytes = writer.bytes();
                         return std::string{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
                     },

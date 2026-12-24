@@ -10,6 +10,7 @@
 #include <hgraph/lib/std/operators/comparison.h>    // min_ / max_ (zero_ op mapping)
 #include <hgraph/lib/std/operators/conversion.h>    // const_ / zero_ / default_
 #include <hgraph/runtime/node_scheduler.h>          // SingleShotScheduler
+#include <hgraph/runtime/checkpoint_scalars.h>
 #include <hgraph/runtime/node_checkpoint.h>
 #include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/types/metadata/type_realization.h>
@@ -223,7 +224,7 @@ namespace hgraph::stdlib
                 .signature_impl = +[](const NodeBuilder &builder) {
                     manifest::CanonicalWriter writer;
                     writer.varint(1);
-                    manifest::encode_manifest_scalar(writer, builder.scalars().view());
+                    sign_scalar_configuration(writer, builder);
                     const auto &bytes = writer.bytes();
                     return std::string{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
                 },
@@ -3488,10 +3489,7 @@ namespace hgraph::stdlib
                 .signature_impl = +[](const NodeBuilder &builder) {
                     manifest::CanonicalWriter writer;
                     writer.varint(1);
-                    if (builder.scalars().has_value())
-                    {
-                        manifest::encode_manifest_scalar(writer, builder.scalars().view());
-                    }
+                    sign_scalar_configuration(writer, builder);
                     const auto &bytes = writer.bytes();
                     return std::string{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
                 },

@@ -479,7 +479,7 @@ def _file_writer_impl(
     partition: hg.TSD[int, hg.TS[tuple[str, ...]]],
     file: str,
 ) -> hg.TSD[int, hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]]]:
-    """A writer of the application with no push source, for a simulation."""
+    """A writer of the application with no push source, so for any process."""
     hg.map_(lambda data: _append_line(data, path, file), data)
     return hg.nothing(hg.TSD[int, hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]]])
 
@@ -504,26 +504,36 @@ def _history_environment(path):
     return environment
 
 
+def _publish_lowered(value, **kwargs):
+    hg.lower(_publish_with_its_own_writer)(
+        pa.table({"date": [hg.MIN_ST], "value": [value]}),
+        __end_time__=hg.MIN_ST + timedelta(milliseconds=1), **kwargs)
+
+
+def _publish_spawned(value, **kwargs):
+    @hg.graph
+    def app():
+        hg.spawn_(_publish_with_its_own_writer, hg.const(value), **kwargs)
+
+    hg.run_graph(app, end_time=hg.MIN_ST + timedelta(milliseconds=1))
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
-def test_tsd_delta_publisher_in_a_lowered_graph(tmp_path, in_session):
+@pytest.mark.parametrize(
+    "run", [_publish_lowered, _publish_spawned], ids=["lower", "spawn"])
+def test_tsd_delta_publisher_in_a_graph_with_a_native_root(tmp_path, run, in_session):
     from contextlib import nullcontext
 
     from hgraph.notebook import session
-
-    def run(value, **kwargs):
-        hg.lower(_publish_with_its_own_writer)(
-            pa.table({"date": [hg.MIN_ST], "value": [value]}),
-            __end_time__=hg.MIN_ST + timedelta(milliseconds=1),
-            file=str(file), **kwargs)
 
     file = tmp_path / "written"
     paths = [f"{tmp_path / name}/" for name in ("a", "b")]
     with session() if in_session else nullcontext():
         for value, path in enumerate(paths):
-            run(value, path=path, max_rows=1)
+            run(value, path=path, file=str(file), max_rows=1)
             # These rows wait at stop, and this writer takes none then.
-            run(value, path=path, max_rows=100)
+            run(value, path=path, file=str(file), max_rows=100)
 
     assert file.read_text().splitlines() == [
         f"{path} ['only']" for path in paths]

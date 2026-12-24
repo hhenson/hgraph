@@ -1,4 +1,5 @@
 #include "../runtime/checkpoint_signature.h"
+#include <hgraph/runtime/checkpoint_scalars.h>
 #include "detail/active_usage.h"
 #include "detail/field_pairing.h"
 #include "wiring_scalar_comparison.h"
@@ -2224,6 +2225,22 @@ void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const Wi
   }
 }
 
+void sign_scalar_configuration(manifest::CanonicalWriter &writer, const NodeBuilder &builder) {
+  if (!builder.scalars().has_value()) { return; }
+  // The signer reports a value it has no canonical form for as a
+  // runtime_error, and the value layer reports a scalar stored another way
+  // than its flags say (a Python Enum is flagged Enum and is not an Int) as a
+  // type mismatch. Left as they were, a worker graph that nobody will ever
+  // capture stopped wiring.
+  annotate_on_exception<std::exception>(
+      [&] { manifest::encode_manifest_scalar(writer, builder.scalars().view()); },
+      [&](const std::exception &error) {
+        throw std::invalid_argument("component checkpoint: the scalar configuration of node '" +
+            std::string{builder.type().schema()->name()} +
+            "' cannot be signed, so the node cannot be recovered: " + error.what());
+      });
+}
+
 NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs) {
   manifest::CanonicalWriter signature;
   std::vector<std::string> input_components;
@@ -2297,20 +2314,8 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
   }
   // Concrete nested owners carry runtime-only scalar handles; their child
   // plans and typed custom checkpoint contract validate those independently.
-  if (builder.scalars().has_value() && !builder.type().ops_ref().checkpoint_ops->supported) {
-    // What cannot be signed cannot be held to a contract, so it cannot be
-    // recovered: a REFUSAL, with the node named, and the only failure of this
-    // function that is one without already saying so. The signer reports a
-    // value it has no canonical form for as a runtime_error, and the value
-    // layer reports a scalar stored another way than its flags say (a Python
-    // Enum is flagged Enum and is not an Int) as a type mismatch. Left as they
-    // were, a worker graph that nobody will ever capture stopped wiring.
-    annotate_on_exception<std::exception>(
-        [&] { manifest::encode_manifest_scalar(signature, builder.scalars().view()); },
-        [&](const std::exception &error) {
-          throw std::invalid_argument("component checkpoint: the scalar configuration of node '" +
-              std::string{schema->name()} + "' cannot be signed, so the node cannot be recovered: " + error.what());
-        });
+  if (!builder.type().ops_ref().checkpoint_ops->supported) {
+    sign_scalar_configuration(signature, builder);
   }
   // Empty maps still commit their complete child-plan contract. Otherwise an
   // incompatible strategy could hide behind an empty membership at the cut.

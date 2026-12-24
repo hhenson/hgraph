@@ -33,6 +33,18 @@ def _active_global_state():
             "compatibility surface that is removed in 1.0."
         )
     return state
+
+
+def _active_state_handle(global_state=None):
+    """The native handle of a state: what the bridge takes as its argument.
+
+    A ``GlobalState`` wraps one. The state of a running node, and of a
+    ``spawn_`` worker being composed, is one itself.
+    """
+    state = global_state if global_state is not None else _active_global_state()
+    return state._impl if isinstance(state, GlobalState) else state
+
+
 def _with_worker_wiring_state(state, callback, *args):
     """Bind graph injectables to a callback-scoped native worker seed."""
     previous = getattr(_global_state_local, "state", None)
@@ -515,7 +527,7 @@ def evaluate_const(name, args=(), kwargs=None, output_type=None):
     args, kwargs = _apply_type_argument_roles(name, tuple(args), dict(kwargs or {}))
     args = tuple(_unwrap(value) for value in args)
     kwargs = {key: _unwrap(value) for key, value in kwargs.items()}
-    return _hgraph._evaluate_const(_active_global_state()._impl, name, args, kwargs, output_type)
+    return _hgraph._evaluate_const(_active_state_handle(), name, args, kwargs, output_type)
 
 class RecordReplayEnum(_enum.IntFlag):
     """Record/replay modes, combinable as flags.

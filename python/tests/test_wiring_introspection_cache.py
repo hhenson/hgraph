@@ -272,10 +272,26 @@ def _spawn_a_graph(file):
     hg.run_graph(app, end_time=hg.MIN_ST + hg.MIN_TD)
 
 
+@hg.graph
+def _notes_its_root_in_a_map(ndx: hg.TS[int], value: hg.TS[int], file: str) -> hg.TS[int]:
+    _notes_its_root(value, file)
+    return value
+
+
+def _distribute_a_graph(file):
+    """Over a list, each child is wired on the root of its worker."""
+    @hg.graph
+    def app(values: hg.TSL[hg.TS[int], hg.Size[2]]) -> hg.TSL[hg.TS[int], hg.Size[2]]:
+        return hg.dmap_(_notes_its_root_in_a_map, values, file=file)
+
+    assert hg.eval_node(app, [(1, 2)]) == [{0: 1, 1: 2}]
+
+
 @pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
 @pytest.mark.parametrize("run", [
     pytest.param(_lower_a_graph, id="lower"),
     pytest.param(_spawn_a_graph, id="spawn", marks=pytest.mark.integration),
+    pytest.param(_distribute_a_graph, id="dmap", marks=pytest.mark.integration),
 ])
 def test_the_native_root_of_a_graph_is_its_top_level_wiring(tmp_path, run, in_session):
     from contextlib import nullcontext

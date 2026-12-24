@@ -1,6 +1,7 @@
 """Process isolation and behavioral parity through the public spawn_ API."""
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import Enum
 import os
 from pathlib import Path
 import pickle
@@ -586,3 +587,53 @@ def test_a_stage_that_names_an_if_result_takes_one(tmp_path, source):
 
     hg.eval_node(app, [1, None, 3], [True, None, None])
     assert [value for _, value, _ in trace.values()] == [1, 3]
+
+
+class Colour(Enum):
+    RED = 1
+    BLUE = 2
+
+
+@hg.sink_node
+def append_text(value: hg.TIME_SERIES_TYPE, path: str):
+    with open(path, "a") as stream:
+        stream.write(f"{value.value}\n")
+
+
+@hg.graph
+def enum_constant_stage(value: hg.TS[int], path: str) -> None:
+    append_text(hg.const(Colour.BLUE), path)
+
+
+@hg.graph
+def table_schema_stage(value: hg.TS[int], path: str) -> None:
+    append_text(hg.const(",".join(hg.table_schema(hg.TS[int]).value.keys)), path)
+    hg.null_sink(hg.table_schema(hg.TS[int]))
+
+
+@hg.graph
+def data_environment_stage(value: hg.TS[int], path: str) -> None:
+    from hgraph.adaptors.data_catalogue import DataEnvironment, DataEnvironmentEntry
+
+    environment = DataEnvironment()
+    environment.add_entry(DataEnvironmentEntry("data", "here"))
+    with environment:
+        entry = DataEnvironment.current().get_entry("data")
+        append_text(hg.const(entry.environment_path), path)
+    assert DataEnvironment.current() is None
+
+
+@pytest.mark.parametrize("stage, expected", [
+    (enum_constant_stage, str(Colour.BLUE)),
+    (table_schema_stage, "__date_time__,__as_of__,value"),
+    (data_environment_stage, "here"),
+], ids=["enum_constant", "table_schema", "data_environment"])
+def test_a_stage_is_wired_as_a_run_is(tmp_path, stage, expected):
+    path = tmp_path / "seen"
+
+    @hg.graph
+    def app():
+        hg.spawn_(stage, hg.const(1), path=str(path))
+
+    hg.run_graph(app, end_time=hg.MIN_ST + timedelta(milliseconds=1))
+    assert path.read_text().splitlines() == [expected]

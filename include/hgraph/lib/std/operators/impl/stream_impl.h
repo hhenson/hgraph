@@ -16,6 +16,7 @@
 #include <hgraph/lib/std/value_util.h>  // ResolvedBindings (start-resolved)
 #include <hgraph/types/primitive_types.h>
 #include <hgraph/types/static_node.h>
+#include <hgraph/runtime/checkpoint_scalars.h>
 #include <hgraph/runtime/service_node.h>
 #include <hgraph/runtime/node_checkpoint.h>
 #include <hgraph/manifest/schema_descriptor.h>
@@ -64,7 +65,7 @@ namespace hgraph::stdlib
                 .signature_impl = +[](const NodeBuilder &builder) {
                     manifest::CanonicalWriter writer;
                     writer.varint(1);
-                    manifest::encode_manifest_scalar(writer, builder.scalars().view());
+                    sign_scalar_configuration(writer, builder);
                     const auto &bytes = writer.bytes();
                     return std::string{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
                 },

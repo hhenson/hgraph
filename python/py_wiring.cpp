@@ -1636,15 +1636,29 @@ namespace hgraph::python_bridge
         nb::arg("wiring"), nb::arg("recordable_id"), nb::arg("names"),
         nb::arg("ports"), nb::arg("compose"));
 
+    const auto evaluate_const = [](GlobalStateView state, const std::string &name,
+                                   const nb::tuple &args, const nb::dict &kwargs,
+                                   const std::optional<PyTsType> &output_type) -> nb::object {
+        const auto wiring_args = build_args(args, kwargs);
+        Value      value       = OperatorRegistry::instance().evaluate_const(
+            name, std::span<const WiringArg>{wiring_args.data(), wiring_args.size()},
+            output_type.has_value() ? output_type->meta : nullptr, state);
+        return value.has_value() ? value_to_py(value.view()) : nb::none();
+    };
     m.def(
         "_evaluate_const",
-        [](GlobalState &state, const std::string &name, nb::tuple args, nb::dict kwargs,
-           std::optional<PyTsType> output_type) {
-            const auto wiring_args = build_args(args, kwargs);
-            Value      value       = OperatorRegistry::instance().evaluate_const(
-                name, std::span<const WiringArg>{wiring_args.data(), wiring_args.size()},
-                output_type.has_value() ? output_type->meta : nullptr, state.view());
-            return value.has_value() ? value_to_py(value.view()) : nb::none();
+        [evaluate_const](GlobalState &state, const std::string &name, nb::tuple args,
+                         nb::dict kwargs, std::optional<PyTsType> output_type) {
+            return evaluate_const(state.view(), name, args, kwargs, output_type);
+        },
+        nb::arg("state"), nb::arg("name"), nb::arg("args") = nb::tuple(), nb::arg("kwargs") = nb::dict(),
+        nb::arg("output_type") = nb::none());
+    // The state of a spawn_ worker, while its stage is being composed.
+    m.def(
+        "_evaluate_const",
+        [evaluate_const](const PyRuntimeGlobalState &state, const std::string &name, nb::tuple args,
+                         nb::dict kwargs, std::optional<PyTsType> output_type) {
+            return evaluate_const(state.checked(), name, args, kwargs, output_type);
         },
         nb::arg("state"), nb::arg("name"), nb::arg("args") = nb::tuple(), nb::arg("kwargs") = nb::dict(),
         nb::arg("output_type") = nb::none());
