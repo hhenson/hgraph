@@ -1812,6 +1812,7 @@ struct WiringObserverRegistry {
 struct Wiring::Impl {
   const std::uint64_t identity{next_wiring_identity.fetch_add(
       1, std::memory_order_relaxed)};
+  std::uint64_t root_identity{identity};
   std::unordered_set<std::string> component_ids; // claimed recordable ids
   // Open ``InlineRepeat`` scopes, innermost last. ``index`` is what the
   // current index has claimed, where a second claim is a duplicate; ``all`` is
@@ -2091,6 +2092,7 @@ Wiring Wiring::child_wiring() const {
                              .allow_push_sources = impl_->allow_push_sources,
                              .inherit_global_context = impl_->inherit_global_context},
                impl_->observers, impl_->wiring_path};
+  child.share_root(*this);
   // A child reads the root's seed for operator resolution (record/replay
   // configuration and the like) through the SAME shared binding, so the
   // owner's detach reaches it too; it never copies the raw pointer out.
@@ -2568,6 +2570,10 @@ Wiring::Wiring(Wiring &&) noexcept = default;
 Wiring &Wiring::operator=(Wiring &&) noexcept = default;
 
 std::uint64_t Wiring::identity() const noexcept { return impl_->identity; }
+
+std::uint64_t Wiring::root_identity() const noexcept { return impl_->root_identity; }
+
+void Wiring::share_root(const Wiring &wiring) noexcept { impl_->root_identity = wiring.impl_->root_identity; }
 
 void Wiring::retain_extension_state(std::shared_ptr<void> state) {
   if (state == nullptr) {

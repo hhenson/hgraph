@@ -542,6 +542,16 @@ namespace hgraph
             state across owned and borrowed language wrappers. */
         [[nodiscard]] std::uint64_t identity() const noexcept;
 
+        /** Identity of the wiring this composition started from: the
+            ``TopLevel`` wiring of a run, a lowered graph or a worker, or the
+            ``live_subgraph`` of a child composed during evaluation. A child
+            wiring has the root of its parent. */
+        [[nodiscard]] std::uint64_t root_identity() const noexcept;
+
+        /** Give a detached wiring, such as an output probe, the root of the
+            wiring it is composed for. Nothing else is shared. */
+        void share_root(const Wiring &wiring) noexcept;
+
         /**
          * Retain extension-owned state until this Wiring is destroyed.
          *
