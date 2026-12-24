@@ -210,6 +210,9 @@ namespace hgraph::python_bridge
         mutable std::uint64_t                               retained_compilation_wiring{0};
         /** Identity of the top-level wiring the compilation belongs to. */
         mutable std::uint64_t                               retained_compilation_root{0};
+        /** The use it was made for wired the graph inline: it names the output
+            schema of later uses, and none of them may take it. */
+        mutable bool                                        retained_compilation_spent{false};
         mutable std::string                                 retained_compilation_component;
     };
 

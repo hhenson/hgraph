@@ -54,8 +54,10 @@ def _current_wiring():
 def _top_level_wiring():
     """The wiring of the run that is being composed, or ``None``.
 
-    The innermost entry that owns its wiring. An outer run or an open notebook
-    session is below it; the borrowed wirings of nested graphs are above it.
+    The innermost top-level entry. An outer run or an open notebook session is
+    below it; the wirings of nested graphs are above it. The root of a lowered
+    graph or of a ``spawn_`` worker belongs to C++: its entry is the handle its
+    outermost Python graph borrows, so there is none before that graph starts.
     """
     return next(
         (wiring for wiring in reversed(_wiring_stack)

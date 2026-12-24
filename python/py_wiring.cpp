@@ -628,7 +628,9 @@ namespace
         // A graph body reads more than its input schemas while it is composed:
         // the current DataEnvironment, service paths, contexts. A compilation
         // left over from another run would bring that run's choices into this one.
-        if (record.retained_compilation_root != py_top_level_wiring_identity()) return false;
+        // Without a known run, two uses cannot be shown to be of the same one.
+        const std::uint64_t root = py_top_level_wiring_identity();
+        if (root == 0 || record.retained_compilation_root != root) return false;
         return record.last_compiled_generation ==
                    TypeRegistry::instance().reset_generation() &&
                record.retained_compilation_options.is_realtime == options.is_realtime &&
@@ -706,6 +708,10 @@ namespace
             py_graph_fn_cache_matches(record, parent, input_schemas) &&
             (parent == nullptr || !parent->has_wiring_observers()))
         {
+            if (record.retained_compilation_spent)
+            {
+                return build_py_graph_fn(context, parent, input_schemas);
+            }
             CompiledSubGraph compiled = std::move(*record.retained_compilation);
             record.retained_compilation.reset();
             return compiled;
@@ -724,6 +730,7 @@ namespace
         {
             record.retained_compilation =
                 build_py_graph_fn(context, parent, input_schemas);
+            record.retained_compilation_spent = false;
         }
         return &*record.retained_compilation;
     }
@@ -733,10 +740,11 @@ namespace
         static constexpr WiredFnOps ops{
             [](const void *context, Wiring &w, std::span<const WiringPortRef> args) {
                 // The caller probed the output and then chose to wire inline, so
-                // nothing will consume the probe. Left here, a later use would
-                // take it, composed under whatever was current for this one.
-                nb::gil_scoped_acquire gil;
-                static_cast<const PyGraphFnRecord *>(context)->retained_compilation.reset();
+                // this use will not take the probe. A later one must not either:
+                // it was composed under whatever was current for this one. It
+                // stays to answer for the output schema. Without it, every level
+                // of nested inline uses would compose all the levels below twice.
+                static_cast<const PyGraphFnRecord *>(context)->retained_compilation_spent = true;
                 return py_graph_fn_wire(context, w, args);
             },
             &py_graph_fn_compile,
@@ -1494,7 +1502,10 @@ namespace hgraph::python_bridge
             return wiring.raw->identity();
         }, "Return the stable identity of the underlying C++ Wiring.")
         .def_prop_ro("_is_top_level", [](const PyWiring &wiring) {
-            return wiring.owned != nullptr;
+            // The kind, not the ownership: the root of a lowered graph and of
+            // a spawn worker belongs to C++, and Python borrows it.
+            return !wiring.finished && wiring.raw != nullptr &&
+                   wiring.raw->kind() == WiringKind::TopLevel;
         }, "Whether this is the wiring of a run, not that of a nested graph.")
         .def_prop_ro("is_realtime", [](const PyWiring &wiring) {
             return wiring.raw->is_realtime();

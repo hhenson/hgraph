@@ -516,8 +516,13 @@ The Python bridge keeps the last such probe of a graph, so that the selected
 overload takes it and the body is composed once. A body reads more than its
 input schemas while it is composed, such as the current ``DataEnvironment`` and
 service paths, so the probe serves only the use it was made for. It is reused
-only under the same top-level wiring, and it is dropped when the caller wires
-the graph inline instead, as ``map_`` over a fixed-size ``TSL`` does (#2632).
+only under the same top-level wiring. That is the innermost ``TopLevel`` wiring
+being composed, whoever owns it: the root of a run, of a lowered graph or of a
+``spawn_`` worker, and never a notebook session that is open around them.
+When the caller wires the graph inline instead, as ``map_`` over a fixed-size
+``TSL`` does, no use may take the probe any more. It then only answers for the
+output schema, which the input schemas determine, so nested inline uses compose
+each level a constant number of times (#2632).
 
 Failure reports
 ~~~~~~~~~~~~~~~

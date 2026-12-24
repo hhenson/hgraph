@@ -463,6 +463,73 @@ def test_tsd_delta_publisher_uses_only_the_writer_of_its_own_run(
     assert versions == [0, 0, 1, 1, 2]
 
 
+@hg.sink_node
+def _append_line(data: hg.TS[hg.Frame], path: str, file: str):
+    with open(file, "a") as stream:
+        stream.write(f"{path} {data.value['key'].to_pylist()}\n")
+
+
+@hg.service_adaptor_impl(interfaces=delta_write_adaptor_raw)
+def _file_writer_impl(
+    path: str, table: hg.TSD[int, hg.TS[str]],
+    data: hg.TSD[int, hg.TS[hg.Frame]],
+    write_mode: hg.TSD[int, hg.TS[DeltaWriteMode]],
+    schema_mode: hg.TSD[int, hg.TS[DeltaSchemaMode]],
+    keys: hg.TSD[int, hg.TS[tuple[str, ...]]],
+    partition: hg.TSD[int, hg.TS[tuple[str, ...]]],
+    file: str,
+) -> hg.TSD[int, hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]]]:
+    """A writer of the application with no push source, for a simulation."""
+    hg.map_(lambda data: _append_line(data, path, file), data)
+    return hg.nothing(hg.TSD[int, hg.TSB[hg.stream.Stream[hg.stream.Data[datetime]]]])
+
+
+@hg.compute_node
+def _row_of(value: hg.TS[int]) -> hg.TS[_Row]:
+    return _Row(str(value.value), value.value)
+
+
+@hg.graph
+def _publish_with_its_own_writer(
+        value: hg.TS[int], path: str, file: str, max_rows: int) -> None:
+    hg.register_adaptor(path, _file_writer_impl, file=file)
+    with _history_environment(path):
+        hg.null_sink(publish_tsd_to_delta_table(
+            "history", hg.TSD.from_ts(only=_row_of(value)), max_rows=max_rows))
+
+
+def _history_environment(path):
+    environment = DataEnvironment()
+    environment.add_entry(DataEnvironmentEntry("table_history_path", path))
+    return environment
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
+def test_tsd_delta_publisher_in_a_lowered_graph(tmp_path, in_session):
+    from contextlib import nullcontext
+
+    from hgraph.notebook import session
+
+    def run(value, **kwargs):
+        hg.lower(_publish_with_its_own_writer)(
+            pa.table({"date": [hg.MIN_ST], "value": [value]}),
+            __end_time__=hg.MIN_ST + timedelta(milliseconds=1),
+            file=str(file), **kwargs)
+
+    file = tmp_path / "written"
+    paths = [f"{tmp_path / name}/" for name in ("a", "b")]
+    with session() if in_session else nullcontext():
+        for value, path in enumerate(paths):
+            run(value, path=path, max_rows=1)
+            # These rows wait at stop, and this writer takes none then.
+            run(value, path=path, max_rows=100)
+
+    assert file.read_text().splitlines() == [
+        f"{path} ['only']" for path in paths]
+    assert list(tmp_path.iterdir()) == [file]
+
+
 def _expected_tsd_batch(rows, as_of):
     return pa.Table.from_pylist([
         {
