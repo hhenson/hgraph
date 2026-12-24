@@ -691,22 +691,34 @@ def test_batch_sql_request_without_a_filter_value_does_not_share(caplog):
     assert "Collected None values" in caplog.text
 
 
-def test_batch_sql_renders_one_value_of_a_plain_scope_as_it_is():
-    source = BatchSqlDataSource(
-        source_path="database", name="rows", query="value = {value}",
-        filters={"value": "value = {0}"})
-    scope = frozendict({"value": IntegerScope(5)})
+@pytest.mark.parametrize("values, text", [
+    ((5,), "[5]"),
+    ((5, 5), "[5, 5]"),
+    ((5, 6), "[5, 6]"),
+])
+def test_batch_sql_filter_values_are_a_list_one_or_several(values, text):
+    """A template can rely on the list: it must not depend on how many there are."""
+    class Iterating(BatchSqlDataSource):
+        def render(self, **options):
+            return " or ".join(f"value = {value}" for value in options["value"])
 
-    def render(*values):
-        keys = range(1, len(values) + 1)
+    keys = tuple(range(1, len(values) + 1))
+    scope = frozendict({"value": IntegerScope()})
+
+    def render(source_type):
+        source = source_type(
+            source_path="database", name="rows", query="value = ANY(ARRAY{value})",
+            filters={"value": "value = {0}"})
         (out,) = hg.eval_node(
             render_batch_query, [source], [frozendict({key: scope for key in keys})],
             [frozendict({key: frozendict({"value": value})
                          for key, value in zip(keys, values)})])
         return dict(out)
 
-    assert render(5) == {(1,): "value = 5"}
-    assert render(5, 5) == {(1, 2): "value = 5"}
+    assert render(BatchSqlDataSource) == {keys: f"value = ANY(ARRAY{text})"}
+    # A ``render`` of its own gives each request its own query.
+    assert render(Iterating) == {
+        (key,): f"value = {value}" for key, value in zip(keys, values)}
 
 
 def test_batch_sql_query_is_rendered_again_when_a_scope_changes():
