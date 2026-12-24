@@ -30,9 +30,9 @@ namespace hgraph::manifest
     {
       public:
         /** ``present`` was ``released``. What is recorded first is kept. Two
-            forms that are signed alike are recorded too: the parts of such a
-            scalar are then not looked at. A scalar that cannot be signed is in
-            no image and is left out. */
+            forms that are signed alike are recorded too: only an enclosing
+            scope then has a say in such a scalar and its parts. A scalar that
+            cannot be signed is in no image and is left out. */
         void add(const ValueView &present, const ValueView &released);
         /** A duration of this many microseconds, wherever a scalar holds it. */
         void add_duration(std::int64_t present, std::int64_t released);

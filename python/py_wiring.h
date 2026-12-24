@@ -336,6 +336,9 @@ namespace hgraph::python_bridge
                 wiring_args = build_args(nb::tuple(converted_args), kwargs, released);
             }
             else { wiring_args = build_args(args, kwargs, released); }
+            // Resolution wires too: it lifts the plain values of a ``**kwargs``
+            // collector to constants.
+            const manifest::ReleasedFormsScope released_scope{released};
             const std::vector<std::size_t> size_hints = sizes.value_or(std::vector<std::size_t>{});
             ResolvedOperatorCall resolved = OperatorRegistry::instance().resolve(
                 name, std::span<const WiringArg>{wiring_args.data(), wiring_args.size()}, std::nullopt,
@@ -343,7 +346,6 @@ namespace hgraph::python_bridge
                 std::span<const std::size_t>{size_hints.data(), size_hints.size()},
                 wiring_ref().operator_state(), &wiring_ref(),
                 initial_resolution != nullptr ? &initial_resolution->map : nullptr);
-            const manifest::ReleasedFormsScope released_scope{released};
             OperatorWireResult result =
                 resolved.impl->wire(wiring_ref(), resolved.map, resolved.args, resolved.kwargs);
             if (!result.has_output) { return nb::none(); }

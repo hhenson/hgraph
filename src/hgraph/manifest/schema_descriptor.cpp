@@ -770,6 +770,15 @@ namespace hgraph::manifest
                 }
                 if (const auto *form = forms.find(value.schema(), *present); form != nullptr)
                 {
+                    if (*form == *present)
+                    {
+                        // It was read alike here, which says nothing of the
+                        // call around this one: that may have read it first.
+                        const auto *innermost = std::exchange(g_released_forms, scope->enclosing());
+                        const auto  restore = make_scope_exit([&]() noexcept { g_released_forms = innermost; });
+                        encode_manifest_scalar(writer, value);
+                        return;
+                    }
                     writer.append(std::as_bytes(std::span{form->data(), form->size()}));
                     return;
                 }

@@ -202,7 +202,8 @@ an image of 0.9.41 (hgraph#2650):
   `manifest::ReleasedForms`, with each duration that differed, because the code of
   a graph can take a duration out of the scalar and wire it by itself.
 - *Wiring.* `manifest::ReleasedFormsScope` keeps the forms active while the call
-  wires, so also for the body of an overload and for child graphs. `dmap_` and
+  resolves and wires, so also for a plain value that a `**kwargs` collector takes
+  as a constant, for the body of an overload and for child graphs. `dmap_` and
   `spawn_` put the durations into the recipe of a worker, which wires its part
   with them.
 - *Signing.* Only a node in a component is signed. Where forms are active it

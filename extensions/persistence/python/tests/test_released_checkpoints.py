@@ -436,6 +436,43 @@ def configured_in_graph(ts: INT, config: Config = Config(1.001)) -> DURATION:
     return period(ts, config) + duration(ts, config.period)
 
 
+def two_periods(ts: INT, config: Config, other: Config) -> DURATION:
+    return config.period + other.period
+
+
+def collected_period(ts: INT, **kwargs: hg.TSB[hg.TS_SCHEMA]) -> DURATION:
+    return kwargs["config"].value.period
+
+
+two_periods = _node(two_periods)
+collected_period.__module__ = MODULE
+
+
+@hg.operator
+def collected(ts: INT, **kwargs: hg.TSB[hg.TS_SCHEMA]) -> DURATION: ...
+
+
+@hg.operator
+def beside_another(ts: INT, outer: Outer) -> DURATION: ...
+
+
+hg.compute_node(collected_period, overloads=collected)
+
+
+@hg.graph(overloads=beside_another)
+def beside_another_in_graph(ts: INT, outer: Outer) -> DURATION:
+    # The scalar of the outer call, beside a duration that this one reads.
+    return two_periods(ts, outer.config, Config(1.9e-6))
+
+
+def printed(value):
+    def compose(x):
+        hg.print_(hg.const("{x} {config}"), x=x, config=value)
+        return duration(x, US)
+
+    return compose
+
+
 def beside(value):
     return lambda x: x + hg.const(value, BESIDE)["m"]
 
@@ -553,6 +590,10 @@ CASES = {
     "graph-config": (INT, DURATION, lambda x: period_in_graph(x, Config(1.001))),
     "overload-config": (INT, DURATION, lambda x: configured(x, Config(1.001))),
     "overload-config-default": (INT, DURATION, lambda x: configured(x)),
+    "overload-config-beside-duration": (INT, DURATION, lambda x: beside_another(x, Outer(Config(1.001)))),
+    # A plain value for a **kwargs collector is a constant.
+    "collected-config": (INT, DURATION, lambda x: collected(x, config=Config(1.001))),
+    "collected-config-native": (INT, DURATION, printed(Config(1.001))),
     "mapped-config": (DICT, DURATIONS, mapped(Config(1.001))),
     "map-argument-config": (DICT, DURATIONS, lambda x: hg.map_(period, x, Config(1.001))),
     "dmap-config": (DICT, DURATIONS, distributed(period_in_graph, Config(1.001), in_process=True)),
@@ -573,6 +614,7 @@ RESUMED = {
     "const-duration-by-key": [{1: hg.REMOVE, 4: 2 * US}, {5: 2 * US}],
     "const-two-durations": [3 * US, 3 * US],
     "const-config": [timedelta(microseconds=1_000_999)] * 2,
+    "collected-config": [timedelta(microseconds=1_000_999)] * 2,
 }
 
 
@@ -674,6 +716,9 @@ def test_a_released_name_stands_for_a_specialization_with_the_same_fields(tmp_pa
     ("node-config", lambda x: period(x, Config(1.009))),
     ("node-config", lambda x: period(x, Config(timedelta(seconds=1.001)))),
     ("overload-config", lambda x: configured(x, Config(1.009))),
+    ("overload-config-beside-duration", lambda x: beside_another(x, Outer(Config(1.009)))),
+    ("collected-config", lambda x: collected(x, config=Config(1.009))),
+    ("collected-config-native", printed(Config(1.009))),
     ("mapped-config", mapped(Config(1.009))),
     ("dmap-config", distributed(period_in_graph, Config(1.009), in_process=True)),
     ("dmap-process-config", distributed(lasting_child, WorkerConfig(1.009), in_process=False)),
@@ -696,6 +741,7 @@ def test_a_changed_constant_is_refused(tmp_path, monkeypatch, name, op):
     ("const-quiet-key-beside-field", beside({"m": 1, "d": {}})),
     ("const-config", constant_config(Config(timedelta(microseconds=1_000_999)))),
     ("node-config", lambda x: period(x, Config(timedelta(microseconds=1_000_999)))),
+    ("collected-config", lambda x: collected(x, config=Config(timedelta(microseconds=1_000_999)))),
     ("mapped-config", mapped(Config(timedelta(microseconds=1_000_999)))),
 ])
 def test_a_present_image_tells_apart_what_0_9_41_did_not(tmp_path, monkeypatch, name, op):

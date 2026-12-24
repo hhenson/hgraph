@@ -166,13 +166,19 @@ TEST_CASE("a released form is signed at any depth of a scalar, and only by a nod
     CHECK(signed_value(settings(4, 6)) == present);
     CHECK(signed_value(settings(3, 7)) != present);
 
-    // A whole scalar that has a form is not looked into.
+    // The forms of its own scope leave the parts of a scalar that was read alike
+    // alone. Those of the scopes around it do not.
     manifest::ReleasedForms whole;
-    const Value kept = settings(4, 6);
+    const Value kept = settings(9, 6);
     whole.add(kept.view(), kept.view());
+    whole.add(Value{Int{9}}.view(), Value{Int{8}}.view());
+    whole.add(Value{Int{6}}.view(), Value{Int{8}}.view());
+    const auto as_read = signed_value(settings(9, 6));
+    const auto by_enclosing = signed_value(settings(9, 7));
     const manifest::ReleasedFormsScope   whole_scope{whole};
     const manifest::ReleasedSigningScope signing;
-    CHECK(signed_value(settings(4, 6)) == present);
+    CHECK(signed_value(settings(9, 6)) != as_read);
+    CHECK(signed_value(settings(9, 6)) == by_enclosing);
 }
 
 TEST_CASE("component constant with an unset field restores and validates which field is unset", "[checkpoint][constant]") {
