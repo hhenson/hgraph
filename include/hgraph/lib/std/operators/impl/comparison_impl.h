@@ -167,11 +167,14 @@ namespace hgraph::stdlib
             return true;
         }
 
-        /** Whether two bundles are one type apart from its name and the order of
-            its fields, so that one could bind as the other. The elements of a
-            list are, unless it declares ``SIGNAL``, which takes any bundle. */
-        [[nodiscard]] inline bool bind_as_one_type(const WiringPortRef &lhs, const WiringPortRef &rhs)
+        /** Whether two bundles that their lists declare as ``declared`` pair
+            their fields by name. A bundle declaration makes them one type,
+            whatever each is called. ``SIGNAL`` takes any bundle, so there one
+            has to be able to bind as the other. */
+        [[nodiscard]] inline bool compare_by_name(const TSValueTypeMetaData *declared, const WiringPortRef &lhs,
+                                                  const WiringPortRef &rhs)
         {
+            if (declared->kind != TSTypeKind::SIGNAL) { return true; }
             const auto *left  = time_series_schema(lhs);
             const auto *right = time_series_schema(rhs);
             return graph_wiring_detail::input_accepts_output_schema(left, right) ||
@@ -196,25 +199,29 @@ namespace hgraph::stdlib
             ``eq_`` per pair, in order, and then ``all_``. An application's own
             ``eq_`` over the elements applies as anywhere else; only hgraph's
             comparisons of bundles and lists give way to the ones by name. Two
-            unrelated bundles stay unequal, as ``eq_tsb`` has them. */
+            unrelated bundles, which only ``SIGNAL`` lets in, stay unequal, as
+            ``eq_tsb`` has them. ``declared`` is what the outermost lists declare
+            here: the type of these lists, or ``SIGNAL``. */
         [[nodiscard]] inline Port<TS<Bool>> declared_lists_equal(Wiring &w, const WiringPortRef &lhs,
-                                                                 const WiringPortRef &rhs)
+                                                                 const WiringPortRef &rhs,
+                                                                 const TSValueTypeMetaData *declared)
         {
             const auto *left  = time_series_schema(lhs);
             const auto *right = time_series_schema(rhs);
-            const auto  equal = [&](std::size_t index) {
+            const auto *element = declared->kind == TSTypeKind::SIGNAL ? declared : declared->element_ts();
+            const auto  equal   = [&](std::size_t index) {
                 const Port<void> a{w, subgraph_wiring_detail::tsl_element_ref(lhs, index, left->element_ts())};
                 const Port<void> b{w, subgraph_wiring_detail::tsl_element_ref(rhs, index, right->element_ts())};
                 const auto call = resolve_equality(a.erased(), b.erased(), w.operator_state(), &w);
                 if (time_series_schema(a.erased()) != time_series_schema(b.erased()))
                 {
-                    if (is_eq_tsb(*call.impl) && bind_as_one_type(a.erased(), b.erased()))
+                    if (is_eq_tsb(*call.impl) && compare_by_name(element, a.erased(), b.erased()))
                     {
                         return wire<tsb_equality_detail::eq_tsb_by_name>(w, a, b).template as<TS<Bool>>();
                     }
                     if (is_eq_tsl(*call.impl) && time_series_schema(a.erased())->fixed_size() != 0)
                     {
-                        return declared_lists_equal(w, a.erased(), b.erased());
+                        return declared_lists_equal(w, a.erased(), b.erased(), element);
                     }
                 }
                 return call.impl->wire(w, call.map, call.args, call.kwargs).output.template as<TS<Bool>>();
@@ -256,7 +263,7 @@ namespace hgraph::stdlib
                 {
                     if (elements_have_equality(lhs.erased(), rhs.erased(), w.operator_state()))
                     {
-                        return declared_lists_equal(w, lhs.erased(), rhs.erased());
+                        return declared_lists_equal(w, lhs.erased(), rhs.erased(), schema);
                     }
                     return wire<eq_declared_tsl>(w, lhs, rhs).template as<TS<Bool>>();
                 }

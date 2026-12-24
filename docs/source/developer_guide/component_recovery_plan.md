@@ -168,12 +168,13 @@ Two that did so for 0.9.41 (hgraph#2634):
   bundle type. An application's own `eq_` over the elements, or over a list
   inside the list, applies there as it does anywhere else. Where hgraph's
   `eq_tsb` would compare a pair of two bundle types, a node with its name and
-  input types compares them by field name instead. A list of `SIGNAL` can also
-  hold unrelated bundles, which stay with `eq_tsb` and are unequal. The output
-  of the comparison by name in the image is kept until an input ticks, so an
-  unequal result that 0.9.41 gave for two such bundles lasts until then. Lists
-  that 0.9.41 could not compare by element, such as `TS[T]` beside
-  `TS[Optional[T]]`, compare whole in one node.
+  input types compares them by field name instead. Two bundles of different
+  names that the lists declare as one unnamed bundle compare this way too. A
+  list of `SIGNAL` can also hold unrelated bundles, which stay with `eq_tsb` and
+  are unequal. The output of the comparison by name in the image is kept until
+  an input ticks, so an unequal result that 0.9.41 gave for two such bundles
+  lasts until then. Lists that 0.9.41 could not compare by element, such as
+  `TS[T]` beside `TS[Optional[T]]`, compare whole in one node.
 
   Two `TS[float]` elements of a list that declares `TS[Optional[float]]` compare
   as `eq_` compares two `TS[float]`: within 1e-10, and infinity is not equal to
