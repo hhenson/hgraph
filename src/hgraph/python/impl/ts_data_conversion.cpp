@@ -1,4 +1,5 @@
 #include <hgraph/python/ts_data_conversion.h>
+#include <hgraph/python/released_reading.h>
 #include "list_delta_source.h"
 
 #include "../../types/time_series/detail/ts_input_seams.h"
@@ -408,7 +409,8 @@ namespace hgraph::python_bridge
                 {
                     continue;
                 }
-                if (ticks_nothing(layout.element_type, item) || requires_authored(layout.element_type, item))
+                if ((ticks_nothing(layout.element_type, item) && !read_as_released()) ||
+                    requires_authored(layout.element_type, item))
                 {
                     return true;
                 }
@@ -471,11 +473,12 @@ namespace hgraph::python_bridge
                     // ``None`` belongs to the position that holds it: a child
                     // with nothing ticked still names its own key. The unset
                     // entry adds the member and is no news to a live one.
-                    Value child = ticks_nothing(layout.element_type, item)
+                    // 0.9.41 had the empty child there, or no key.
+                    Value child = ticks_nothing(layout.element_type, item) && !read_as_released()
                                       ? Value{}
                                       : build_delta(layout.element_type, item, authored);
                     if (child.has_value()) { modified.set_item(key_value.view(), child.view()); }
-                    else { modified.set_item_unset(key_value.view()); }
+                    else if (!read_as_released()) { modified.set_item_unset(key_value.view()); }
                 }
             }
             if (saw_item && !saw_non_none)
@@ -906,7 +909,7 @@ namespace hgraph::python_bridge
             // ``{"p": None}`` names a field and ticks nothing, so it is no
             // delta; ``{}`` is one, which validates a fresh bundle
             // (hgraph#2497). An instance of the scalar is a whole value.
-            if (!ticks && (mapping || positional_bundle(source)) && nb::len(source) != 0)
+            if (!ticks && (mapping || positional_bundle(source)) && nb::len(source) != 0 && !read_as_released())
             {
                 return Value{*schema.delta_value_schema};
             }

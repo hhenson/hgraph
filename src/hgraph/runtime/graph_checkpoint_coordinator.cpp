@@ -392,7 +392,9 @@ namespace hgraph
             return producer;
         }
 
-        GraphCheckpointImage capture_graph(const GraphView &graph, bool shape_only = false, bool inventory_only = false)
+        // ``released`` names each node as an image of 0.9.41 does (shape only).
+        GraphCheckpointImage capture_graph(const GraphView &graph, bool shape_only = false, bool inventory_only = false,
+                                           bool released = false)
         {
             GraphCheckpointImage image;
             std::unordered_set<void *> ingress_sources;
@@ -419,7 +421,8 @@ namespace hgraph
                 }
                 NodeCheckpointImage item;
                 item.id = node_id(node);
-                item.signature = node.checkpoint_identity().signature;
+                item.signature = released ? node.checkpoint_identity().signature
+                                          : node.checkpoint_identity().recorded_signature();
                 const auto ingress = ingress_source(node, graph.evaluation_time());
                 if (ingress.valid() && !ingress_sources.insert(ingress.data()).second)
                 {
@@ -591,7 +594,7 @@ namespace hgraph
                 require(node);
                 if (cursor == image.nodes.size()) { throw std::runtime_error("component checkpoint: missing node"); }
                 const auto &saved = image.nodes[cursor++];
-                if (saved.id != node_id(node) || saved.signature != node.checkpoint_identity().signature)
+                if (saved.id != node_id(node) || !node.checkpoint_identity().accepts_signature(saved.signature))
                 {
                     throw std::runtime_error("component checkpoint: incompatible node '" + node_id(node) + "'");
                 }
@@ -808,9 +811,9 @@ namespace hgraph
         return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
     }
 
-    GraphCheckpointImage GraphCheckpointCoordinator::shape(const GraphView &graph)
+    GraphCheckpointImage GraphCheckpointCoordinator::shape(const GraphView &graph, bool released)
     {
-        return impl_->capture_graph(graph, true);
+        return impl_->capture_graph(graph, true, false, released);
     }
 
     GraphCheckpointImage GraphCheckpointCoordinator::capture(const GraphView &graph)

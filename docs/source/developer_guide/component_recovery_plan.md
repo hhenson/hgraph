@@ -188,6 +188,27 @@ Two that did so for 0.9.41 (hgraph#2634):
   - directly, with `eq_` or with `ne_`; or
   - in two lists that declare different types.
 
+A constant is signed by its value, so a change to how Python source is read as
+one also changes the signature. Two readings changed after 0.9.41 (hgraph#2590):
+a duration in float seconds is rounded, not truncated, and a position with
+nothing but `None` under it is quiet, not an empty child. `const` therefore reads
+such a source a second time as 0.9.41 did (`ReleasedReadingScope`,
+`Wiring::pending_released_value`), and only inside a component (hgraph#2650):
+
+- `NodeCheckpointIdentity::signature` has the constant of 0.9.41. The owner of a
+  child graph signs this one, so no other signature changes.
+- `NodeCheckpointIdentity::present_signature` has the present constant, where it
+  differs. A new image records it.
+- A restore accepts an image that has either. The constant has ticked, so its
+  node keeps the value in the image. A new child graph, such as one of a new key,
+  has the present value.
+
+A new image so tells apart two constants that 0.9.41 did not, such as `1.9e-6`
+and one microsecond. Two cases remain. An image that signs one microsecond also
+loads where the constant is now `1.9e-6`, because an image of 0.9.41 for either
+is the same. And where one component has both, 0.9.41 had one node for them and
+there are two now, so its image is refused.
+
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.
 

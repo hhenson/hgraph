@@ -325,6 +325,41 @@ def nested(first, second):
 
 
 FLOATS = hg.TSL[hg.TS[float], hg.Size[2]]
+DURATION = hg.TS[timedelta]
+DURATIONS = hg.TSD[int, DURATION]
+KEYED = hg.TSD[str, hg.TSD[str, INT]]
+
+
+class Holder(hg.TimeSeriesSchema):
+    __module__ = MODULE
+
+    m: hg.TS[int]
+    n: hg.TSB[Pair]
+
+
+HOLDER = hg.TSB[Holder]
+
+
+def held(value):
+    """Uses ``m`` of the constant ``value``."""
+    return lambda x: x + hg.const(value, HOLDER)["m"]
+
+
+def keyed(value):
+    return lambda x: x + hg.len_(hg.const(value, KEYED))
+
+
+def listed_pairs(value):
+    return lambda x: x + hg.const(value, PAIR_LIST)[0]["a"]
+
+
+def lasting(value):
+    """Gives the constant duration ``value`` whenever ``x`` ticks."""
+    return lambda x: hg.sample(x, hg.const(value, DURATION))
+
+
+def lasting_by_key(value):
+    return lambda x: hg.map_(lambda v: hg.sample(v, hg.const(value, DURATION)), x)
 
 # name: input shape, output shape, what the component holds
 CASES = {
@@ -392,9 +427,35 @@ CASES = {
     "eq-overload": compared(PARITY, parity, unnamed_parity),
     "ne-overload": compared(PARITY, unnamed_parity, parity, hg.ne_),
     "eq-overload-on-list": compared(LISTED_LIST, listed, unnamed_listed),
+    # Python constants that 0.9.41 read another way (hgraph#2650): a field or a
+    # key with nothing but None under it, and a duration in float seconds.
+    "const-quiet-field": (INT, INT, held({"m": 1, "n": {"a": None}})),
+    "const-quiet-key": (INT, INT, keyed({"a": {"b": None}, "c": {"d": 1}})),
+    "const-only-quiet-key": (INT, INT, keyed({"a": {"b": None}})),
+    "const-quiet-element": (INT, INT, listed_pairs({0: {"a": 1}, 1: {"b": None}})),
+    "const-duration": (INT, DURATION, lasting(1.9e-6)),
+    "const-negative-duration": (INT, DURATION, lasting(-1.9e-6)),
+    "const-duration-by-key": (DICT, DURATIONS, lasting_by_key(1.9e-6)),
+    # The constant is the first node, which also signs the component's output.
+    "const-duration-alone": (INT, DURATION, lambda x: hg.const(1.9e-6, DURATION)),
+    # Two constants of 0.9.41 that are one value now.
+    "const-two-durations": (
+        INT, DURATION, lambda x: hg.sample(x, hg.const(1.9e-6, DURATION)) + hg.const(timedelta(microseconds=2), DURATION)),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),
+}
+
+
+US = timedelta(microseconds=1)
+
+# A constant ticked on the first day, so a resumed run keeps the value that the
+# release gave it. A key that is new on the second day has the present one.
+RESUMED = {
+    "const-duration": [US, US],
+    "const-negative-duration": [-US, -US],
+    "const-duration-by-key": [{1: hg.REMOVE, 4: 2 * US}, {5: 2 * US}],
+    "const-two-durations": [3 * US, 3 * US],
 }
 
 
@@ -431,7 +492,7 @@ def _check_loads(images, name, tmp_path):
 
     resumed = _run(name, second, len(first), store, "day-2", "day-1")
 
-    assert resumed == _run(name, first + second, 0)[len(first):]
+    assert resumed == RESUMED.get(name, _run(name, first + second, 0)[len(first):])
 
 
 @pytest.mark.parametrize("name", CASES)
@@ -472,6 +533,58 @@ def test_a_released_name_stands_for_a_specialization_with_the_same_fields(tmp_pa
     node = hg.compute_node(mark)
     monkeypatch.setitem(CASES, "mark-of-result", (INT, other, lambda x: node(x)))
     _check_loads(IMAGES, "mark-of-result", tmp_path)
+
+
+@pytest.mark.parametrize(("name", "op"), [
+    ("const-duration", lasting(2.9e-6)),
+    ("const-duration", lasting(3 * US)),
+    ("const-duration", lasting(-1.9e-6)),
+    ("const-duration-by-key", lasting_by_key(2.9e-6)),
+    ("const-quiet-field", held({"m": 2, "n": {"a": None}})),
+    ("const-quiet-field", held({"m": 1, "n": {"a": 1}})),
+    ("const-quiet-field", held({"m": 1})),
+    ("const-quiet-key", keyed({"a": {"b": None}, "c": {"d": 2}})),
+    ("const-quiet-key", keyed({"b": {"b": None}, "c": {"d": 1}})),
+    ("const-quiet-key", keyed({"a": {"b": 1}, "c": {"d": 1}})),
+    ("const-quiet-element", listed_pairs({0: {"a": 2}, 1: {"b": None}})),
+])
+def test_a_changed_constant_is_refused(tmp_path, monkeypatch, name, op):
+    """hgraph#2650: 0.9.41 is read as it was, and no further."""
+    monkeypatch.setitem(CASES, name, (*CASES[name][:2], op))
+
+    with pytest.raises(Exception, match="component checkpoint"):
+        _check_loads(IMAGES, name, tmp_path)
+
+
+@pytest.mark.parametrize(("name", "op"), [
+    ("const-duration", lasting(US)),
+    ("const-duration", lasting(1.1e-6)),
+    ("const-duration-by-key", lasting_by_key(US)),
+    ("const-quiet-field", held({"m": 1, "n": {}})),
+    ("const-quiet-key", keyed({"a": {}, "c": {"d": 1}})),
+    ("const-duration-alone", lambda x: hg.const(US, DURATION)),
+])
+def test_a_present_image_tells_apart_what_0_9_41_did_not(tmp_path, monkeypatch, name, op):
+    """hgraph#2650: 0.9.41 read both constants as one, and they are two values now."""
+    first, second = DAYS[CASES[name][0]]
+    store = persistence.ComponentCheckpointStore(tmp_path)
+    _run(name, first, 0, store, "day-1")
+    # The unchanged constant loads.
+    assert _run(name, second, len(first), store, "day-2", "day-1") == _run(name, first + second, 0)[len(first):]
+
+    monkeypatch.setitem(CASES, name, (*CASES[name][:2], op))
+    with pytest.raises(Exception, match="component checkpoint"):
+        _run(name, second, len(first), store, "day-2-changed", "day-1")
+
+
+def test_an_image_taken_after_a_released_one_loads(tmp_path):
+    """The second day has the constant of 0.9.41 and the present signature."""
+    first, second = DAYS[INT]
+    (tmp_path / "day-1").write_bytes(base64.b64decode(json.loads(IMAGES.read_text())["const-duration"]))
+    store = persistence.ComponentCheckpointStore(tmp_path)
+    _run("const-duration", second, len(first), store, "day-2", "day-1")
+
+    assert _run("const-duration", [5], len(first + second), store, "day-3", "day-2") == [US]
 
 
 def write_images(path, directory, names):

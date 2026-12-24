@@ -22,6 +22,19 @@ template<Int V> struct ConstantComponent {
     }
 };
 
+// The constant V, which 0.9.41 read as Released.
+template<Int V, Int Released> struct RereadBody {
+    static Port<TS<Int>> compose(Wiring &w) {
+        w.pending_released_value(Value{Released});
+        return wire<stdlib::const_>(w, Int{V}).template as<TS<Int>>();
+    }
+};
+template<Int V, Int Released> struct RereadComponent {
+    static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>) {
+        return stdlib::component<RereadBody<V, Released>>(w, "constant");
+    }
+};
+
 using Settings = Bundle<"tests.constant_checkpoint::Settings", Field<"a", Int>, Field<"b", Int>>;
 
 // ``b`` below zero leaves the field unset.
@@ -71,6 +84,46 @@ TEST_CASE("component constant restores without a bootstrap tick and validates it
     REQUIRE(commits == 2);
     REQUIRE_THROWS(eval_node_with_options<ConstantComponent<4>>({.start_time = cut + MIN_TD, .end_time = cut + MIN_TD * 2}, values<Int>(none)));
     CHECK(commits == 2);
+}
+
+TEST_CASE("a constant that 0.9.41 read another way loads its image, and a new image tells the two apart",
+          "[checkpoint][constant]") {
+    stdlib::register_standard_operators();
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> saved;
+    configure_component_recovery(context.state().view(), {
+        .component_id = "constant", .load = [&] { return saved; },
+        .commit = [&](const auto &image) { saved = image; }});
+    const auto day = [](Int index) {
+        return EvalNodeRunOptions{.start_time = MIN_ST + MIN_TD * index, .end_time = MIN_ST + MIN_TD * (index + 1)};
+    };
+    const auto resume = [&]<typename Component>(std::type_identity<Component>, Int index) {
+        auto result = eval_node_with_options<Component>(day(index), values<Int>(none));
+        result.resize(1);
+        CHECK_OUTPUT(result, values<Int>(none));
+    };
+
+    using Reread = RereadComponent<4, 3>;
+    // An image that signs 3, as one of 0.9.41 does for this constant.
+    CHECK_OUTPUT(eval_node_with_options<ConstantComponent<3>>(day(0), values<Int>(none)), values<Int>(3));
+    const auto released = saved;
+    using Other = RereadComponent<4, 2>;
+    REQUIRE_THROWS(eval_node_with_options<Other>(day(1), values<Int>(none)));
+    resume(std::type_identity<Reread>{}, 1);
+    // The next image has the present signature, and loads too.
+    REQUIRE(saved->graph_signature != released->graph_signature);
+    resume(std::type_identity<Reread>{}, 2);
+    REQUIRE_THROWS(eval_node_with_options<ConstantComponent<3>>(day(3), values<Int>(none)));
+
+    // Fresh, the constant has its present value.
+    saved.reset();
+    CHECK_OUTPUT(eval_node_with_options<Reread>(day(0), values<Int>(none)), values<Int>(4));
+    REQUIRE_THROWS(eval_node_with_options<ConstantComponent<3>>(day(1), values<Int>(none)));
+
+    // Nothing differs: the image is that of any other constant.
+    saved = released;
+    resume(std::type_identity<RereadComponent<3, 3>>{}, 1);
+    CHECK(saved->graph_signature == released->graph_signature);
 }
 
 TEST_CASE("component constant with an unset field restores and validates which field is unset", "[checkpoint][constant]") {

@@ -87,24 +87,49 @@ struct InstanceKey {
   std::vector<InputKey> inputs;
   Value scalars;
   std::string component{};
+  // The scalars as 0.9.41 read them, where it read them another way.
+  Value released_scalars{};
 };
+
+[[nodiscard]] bool same_scalars(const wiring_detail::ScalarComparison &observable, const Value &lhs, const Value &rhs) {
+  if (lhs.has_value() != rhs.has_value()) { return false; }
+  return !lhs.has_value() || (lhs.equals(rhs) && observable.equal(lhs, rhs));
+}
+
+// ``scalars`` with ``released`` for the field ``value``; nothing if that field
+// is the same.
+[[nodiscard]] Value released_scalars_of(const Value &scalars, const Value &released) {
+  const auto bundle = scalars.view().as_bundle();
+  std::vector<std::pair<std::string, const ValueTypeMetaData *>> fields;
+  std::vector<Value> values;
+  bool replaced = false;
+  for (std::size_t index = 0; index < scalars.schema()->field_count; ++index) {
+    const std::string_view name = scalars.schema()->fields[index].name;
+    const auto field = bundle.at(index);
+    const bool replace = name == "value" && field.valid() && !field.equals(released.view());
+    values.push_back(replace ? Value{released} : Value{field});
+    fields.emplace_back(name, replace ? released.schema() : scalars.schema()->fields[index].type);
+    replaced |= replace;
+  }
+  if (!replaced) { return {}; }
+  BundleBuilder result{ValuePlanFactory::instance().type_for(TypeRegistry::instance().un_named_bundle(fields))};
+  for (std::size_t index = 0; index < values.size(); ++index) {
+    if (values[index].has_value()) { result.set(index, std::move(values[index])); }
+  }
+  return result.build();
+}
 
 struct InstanceKeyEqual {
   wiring_detail::ScalarComparison observable_scalars;
 
   bool operator()(const InstanceKey &key, const InstanceKey &other) const {
-    const auto &[def, schema, inputs, scalars, component] = key;
+    const auto &[def, schema, inputs, scalars, component, released_scalars] = key;
     if (component != other.component || def != other.def || !(schema == other.schema) ||
         inputs != other.inputs) {
       return false;
     }
-    if (scalars.has_value() != other.scalars.has_value()) {
-      return false;
-    }
-    if (!scalars.has_value()) {
-      return true;
-    }
-    return scalars.equals(other.scalars) && observable_scalars.equal(scalars, other.scalars);
+    return same_scalars(observable_scalars, scalars, other.scalars) &&
+           same_scalars(observable_scalars, released_scalars, other.released_scalars);
   }
 };
 
@@ -1920,6 +1945,8 @@ struct Wiring::Impl {
   // builder whose schema name matches expected_label_operator, then cleared.
   // The operator-name guard keeps auxiliary nodes (const lifts) unlabeled.
   std::string pending_label{};
+  // The next ``const`` as 0.9.41 read it (``pending_released_value``).
+  std::optional<Value> pending_released{};
   std::string expected_label_operator{};
 
   std::deque<WiringInstance> instances{};
@@ -2168,7 +2195,6 @@ void Wiring::checkpoint_component_output(const WiringPortRef &output) {
 
   manifest::CanonicalWriter signature;
   auto identity = anchor->builder.checkpoint_identity();
-  signature.string_field(identity.signature);
   signature.string_field("component-output-v1");
   signature.string_field(component);
   const auto append = [&](const auto &self, const WiringPortRef &source) -> void {
@@ -2192,18 +2218,26 @@ void Wiring::checkpoint_component_output(const WiringPortRef &output) {
     }
   };
   append(append, output);
-  const auto &bytes = signature.bytes();
-  identity.signature.assign(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  const auto with_output = [&](std::string_view own) {
+    manifest::CanonicalWriter whole;
+    whole.string_field(own);
+    std::string result{reinterpret_cast<const char *>(whole.bytes().data()), whole.size()};
+    result.append(reinterpret_cast<const char *>(signature.bytes().data()), signature.size());
+    return result;
+  };
+  identity.signature = with_output(identity.signature);
+  if (!identity.present_signature.empty()) { identity.present_signature = with_output(identity.present_signature); }
   // Component close is still wiring time. Input identities name producer IDs,
   // so this metadata can be attached without rewriting any consumer or adding
   // a runtime output wrapper. Nested templates see it before their owner is built.
   anchor->builder.checkpoint_identity(std::move(identity));
 }
 
-void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const WiringInputRef> inputs) {
+void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const WiringInputRef> inputs,
+                                        const Value &released_scalars) {
   if (impl_->checkpoint_component.empty()) { return; }
   if (!impl_->checkpoint_records_refusals) {
-    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs));
+    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs, released_scalars));
     return;
   }
   // A worker graph: what a component scope refuses is recorded, so the graph
@@ -2213,7 +2247,7 @@ void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const Wi
   // that raised, an allocation failure -- is a defect in the wiring, and on a
   // node no image selects a recorded refusal is never read: it would vanish.
   try {
-    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs));
+    builder.checkpoint_identity(checkpoint_identity_for(builder, inputs, released_scalars));
   } catch (const std::invalid_argument &error) {
     // The id still has to be this node's alone: it names the node in the
     // message that reports the refusal, beside ids the user chose.
@@ -2226,7 +2260,8 @@ void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const Wi
   }
 }
 
-NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs) {
+NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs,
+                                                       const Value &released_scalars) {
   manifest::CanonicalWriter signature;
   std::vector<std::string> input_components;
   const auto *schema = builder.type().schema();
@@ -2273,7 +2308,9 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
   manifest::append_ts_descriptor(signature, schema->recordable_state_schema);
   manifest::append_ts_descriptor(signature, schema->error_output_schema);
   signature.varint(static_cast<std::uint8_t>(schema->node_kind));
+  const std::size_t configuration_begin = signature.size();
   signature.string_field(checkpoint_ops.signature_impl(builder));
+  const std::size_t configuration_end = signature.size();
   signature.varint(schema->active_inputs.has_value());
   if (schema->active_inputs) {
     signature.varint(schema->active_inputs->size());
@@ -2391,7 +2428,18 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
     signature.varint(input.target_path.size());
     for (auto part : input.target_path) { signature.varint(part); }
   }
-  const auto &bytes = signature.bytes();
+  const std::string_view bytes{reinterpret_cast<const char *>(signature.bytes().data()), signature.size()};
+  std::string signed_form{bytes};
+  std::string present_form;
+  if (released_scalars.has_value()) {
+    NodeBuilder released = builder;
+    released.scalars(released_scalars);
+    manifest::CanonicalWriter configuration;
+    configuration.string_field(checkpoint_ops.signature_impl(released));
+    signed_form.replace(configuration_begin, configuration_end - configuration_begin,
+                        reinterpret_cast<const char *>(configuration.bytes().data()), configuration.size());
+    if (signed_form != bytes) { present_form = bytes; }
+  }
   auto id = checkpoint_ops.id_impl(builder);
   if (id.empty()) { id = std::to_string(impl_->checkpoint_node_counts[impl_->checkpoint_component]++); }
   if (!impl_->checkpoint_node_ids[impl_->checkpoint_component].insert(id).second) {
@@ -2399,8 +2447,9 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
   }
   return {.component = impl_->checkpoint_component,
       .id = std::move(id),
-      .signature = std::string{reinterpret_cast<const char *>(bytes.data()), bytes.size()},
-      .input_components = std::move(input_components)};
+      .signature = std::move(signed_form),
+      .input_components = std::move(input_components),
+      .present_signature = std::move(present_form)};
 }
 
 GlobalSeed Wiring::seed() const noexcept { return impl_->seed; }
@@ -2788,10 +2837,19 @@ void Wiring::clear_pending_node_label() noexcept {
   impl_->expected_label_operator.clear();
 }
 
+void Wiring::pending_released_value(std::optional<Value> value) noexcept {
+  impl_->pending_released = std::move(value);
+}
+
 WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
                                std::span<const WiringInputRef> inputs,
                                Value scalars) {
   impl_->validate_node(builder);
+  Value released_scalars;
+  if (impl_->pending_released.has_value() && !impl_->checkpoint_component.empty() &&
+      builder.type().schema()->name() == "const" && scalars.has_value()) {
+    released_scalars = released_scalars_of(scalars, *std::exchange(impl_->pending_released, std::nullopt));
+  }
   // Diagnostic label hint (issue #247): consumed before the wiring-observer
   // event so wiring-trace sees the label too.
   if (!impl_->pending_label.empty()) {
@@ -2838,6 +2896,7 @@ WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
 
   InstanceKey key = make_key(def, schema, inputs, scalars);
   key.component = impl_->checkpoint_component;
+  key.released_scalars = released_scalars;
   if (interns) {
     if (auto it = impl_->interned.find(key); it != impl_->interned.end()) {
       const WiringInstance *existing = it->second;
@@ -2849,7 +2908,7 @@ WiringPortRef Wiring::add_node(std::type_index def, NodeBuilder builder,
   if (!builder.scalars().has_value()) {
     builder.scalars(std::move(scalars));
   }
-  assign_checkpoint_identity(builder, inputs);
+  assign_checkpoint_identity(builder, inputs, released_scalars);
 
   WiringInstance &instance = impl_->instances.emplace_back();
   instance.definition = def;
