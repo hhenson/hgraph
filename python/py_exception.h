@@ -2,6 +2,7 @@
 #define HGRAPH_PYTHON_PY_EXCEPTION_H
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>  // one std::string caster for every unit (see hgraph/python/conversion.h)
 
 #include <exception>
 #include <memory>

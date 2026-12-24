@@ -371,6 +371,14 @@ Each entry names the layer that owns the rule:
   from 10 to 9 when the RFC 0026 Fabric extension and its notification codec
   were removed, hgraph#2092.)
 
+One check in the same file is not a count. Every C++ unit that reaches
+``nanobind/nanobind.h`` must also reach ``nanobind/stl/string.h``
+(``test_every_nanobind_unit_has_the_string_caster``). A unit without it still
+compiles ``nb::cast<std::string>``, with the caster for bound classes, and the
+linker keeps one copy of that cast for the whole module. The compiler's
+inlining decides which copy, so an unoptimised build tree can pass every test
+while the wheel fails at import with ``std::bad_cast``.
+
 The test fails when a count moves in either direction. A rise is a new copy
 of a rule that already has an owner: fix it at the owning layer, or record the
 deliberate exception in the relevant developer-guide page and raise the

@@ -384,3 +384,49 @@ def test_runtime_ref_probes_in_graph_are_cold_context_planning():
     assert source.count("TSTypeKind::REF") == context.count("TSTypeKind::REF")
     assert "context.initial_reference_edges.push_back(edge)" in context
     assert "const auto schema_at_path" in context
+
+
+_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
+
+
+def _reached_includes(unit: Path, include_roots: tuple[Path, ...], cache: dict[Path, list[str]]) -> set[str]:
+    """Every include name reached from ``unit`` through the project's headers."""
+    names: set[str] = set()
+    seen = {unit}
+    pending = [unit]
+    while pending:
+        path = pending.pop()
+        if path not in cache:
+            cache[path] = _INCLUDE.findall(path.read_text(encoding="utf-8"))
+        for name in cache[path]:
+            names.add(name)
+            for root in (path.parent, *include_roots):
+                header = (root / name).resolve()
+                if header.is_file():
+                    if header not in seen:
+                        seen.add(header)
+                        pending.append(header)
+                    break
+    return names
+
+
+def test_every_nanobind_unit_has_the_string_caster():
+    """A unit that casts ``std::string`` without ``nanobind/stl/string.h``
+    still compiles, with the caster for bound classes. The linker keeps one
+    copy of the cast for the whole module, and which one depends on the
+    compiler's inlining: the optimised wheel failed at import with
+    ``std::bad_cast`` while the unoptimised build tree passed every test."""
+    include_roots = (REPO_ROOT / "include", REPO_ROOT / "python",
+                     *sorted(REPO_ROOT.glob("extensions/*/include")))
+    units = [unit.resolve()
+             for root in (REPO_ROOT / "src", REPO_ROOT / "python", *sorted(REPO_ROOT.glob("extensions/*/src")))
+             for unit in sorted(root.rglob("*.cpp"))]
+    cache: dict[Path, list[str]] = {}
+    reached = {unit: _reached_includes(unit, include_roots, cache) for unit in units}
+    nanobind_units = [unit for unit in units if "nanobind/nanobind.h" in reached[unit]]
+    assert nanobind_units, "the scan found no nanobind unit"
+    missing = [str(unit.relative_to(REPO_ROOT)) for unit in nanobind_units
+               if "nanobind/stl/string.h" not in reached[unit]]
+    assert not missing, (
+        "include <nanobind/stl/string.h> in these units, or in the header that brings them nanobind "
+        f"(see hgraph/python/conversion.h): {missing}")

@@ -4,6 +4,7 @@
 #if HGRAPH_ENABLE_PYTHON_USER_NODES
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>  // one std::string caster for every unit (see hgraph/python/conversion.h)
 
 #include <compare>
 #include <cstddef>
