@@ -363,6 +363,31 @@ namespace hgraph::python_bridge
             if (to_remove.empty() && to_add.empty()) { mutation.touch(); }
         }
 
+        [[nodiscard]] bool bundle_ticks_nothing(TSRoleTypeRef type, nb::handle source);
+
+        /** Whether a child's source names positions but ticks none of them:
+            ``{"b": None}``. An empty source is a tick, which validates a fresh
+            child, and a list's delta already says it on its own. */
+        [[nodiscard]] bool ticks_nothing(TSRoleTypeRef type, nb::handle source)
+        {
+            switch (type.ops_ref().python_family)
+            {
+                case PythonTSDataFamily::bundle: return bundle_ticks_nothing(type, source);
+                case PythonTSDataFamily::dict:
+                {
+                    if (!nb::isinstance<nb::dict>(source)) { return false; }
+                    const auto items = nb::cast<nb::dict>(source);
+                    for (auto [key, item] : items)
+                    {
+                        static_cast<void>(key);
+                        if (!item.is_none()) { return false; }
+                    }
+                    return items.size() != 0;
+                }
+                default: return false;
+            }
+        }
+
         [[nodiscard]] bool dict_requires_authored(TSRoleTypeRef type,
                                                   nb::handle source)
         {
@@ -383,7 +408,10 @@ namespace hgraph::python_bridge
                 {
                     continue;
                 }
-                if (requires_authored(layout.element_type, item)) { return true; }
+                if (ticks_nothing(layout.element_type, item) || requires_authored(layout.element_type, item))
+                {
+                    return true;
+                }
             }
             return false;
         }
@@ -440,11 +468,14 @@ namespace hgraph::python_bridge
                 }
                 else
                 {
-                    Value child = build_delta(layout.element_type, item, authored);
-                    if (child.has_value())
-                    {
-                        modified.set_item(key_value.view(), child.view());
-                    }
+                    // ``None`` belongs to the position that holds it: a child
+                    // with nothing ticked still names its own key. The unset
+                    // entry adds the member and is no news to a live one.
+                    Value child = ticks_nothing(layout.element_type, item)
+                                      ? Value{}
+                                      : build_delta(layout.element_type, item, authored);
+                    if (child.has_value()) { modified.set_item(key_value.view(), child.view()); }
+                    else { modified.set_item_unset(key_value.view()); }
                 }
             }
             if (saw_item && !saw_non_none)
@@ -757,6 +788,23 @@ namespace hgraph::python_bridge
             }
         }
 
+        [[nodiscard]] bool bundle_ticks_nothing(TSRoleTypeRef type, nb::handle source)
+        {
+            const bool mapping = nb::isinstance<nb::dict>(source);
+            if ((!mapping && !positional_bundle(source)) || nb::len(source) == 0) { return false; }
+            const auto &schema = schema_of(type, "TSB delta_from_python");
+            validate_bundle_source(type, source, mapping);
+            nb::dict fields;
+            if (mapping) { fields = nb::cast<nb::dict>(source); }
+            const auto &layout = static_cast<const FixedTSBDataLayout &>(layout_of(type, "TSB delta_from_python"));
+            for (std::size_t index = 0; index < schema.field_count(); ++index)
+            {
+                nb::object item = bundle_field_source(source, mapping, fields, schema.fields()[index].name, index);
+                if (item.is_valid() && !item.is_none() && !ticks_nothing(layout.field(index).type, item)) { return false; }
+            }
+            return true;
+        }
+
         [[nodiscard]] bool bundle_requires_authored(TSRoleTypeRef type,
                                                     nb::handle source)
         {
@@ -1021,25 +1069,38 @@ namespace hgraph::python_bridge
             TSDataPlanFactory::instance().data_type_for(schema).as_role(), source);
     }
 
+    namespace
+    {
+        [[nodiscard]] Value realized_delta(TSRoleTypeRef type, nb::handle source, bool initial)
+        {
+            // Delta builders must all resolve against one realization.  In
+            // particular, a TSD whose key/value schema is a polymorphic Bundle
+            // needs the builder and every converted concrete leaf to share the
+            // same closed-union binding.  Conversion can also run on an external
+            // push thread, where the graph's realization scope is not installed,
+            // so capture one for the complete recursive conversion rather than
+            // allowing individual leaves to capture unrelated snapshots.
+            std::shared_ptr<const TypeRealizationSnapshot> conversion_snapshot;
+            const auto *snapshot = active_type_realization();
+            if (snapshot == nullptr)
+            {
+                conversion_snapshot =
+                    TypeRealizationSnapshot::capture(TypeRegistry::instance());
+                snapshot = conversion_snapshot.get();
+            }
+            TypeRealizationScope realization_scope{snapshot};
+            return build_delta(type, source, !initial && requires_authored(type, source));
+        }
+    }  // namespace
+
     Value delta_from_python(TSRoleTypeRef type, nb::handle source)
     {
-        // Delta builders must all resolve against one realization.  In
-        // particular, a TSD whose key/value schema is a polymorphic Bundle
-        // needs the builder and every converted concrete leaf to share the
-        // same closed-union binding.  Conversion can also run on an external
-        // push thread, where the graph's realization scope is not installed,
-        // so capture one for the complete recursive conversion rather than
-        // allowing individual leaves to capture unrelated snapshots.
-        std::shared_ptr<const TypeRealizationSnapshot> conversion_snapshot;
-        const auto *snapshot = active_type_realization();
-        if (snapshot == nullptr)
-        {
-            conversion_snapshot =
-                TypeRealizationSnapshot::capture(TypeRegistry::instance());
-            snapshot = conversion_snapshot.get();
-        }
-        TypeRealizationScope realization_scope{snapshot};
-        return build_delta(type, source, requires_authored(type, source));
+        return realized_delta(type, source, false);
+    }
+
+    Value initial_delta_from_python(const TSValueTypeMetaData &schema, nb::handle source)
+    {
+        return realized_delta(TSDataPlanFactory::instance().data_type_for(&schema).as_role(), source, true);
     }
 
     std::vector<std::optional<Value>> replay_deltas_from_python(
@@ -1070,7 +1131,7 @@ namespace hgraph::python_bridge
                 const bool list_edit = schema.kind == TSTypeKind::TSL &&
                     output.data_view().tracking().last_modified_time == now;
                 deltas.emplace_back((list_edit || output.modified())
-                                        ? std::optional<Value>{capture_delta(observed.view(nullptr, now))}
+                                        ? std::optional<Value>{capture_delta_with_members(observed.view(nullptr, now))}
                                         : std::nullopt);
             }
             now += MIN_TD;

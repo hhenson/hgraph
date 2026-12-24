@@ -238,6 +238,12 @@ namespace hgraph_test
                          In<"offset", TS<Int>> offset, Out<TS<Int>> out)
         { out.set(lhs.value() + rhs.value() + offset.value()); }
     };
+    /** Fixed-list children start with the worker's graph, before any cycle. */
+    struct PreparedFailingStart
+    {
+        static void start() { throw std::runtime_error("cannot open feed file /data/x.csv"); }
+        static void eval(In<"ts", TS<Int>> ts, Out<TS<Int>> out) { out.set(ts.value()); }
+    };
     struct PreparedKeyOnly
     {
         static void eval(In<"key", TS<Str>> key, Out<TS<Str>> out)
@@ -248,6 +254,7 @@ namespace hgraph_test
         static Port<PreparedRow> compose(Wiring &, Port<PreparedRow> value) { return value; }
     };
     inline constexpr const char *prepared_add_name = "prepared: add \"quoted\"";
+    inline constexpr const char *prepared_failing_start_name = "prepared: failing start";
     inline constexpr const char *prepared_keys_name = "prepared: keys";
     inline constexpr const char *prepared_bundle_name = "prepared: bundle";
 

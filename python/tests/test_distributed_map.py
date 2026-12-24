@@ -97,6 +97,16 @@ def fail_stop():
     raise ValueError("distributed stop failure")
 
 
+@hg.compute_node
+def start_failure(ts: TS[int]) -> TS[int]:
+    return ts.value
+
+
+@start_failure.start
+def fail_start():
+    raise RuntimeError("cannot open feed file /data/x.csv")
+
+
 def run(child, events, workers=2, in_process=False):
     @hg.graph
     def graph(ts: TSD[str, TS[int]]) -> TSD[str, TS[int]]:
@@ -254,3 +264,13 @@ def test_a_generic_child_takes_a_renamed_result(boxed, in_process):
         return hg.dmap_(echo_any, ts, __workers__=2, in_process=in_process)
 
     assert hg.eval_node(app, events) == events
+
+
+@pytest.mark.parametrize("in_process", [True, False])
+def test_start_errors_of_fixed_list_children_reach_the_caller(in_process):
+    # Fixed-size list children start with the worker's graph, before any cycle.
+    @hg.graph
+    def graph(ts: hg.TSL[TS[int], hg.Size[2]]) -> hg.TSL[TS[int], hg.Size[2]]:
+        return hg.dmap_(start_failure, ts, __workers__=1, in_process=in_process)
+    with pytest.raises(RuntimeError, match="cannot open feed file /data/x.csv"):
+        hg.eval_node(graph, [(1, 2)])

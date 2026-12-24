@@ -45,6 +45,32 @@ namespace hgraph
             return schema != nullptr && !schema->name().empty() ? std::string{schema->name()} : std::string{"?"};
         }
 
+        /** One input under ``print_all_values``: what ticked, or what it holds. */
+        [[nodiscard]] std::string held_or_ticked(const TSInputView &input)
+        {
+            if (!input.valid()) { return "<UnSet>"; }
+            return (input.modified() ? input.delta_value() : input.value()).to_string();
+        }
+
+        /** Every input of a node by name. The input bundle is packaging, not an
+            input: its own delta omits the fields that did not tick. A Python
+            node packs its inputs once more, in one ``args`` bundle. */
+        [[nodiscard]] std::string all_input_values(const TSInputView &input, bool packed = false)
+        {
+            if (input.schema() == nullptr || input.schema()->kind != TSTypeKind::TSB) { return held_or_ticked(input); }
+            std::string result{"{"};
+            auto        bundle = input.as_bundle();
+            for (const auto &[name, child] : bundle.items())
+            {
+                if (result.size() > 1) { result += ", "; }
+                result += '\'';
+                result += name;
+                result += "': ";
+                result += !packed && name == "args" ? all_input_values(child, true) : held_or_ticked(child);
+            }
+            return result + '}';
+        }
+
         [[nodiscard]] std::string input_value(const NodeView &node, bool &modified, bool print_all_values)
         {
             try
@@ -52,7 +78,8 @@ namespace hgraph
                 auto input = node.input(node.graph().evaluation_time());
                 if (!input.bound() || !input.valid()) { return "<UnSet>"; }
                 modified = input.modified();
-                if (!modified && !print_all_values) { return {}; }
+                if (print_all_values) { return all_input_values(input); }
+                if (!modified) { return {}; }
                 return input.delta_value().to_string();
             }
             catch (const std::exception &error)

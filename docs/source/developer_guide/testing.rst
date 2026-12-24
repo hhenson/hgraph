@@ -214,7 +214,9 @@ The Python ``GraphConfiguration(trace=...)``, ``run_graph(__trace__=...)``, and
 ``eval_node(__trace__=...)`` forms construct this same C++ observer. ``True``
 uses defaults; a dictionary accepts ``filter``, ``start``, ``eval``, ``stop``,
 ``node``, and ``graph``. ``hgraph.test.EvaluationTrace`` is the bound native
-class, including ``set_print_all_values`` and ``set_use_logger``.
+class, including ``set_print_all_values`` and ``set_use_logger``. With
+``set_print_all_values(True)`` each input that ticked shows its delta, each
+other valid one its value, and an invalid one ``<UnSet>``.
 
 Evaluation profiling
 --------------------

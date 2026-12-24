@@ -1818,6 +1818,16 @@ namespace hgraph
             return ops != nullptr && ops->captures_while_invalid;
         }
 
+        /** What a structural capture carries besides the published changes. */
+        enum class DeltaCapture : std::uint8_t
+        {
+            Changes,         ///< Nothing more: ``capture_delta``.
+            WindowFeedback,  ///< Windows as a feedback delivers them.
+            Members,         ///< Dictionary members added or removed without a value.
+        };
+
+        [[nodiscard]] Value capture_child_with_members(const TSInputView &child);
+
         [[nodiscard]] Value window_feedback_change(Value change)
         {
             if (!change.has_value()) { return change; }
@@ -1871,7 +1881,7 @@ namespace hgraph
          * std::function: this runs once per key per cycle, and the per-tick
          * path does not allocate (CLAUDE.md, single-threaded evaluation).
          */
-        template <bool ReplicateWindows = false>
+        template <DeltaCapture Mode = DeltaCapture::Changes>
         Value capture_delta_tsd_where(const TSInputView &in, DeltaKeySelector selects,
                                       const void *context)
         {
@@ -1892,8 +1902,9 @@ namespace hgraph
             // child. Removing that key still changes membership, even when
             // there is no longer a published child for the value-removal view.
             const auto data = dict.data_view();
-            const auto membership_removals = in.schema()->element_ts()->kind == TSTypeKind::TSL
-                                                 ? dict.removed_keys() : Range<ValueView>{};
+            const auto membership_removals =
+                Mode == DeltaCapture::Members || in.schema()->element_ts()->kind == TSTypeKind::TSL
+                    ? dict.removed_keys() : Range<ValueView>{};
             for (const auto &key : membership_removals)
             {
                 if (selects != nullptr && !selects(context, key)) { continue; }
@@ -1928,8 +1939,10 @@ namespace hgraph
                 {
                     throw std::logic_error("capture_delta_tsd resolved the wrong child TS schema");
                 }
-                const bool window_change = ReplicateWindows && child.schema()->contains_window();
-                const Value change = window_change ? capture_window_feedback_delta(child) : capture_mapped_delta(child, false);
+                const bool window_change = Mode == DeltaCapture::WindowFeedback && child.schema()->contains_window();
+                const Value change = window_change ? capture_window_feedback_delta(child)
+                                     : Mode == DeltaCapture::Members ? capture_child_with_members(child)
+                                                                     : capture_mapped_delta(child, false);
                 if (window_change && !change.has_value())
                 {
                     omitted_window_change = true;
@@ -1939,9 +1952,19 @@ namespace hgraph
                                            change.view(), in.schema()->element_ts());
             }
 
+            if constexpr (Mode == DeltaCapture::Members)
+            {
+                for (const auto &[key, child] : dict.added_items())
+                {
+                    if (child.valid() || (selects != nullptr && !selects(context, key))) { continue; }
+                    // A member captured above, such as an edited vacant list, says more.
+                    static_cast<void>(modified.insert_item_unset(key));
+                }
+            }
+
             // A dictionary modified solely by departures has no feedback
             // delivery. An explicit empty dictionary delta keeps its meaning.
-            if constexpr (ReplicateWindows)
+            if constexpr (Mode == DeltaCapture::WindowFeedback)
             {
                 if (omitted_window_change && modified.size() == 0 && removed.size() == 0) { return {}; }
             }
@@ -1960,7 +1983,14 @@ namespace hgraph
             return capture_delta_tsd_where(in, nullptr, nullptr);
         }
 
-        template <bool ReplicateWindows>
+        template <DeltaCapture Mode>
+        [[nodiscard]] Value capture_child_delta(const TSInputView &child)
+        {
+            if constexpr (Mode == DeltaCapture::Members) { return capture_child_with_members(child); }
+            else { return capture_delta(child); }
+        }
+
+        template <DeltaCapture Mode>
         Value capture_list_delta(const TSInputView &in)
         {
             const auto canonical = canonical_delta_binding(in, "capture_delta");
@@ -1983,8 +2013,8 @@ namespace hgraph
                 // A forwarded dictionary can lose its reference and still owe a child delta.
                 // An explicit clear of the list position is already in the removed set.
                 if (!child.valid() && (removed.contains(&key) || !child_delta_worth_capturing(child))) return;
-                const bool window_change = ReplicateWindows && child.schema()->contains_window();
-                const Value captured = window_change ? capture_window_feedback_delta(child) : capture_delta(child);
+                const bool window_change = Mode == DeltaCapture::WindowFeedback && child.schema()->contains_window();
+                const Value captured = window_change ? capture_window_feedback_delta(child) : capture_child_delta<Mode>(child);
                 if (window_change && !captured.has_value())
                 {
                     omitted_window_change = true;
@@ -2009,9 +2039,9 @@ namespace hgraph
             return bundle.build();
         }
 
-        Value capture_delta_tsl(const TSInputView &in) { return capture_list_delta<false>(in); }
+        Value capture_delta_tsl(const TSInputView &in) { return capture_list_delta<DeltaCapture::Changes>(in); }
 
-        template <bool ReplicateWindows>
+        template <DeltaCapture Mode>
         Value capture_bundle_delta(const TSInputView &in)
         {
             const auto &schema = require_schema(in.schema(), "capture_delta");
@@ -2029,8 +2059,8 @@ namespace hgraph
                 field_bindings.push_back(builder.field_binding(index));
                 auto child = bundle.at(index);
                 if ((!child.modified() && !has_list_edit(child)) || !child_delta_worth_capturing(child)) { continue; }
-                const bool window_change = ReplicateWindows && child.schema()->contains_window();
-                Value change = window_change ? capture_window_feedback_delta(child) : capture_delta(child);
+                const bool window_change = Mode == DeltaCapture::WindowFeedback && child.schema()->contains_window();
+                Value change = window_change ? capture_window_feedback_delta(child) : capture_child_delta<Mode>(child);
                 if (window_change && !change.has_value())
                 {
                     omitted_window_change = true;
@@ -2063,16 +2093,27 @@ namespace hgraph
             return builder.build();
         }
 
-        Value capture_delta_tsb(const TSInputView &in) { return capture_bundle_delta<false>(in); }
+        Value capture_delta_tsb(const TSInputView &in) { return capture_bundle_delta<DeltaCapture::Changes>(in); }
+
+        Value capture_child_with_members(const TSInputView &child)
+        {
+            switch (child.schema()->kind)
+            {
+                case TSTypeKind::TSD: return capture_delta_tsd_where<DeltaCapture::Members>(child, nullptr, nullptr);
+                case TSTypeKind::TSL: return capture_list_delta<DeltaCapture::Members>(child);
+                case TSTypeKind::TSB: return capture_bundle_delta<DeltaCapture::Members>(child);
+                default: return capture_delta(child);
+            }
+        }
 
         Value capture_window_feedback_delta(const TSInputView &input)
         {
             switch (input.schema()->kind)
             {
                 case TSTypeKind::TSW: return window_feedback_change(capture_delta_tsw(input));
-                case TSTypeKind::TSD: return capture_delta_tsd_where<true>(input, nullptr, nullptr);
-                case TSTypeKind::TSL: return capture_list_delta<true>(input);
-                case TSTypeKind::TSB: return capture_bundle_delta<true>(input);
+                case TSTypeKind::TSD: return capture_delta_tsd_where<DeltaCapture::WindowFeedback>(input, nullptr, nullptr);
+                case TSTypeKind::TSL: return capture_list_delta<DeltaCapture::WindowFeedback>(input);
+                case TSTypeKind::TSB: return capture_bundle_delta<DeltaCapture::WindowFeedback>(input);
                 default: return capture_delta(input);
             }
         }
@@ -2335,7 +2376,8 @@ namespace hgraph
             // USER authored as REMOVE, asserting the target holds them. Present
             // only on an AUTHORED delta (``authored_delta_schema``); apply
             // accepts either shape.
-            if (bundle.size() == tsd_authored_delta_fields)
+            const bool authored = bundle.size() == tsd_authored_delta_fields;
+            if (authored)
             {
                 assert(delta_field_is(delta, tsd_delta_removed_strict, "removed_strict"));
                 const auto removed_strict = bundle.at(tsd_delta_removed_strict).as_indexed_view();
@@ -2354,10 +2396,13 @@ namespace hgraph
             for (const auto &[key, child_delta] : modified)
             {
                 TSOutputView child{out.output(), mutation.at(key), out.evaluation_time()};
-                // A present null entry withdraws the payload while retaining
-                // the member. An omitted entry leaves the child unchanged.
-                if (!child_delta.has_value()) { invalidate_target(child); }
-                else { ApplyChild(child, child_delta); }
+                // An observed null entry withdraws the payload while retaining
+                // the member. An authored one names a member with nothing
+                // ticked under it, ``{"a": {"b": None}}``: it is added when
+                // absent and otherwise left alone (hgraph#2336). An omitted
+                // entry leaves the child unchanged.
+                if (child_delta.has_value()) { ApplyChild(child, child_delta); }
+                else if (!authored) { invalidate_target(child); }
             }
             // Existing child updates notify the parent themselves. An empty
             // patch validates only the parent, without creating child ticks.
@@ -2453,6 +2498,12 @@ namespace hgraph
         if (data.valid()) return data.ops().capture_delta_impl(in);
         static_cast<void>(require_schema(in.schema(), "capture_delta"));
         throw std::logic_error("capture_delta requires a canonical input type record");
+    }
+
+    Value capture_delta_with_members(const TSInputView &in)
+    {
+        static_cast<void>(require_schema(in.schema(), "capture_delta_with_members"));
+        return ts_data_detail::capture_child_with_members(in);
     }
 
     namespace

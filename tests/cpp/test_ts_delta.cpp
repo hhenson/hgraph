@@ -1669,6 +1669,72 @@ TEST_CASE("ts_delta: nested empty patches publish only effective children", "[em
   verify(schema_descriptor<TSL<Child>>::ts_meta(), dynamic_list_delta<Child>({{0, empty}}, {}, 1));
 }
 
+TEST_CASE("ts_delta: an authored member with no update is added once and then left alone") {
+  // hgraph#2336: {"a": {"b": None}} names "a" and ticks nothing under it.
+  using Child = TSD<Int, TS<Int>>;
+  using Dict = TSD<Int, Child>;
+  const auto *schema = schema_descriptor<Dict>::ts_meta();
+  const Value authored = [&] {
+    BundleBuilder delta{value_type_for_active_realization(schema->authored_delta_schema)};
+    const auto *map = schema->authored_delta_schema->fields[1].type;
+    const auto keys = value_type_for_active_realization(map->key_type);
+    SetBuilder removed{keys};
+    SetBuilder strict{keys};
+    MapBuilder modified{keys, value_type_for_active_realization(map->element_type)};
+    const Int key{7};
+    modified.set_item_unset(&key);
+    delta.set("removed", removed.build());
+    delta.set("modified", modified.build());
+    delta.set("removed_strict", strict.build());
+    return delta.build();
+  }();
+
+  TSOutput output{*schema};
+  TSInput input{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
+  input.view(nullptr, MIN_ST).bind_output(output.view(MIN_ST));
+  const Value key{Int{7}};
+  // Absent, held without a value, or held with one.
+  const auto member = [&](TSOutput &owner, DateTime at) -> std::string {
+    const auto view = owner.view(at);
+    const auto dict = view.as_dict();
+    if (!dict.contains(key.view())) { return "absent"; }
+    return dict.at(key.view()).valid() ? "valid" : "unset";
+  };
+
+  apply_delta(output.view(MIN_ST), authored.view());
+  CHECK(output.view(MIN_ST).modified());
+  CHECK(member(output, MIN_ST) == "unset");
+
+  // An observed capture omits the member; the replay capture carries it.
+  const auto observed = [&](DateTime at) { return input.view(nullptr, at); };
+  CHECK((capture_delta(observed(MIN_ST)).view() == dict_delta<Int, Child>({}).view()));
+  const Value replayed = capture_delta_with_members(observed(MIN_ST));
+  TSOutput copy{*schema};
+  apply_delta(copy.view(MIN_ST), replayed.view());
+  CHECK(member(copy, MIN_ST) == "unset");
+
+  // So does the removal of a member that never had a value.
+  TSOutput brief{*schema};
+  TSInput brief_input{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
+  brief_input.view(nullptr, MIN_ST).bind_output(brief.view(MIN_ST));
+  apply_delta(brief.view(MIN_ST), authored.view());
+  const auto next = MIN_ST + MIN_TD;
+  apply_delta(brief.view(next), dict_delta<Int, Child>({}, {7}).view());
+  apply_delta(copy.view(next), capture_delta_with_members(brief_input.view(nullptr, next)).view());
+  CHECK(member(copy, next) == "absent");
+
+  // On a live member it neither ticks nor withdraws what is there.
+  auto at = MIN_ST + MIN_TD;
+  apply_delta(output.view(at), authored.view());
+  CHECK_FALSE(output.view(at).modified());
+  at += MIN_TD;
+  apply_delta(output.view(at), dict_delta<Int, Child>({{7, dict_delta<Int, TS<Int>>({{1, 5}})}}).view());
+  at += MIN_TD;
+  apply_delta(output.view(at), authored.view());
+  CHECK_FALSE(output.view(at).modified());
+  CHECK(member(output, at) == "valid");
+}
+
 TEST_CASE("capturing list-valued dictionary membership distinguishes vacant, removed and reinserted keys") {
   using Child = TSL<TS<Int>>;
   const auto *schema = schema_descriptor<TSD<Int, Child>>::ts_meta();

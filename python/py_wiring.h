@@ -562,7 +562,7 @@ namespace hgraph::python_bridge
             const bool  has_initial = !initial.is_none();
             if (has_initial)
             {
-                initial_delta = py_to_delta(initial, schema);
+                initial_delta = initial_delta_from_python(*schema, initial);
                 stdlib::feedback_detail::validate_initial_delta(*schema, initial_delta);
             }
             NodeBuilder builder = make_feedback_source_node(*schema, has_initial);

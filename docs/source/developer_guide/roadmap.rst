@@ -648,7 +648,11 @@ The following are intentional unless separately re-opened:
   (ruling 2026-07-28) — the per-key analogue of the top-level no-tick,
   applied consistently across keyed structures (TSD keys, TSL indices,
   TSB fields) and to Python node RESULTS, matching upstream exactly (its
-  TSD setter skips ``None`` values; hhenson/hgraph#363 analysis).
+  TSD setter skips ``None`` values; hhenson/hgraph#363 analysis). The
+  ``None`` belongs to the key that holds it: ``{"a": {"b": None}}`` adds an
+  absent ``"a"`` without ticking it, from a node, an ``eval_node`` input, a push
+  source or a feedback default alike, and is silent when ``"a"`` is live
+  (issue #2336). An authored delta says so with an unset ``modified`` entry.
   Removals are the explicit sentinels, honouring upstream semantics
   exactly: ``REMOVE`` raises when the key is absent at delta application,
   ``REMOVE_IF_EXISTS`` does not; the canonical TSD delta carries strict

@@ -47,6 +47,14 @@ namespace hgraph
      */
     [[nodiscard]] HGRAPH_EXPORT Value capture_delta(const TSInputView &in);
 
+    /** ``capture_delta`` plus the dictionary membership that has no value to
+        show, at any depth: a member added without one is an unset ``modified``
+        entry, and one removed before it had one is in ``removed``. For replaying
+        what an author wrote; a recording of what was observed omits both, as
+        ``delta_value`` does. Applied to an output that lacks the member, the
+        unset entry adds it and ticks no child. */
+    [[nodiscard]] HGRAPH_EXPORT Value capture_delta_with_members(const TSInputView &in);
+
     /** Forward this cycle's live changes between matching time-series endpoints.
         An explicitly withdrawn child is distinguishable from an omitted sparse
         edit while the source endpoint is available. A root that lost its value
