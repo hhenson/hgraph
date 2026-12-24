@@ -22,6 +22,10 @@ namespace hgraph
     class NodeBuilder;
     class TSOutputHandle;
     struct GraphCheckpointImage;
+    namespace manifest
+    {
+        class CanonicalWriter;
+    }
 
     /** A live runtime child identified by its owner's stable slot and key.
      * Images own their values and never retain runtime graph addresses.
@@ -178,6 +182,16 @@ namespace hgraph
         std::string (*signature_impl)(const NodeBuilder &){&node_checkpoint_detail::signature_none};
         std::string (*id_impl)(const NodeBuilder &){&node_checkpoint_detail::signature_none};
     };
+
+    /** Sign the whole scalar configuration of a node, for its checkpoint
+     * identity. Writes nothing for a node without one.
+     *
+     * What cannot be signed cannot be held to a contract, so the node cannot
+     * be recovered. That is a REFUSAL (``std::invalid_argument``) with the node
+     * named: a component scope reports it, a worker graph records it and still
+     * wires (RFC 0039). Every other failure leaves as it is.
+     */
+    HGRAPH_EXPORT void sign_scalar_configuration(manifest::CanonicalWriter &writer, const NodeBuilder &builder);
 
     [[nodiscard]] inline bool captures_output(const NodeView &node, const NodeCheckpointOps &ops)
     {

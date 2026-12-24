@@ -10,7 +10,6 @@
 #include <hgraph/lib/std/operators/comparison.h>    // min_ / max_ (zero_ op mapping)
 #include <hgraph/lib/std/operators/conversion.h>    // const_ / zero_ / default_
 #include <hgraph/runtime/node_scheduler.h>          // SingleShotScheduler
-#include <hgraph/runtime/checkpoint_scalars.h>
 #include <hgraph/runtime/node_checkpoint.h>
 #include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/types/metadata/type_realization.h>

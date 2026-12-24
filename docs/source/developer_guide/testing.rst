@@ -86,7 +86,9 @@ Python integration tier
 Python cases that run real-time graphs in a subprocess under a deadline, or
 against real threads, files and sockets, carry ``@pytest.mark.integration``. In
 ``python/tests`` these are the push-source hang cases of
-``test_push_source_queues.py`` and one or more cases of each of the ``delta``,
+``test_push_source_queues.py``, cases of ``test_spawn.py`` and
+``test_wiring_introspection_cache.py`` that start ``spawn_`` or ``dmap_`` worker
+processes, and one or more cases of each of the ``delta``,
 ``perspective``, ``sql`` and ``tornado`` adaptor suites. Cases that join operators
 of different families carry the mark too: one in ``test_upstream_surface_parity.py``
 of the ``data_frame`` adaptor, and in the persistence extension the replay and

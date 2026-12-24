@@ -1,5 +1,6 @@
 import inspect
 import os
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -200,8 +201,6 @@ def _map_over_dict(func):
 
 @pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
 def test_a_run_does_not_take_the_output_probe_of_an_earlier_run(in_session):
-    from contextlib import nullcontext
-
     from hgraph.notebook import session
 
     scaled, choice = _graph_that_reads_a_wiring_choice()
@@ -214,8 +213,6 @@ def test_a_run_does_not_take_the_output_probe_of_an_earlier_run(in_session):
 
 @pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
 def test_a_lowered_graph_does_not_take_the_probe_of_an_earlier_one(in_session):
-    from contextlib import nullcontext
-
     import pyarrow as pa
     from hgraph.notebook import session
 
@@ -295,8 +292,6 @@ def _distribute_a_graph(file):
     pytest.param(_distribute_a_graph, id="dmap", marks=pytest.mark.integration),
 ])
 def test_the_native_root_of_a_graph_is_its_top_level_wiring(tmp_path, run, in_session):
-    from contextlib import nullcontext
-
     from hgraph.notebook import session
 
     file = tmp_path / "roots"
@@ -412,20 +407,34 @@ def _chain_of_maps(use_list, depth=8):
 _NESTED_MAPS = {use_list: _chain_of_maps(use_list) for use_list in (True, False)}
 
 
+@contextmanager
+def _only_the_wiring_a_worker_sees(hide_caller):
+    """A worker process has nothing of its caller on the stack. Hide it here."""
+    stack = wiring_core._wiring_stack
+    around = stack[:-1] if hide_caller else []
+    del stack[:len(around)]
+    try:
+        yield
+    finally:
+        stack[:0] = around
+
+
 @hg.graph
 def _worker_of_nested_maps(
-        value: hg.TS[int], file: str, depth: int, use_list: bool) -> hg.TS[int]:
+        value: hg.TS[int], file: str, depth: int, use_list: bool,
+        hide_caller: bool) -> hg.TS[int]:
     global _compositions_file
     _compositions_file = f"{file}.{os.getpid()}"
-    return _NESTED_MAPS[use_list][depth](value)
+    with _only_the_wiring_a_worker_sees(hide_caller):
+        return _NESTED_MAPS[use_list][depth](value)
 
 
-@pytest.mark.integration
+@pytest.mark.parametrize("in_process", [
+    True, pytest.param(False, marks=pytest.mark.integration)], ids=["in_process", "worker"])
 @pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
 @pytest.mark.parametrize("use_list", [True, False], ids=["list", "dict"])
 def test_nested_maps_in_a_dmap_worker_compose_in_proportion_to_their_depth(
-        tmp_path, use_list, in_session):
-    from contextlib import nullcontext
+        tmp_path, use_list, in_session, in_process):
 
     from hgraph.notebook import session
 
@@ -436,13 +445,14 @@ def test_nested_maps_in_a_dmap_worker_compose_in_proportion_to_their_depth(
         @hg.graph
         def app(values: hg.TSD[str, hg.TS[int]]) -> hg.TSD[str, hg.TS[int]]:
             return hg.dmap_(_worker_of_nested_maps, values, file=str(file),
-                            depth=depth, use_list=use_list, __workers__=1)
+                            depth=depth, use_list=use_list, hide_caller=in_process,
+                            in_process=in_process, __workers__=1)
 
         with session() if in_session else nullcontext():
             assert hg.eval_node(app, [{"a": 1}]) == [{"a": 2}]
-        # Both the caller and the worker compose the graph.
+        # The caller composes the graph, and so does a worker process.
         written = sorted(tmp_path.glob(f"{depth}.*"))
-        assert len(written) == 2
+        assert len(written) == (1 if in_process else 2)
         counts[depth] = [len(path.read_text().splitlines()) for path in written]
 
     assert all(max(composed) <= depth + 1 for depth, composed in counts.items()), counts

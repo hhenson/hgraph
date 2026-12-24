@@ -1,5 +1,4 @@
 #include "../runtime/checkpoint_signature.h"
-#include <hgraph/runtime/checkpoint_scalars.h>
 #include "detail/active_usage.h"
 #include "detail/field_pairing.h"
 #include "wiring_scalar_comparison.h"
@@ -2225,22 +2224,6 @@ void Wiring::assign_checkpoint_identity(NodeBuilder &builder, std::span<const Wi
     builder.checkpoint_identity({.component = impl_->checkpoint_component, .id = std::move(id),
         .refusal = error.what()});
   }
-}
-
-void sign_scalar_configuration(manifest::CanonicalWriter &writer, const NodeBuilder &builder) {
-  if (!builder.scalars().has_value()) { return; }
-  // The signer reports a value it has no canonical form for as a
-  // runtime_error, and the value layer reports a scalar stored another way
-  // than its flags say (a Python Enum is flagged Enum and is not an Int) as a
-  // type mismatch. Left as they were, a worker graph that nobody will ever
-  // capture stopped wiring.
-  annotate_on_exception<std::exception>(
-      [&] { manifest::encode_manifest_scalar(writer, builder.scalars().view()); },
-      [&](const std::exception &error) {
-        throw std::invalid_argument("component checkpoint: the scalar configuration of node '" +
-            std::string{builder.type().schema()->name()} +
-            "' cannot be signed, so the node cannot be recovered: " + error.what());
-      });
 }
 
 NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std::span<const WiringInputRef> inputs) {

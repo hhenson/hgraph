@@ -3,6 +3,9 @@
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/runtime/component_checkpoint.h>
+#include <hgraph/manifest/canonical.h>
+#include <hgraph/manifest/schema_descriptor.h>
+#include <hgraph/runtime/node_checkpoint.h>
 #include <catch2/catch_test_macros.hpp>
 
 namespace {
@@ -37,6 +40,11 @@ template<Int B> struct SettingsBody {
         if constexpr (B >= 0) { settings.set("b", Value{B}); }
         return wire<Read>(w, ts, wire<stdlib::const_, TS<Settings>>(w, settings.build()));
     }
+};
+// A scalar the canonical manifest has no encoding for.
+struct Unsignable {
+    int value{0};
+    bool operator==(const Unsignable &) const = default;
 };
 template<Int B> struct SettingsComponent {
     static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> ts) {
@@ -82,4 +90,36 @@ TEST_CASE("component constant with an unset field restores and validates which f
     // An unset field is not a zero one.
     REQUIRE_THROWS(eval_node_with_options<SettingsComponent<0>>({.start_time = cut + MIN_TD, .end_time = cut + MIN_TD * 2}, values<Int>(3)));
     CHECK(commits == 2);
+}
+
+TEST_CASE("sign_scalar_configuration writes what the manifest does and refuses what it cannot", "[checkpoint][constant]") {
+    stdlib::register_standard_operators();
+    Wiring w;
+    wire<stdlib::null_sink>(w, wire<stdlib::const_>(w, Int{3}));
+    const auto graph = std::move(w).finish();
+    REQUIRE(graph.nodes().size() == 2);
+    auto builder = graph.nodes()[0];
+    REQUIRE(builder.scalars().has_value());
+
+    // The bytes are part of every saved checkpoint identity.
+    manifest::CanonicalWriter expected, written;
+    manifest::encode_manifest_scalar(expected, builder.scalars().view());
+    sign_scalar_configuration(written, builder);
+    CHECK_FALSE(written.bytes().empty());
+    CHECK(written.bytes() == expected.bytes());
+
+    manifest::CanonicalWriter nothing;
+    builder.scalars(Value{});
+    sign_scalar_configuration(nothing, builder);
+    CHECK(nothing.bytes().empty());
+
+    static_cast<void>(TypeRegistry::instance().register_scalar<Unsignable>("tests.constant_checkpoint.Unsignable"));
+    builder.scalars(Value{Unsignable{1}});
+    manifest::CanonicalWriter refused;
+    std::string message;
+    try { sign_scalar_configuration(refused, builder); }
+    catch (const std::invalid_argument &error) { message = error.what(); }
+    CHECK(message.find("node '" + std::string{builder.type().schema()->name()} + "'") != std::string::npos);
+    CHECK(message.find("cannot be recovered") != std::string::npos);
+    CHECK(message.find("cannot be recovered") == message.rfind("cannot be recovered"));
 }

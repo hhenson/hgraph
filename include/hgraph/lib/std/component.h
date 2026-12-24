@@ -2,9 +2,9 @@
 #define HGRAPH_LIB_STD_COMPONENT_H
 
 #include <hgraph/lib/std/operators/io.h>
-#include <hgraph/runtime/checkpoint_scalars.h>
 #include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/runtime/nested_bindings.h>
+#include <hgraph/runtime/node_checkpoint.h>
 #include <hgraph/manifest/schema_descriptor.h>
 #include <hgraph/util/scope.h>
 #include <hgraph/types/time_series/ts_delta.h>

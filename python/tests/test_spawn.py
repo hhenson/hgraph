@@ -623,6 +623,7 @@ def data_environment_stage(value: hg.TS[int], path: str) -> None:
     assert DataEnvironment.current() is None
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("stage, expected", [
     (enum_constant_stage, str(Colour.BLUE)),
     (table_schema_stage, "__date_time__,__as_of__,value"),

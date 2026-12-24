@@ -16,7 +16,6 @@
 #include <hgraph/lib/std/value_util.h>  // ResolvedBindings (start-resolved)
 #include <hgraph/types/primitive_types.h>
 #include <hgraph/types/static_node.h>
-#include <hgraph/runtime/checkpoint_scalars.h>
 #include <hgraph/runtime/service_node.h>
 #include <hgraph/runtime/node_checkpoint.h>
 #include <hgraph/manifest/schema_descriptor.h>

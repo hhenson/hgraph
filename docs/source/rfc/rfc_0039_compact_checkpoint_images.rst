@@ -418,9 +418,11 @@ and the two places that need it read it:
   which is where a component learns everything else.
 
 A scalar configuration with no canonical form, such as one that holds a Python
-type or enum, is such a refusal. Every node signs its configuration through
-``sign_scalar_configuration``, which says so; a node that signs a value itself
-must not let another error out, because that would stop the worker from wiring.
+type or enum, is such a refusal. A node that signs its whole scalar
+configuration does so through ``sign_scalar_configuration``
+(``runtime/node_checkpoint.h``), which says so. A node that signs its values
+itself, as a Python node does for each argument, must not let another error out
+for one it cannot sign, because that would stop the worker from wiring.
 
 Protocol
 ~~~~~~~~
