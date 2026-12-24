@@ -389,7 +389,8 @@ cycle, as feedback is (:doc:`mesh`, "pause / resume"). Recorded for now, it woul
 take the place of the child's later wake and be discarded with the parent's
 completed pass, and an alarm set for a later cycle would never fire
 (hgraph#2432). A node that is still ahead of the pause keeps its notification
-for now, because the resumed pass reaches it. That does not change the child's
+for now, because the resumed pass reaches it. A child paused at its first node
+has gone by none (hgraph#2613). That does not change the child's
 next wake, which holds later times only.
 
 Rejected explicitly at compilation, with a clear error:

@@ -128,10 +128,15 @@ The protocol is a single boolean threaded through the eval API plus one cursor:
   ``evaluation_cursor`` (the node_id), now the loop counter itself rather than a
   local. When a node returns ``false`` the cursor is already sitting on it, so the
   graph returns ``false`` immediately. The next ``evaluate`` at the same time sees
-  a non-zero cursor, **skips the per-cycle setup** (``next_scheduled_time`` reset,
+  the cursor on a node, **skips the per-cycle setup** (``next_scheduled_time`` reset,
   push-source pass) and resumes the node loop at the cursor — re-running the paused
-  node and continuing. A completed cycle resets the cursor to ``0``. No extra state
+  node and continuing. A completed cycle leaves the cursor **past the last
+  node**, as does a failed pass that has been retired, so a graph paused at its first
+  node (cursor ``0``) is not taken for a completed one (hgraph#2613). No extra state
   variable is introduced.
+  Lifecycle observers see one graph evaluation: ``on_before_graph_evaluation`` when the
+  pass begins and ``on_after_graph_evaluation`` when it completes or fails, neither at
+  a pause nor at a resume.
 - **Nested handlers propagate** (``single_nested_graph``, ``switch_``, ``map_``,
   ``reduce_``): each forwards a child's ``false`` upward, recording what it was
   evaluating so a resume re-drives the same child. ``single_nested`` / ``switch_``
