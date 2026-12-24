@@ -1697,7 +1697,7 @@ are fixed when the graph is built.
    Divisor.
 
 ``divide_by_zero`` : scalar; ``DivideByZero``
-   Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick. Optional in overloads that show ``= ...``.
+   Behaviour for a zero divisor: raise (the default) or suppress the tick. No other policy has a value for both results: with one, integers raise and floating-point values suppress the tick.
 
 Returns
 ~~~~~~~
@@ -1715,10 +1715,14 @@ Accepted native overloads
 
 .. code-block:: text
 
-   divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[int], 2]
-   divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
-   divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
-   divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero = ...) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[int]) -> TSL[TS[int], 2]
+   divmod_(lhs: TS[float], rhs: TS[float]) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[float]) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[float], rhs: TS[int]) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[int], divide_by_zero: DivideByZero) -> TSL[TS[int], 2]
+   divmod_(lhs: TS[float], rhs: TS[float], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[int], rhs: TS[float], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]
+   divmod_(lhs: TS[float], rhs: TS[int], divide_by_zero: DivideByZero) -> TSL[TS[float], 2]
 
 .. _python-operator-downcast_:
 

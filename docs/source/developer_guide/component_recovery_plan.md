@@ -156,6 +156,21 @@ Two bundles can share a released name and all their fields, such as two
 specializations that do not use their argument. An image cannot tell them apart,
 so a restore accepts a schema with the same descriptor.
 
+An operator overload is part of this contract too: its nodes sign their number,
+order, names, input types and, without checkpoint operations of their own, their
+scalars. A change to a released overload keeps them, or its images are refused.
+Two that did so for 0.9.41 (hgraph#2634):
+
+- `divmod_` without a `divide_by_zero` policy is a node without a scalar. The
+  overload with a policy is a separate node, so the policy is signed when given.
+- `eq_` and `ne_` over two fixed lists of one declared type wire one comparison
+  per element pair and `all_`, also when an element was assembled from another
+  bundle type. That pair compares by field name in a node with the name and the
+  input types of `eq_tsb`. Its output in the image is kept until an input ticks,
+  so an unequal result that 0.9.41 gave for two such bundles lasts until then.
+  Lists that 0.9.41 could not compare by element, such as `TS[T]` beside
+  `TS[Optional[T]]`, compare whole in one node.
+
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.
 
