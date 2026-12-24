@@ -7917,11 +7917,13 @@ namespace declared_list
         static void eval(In<"ts", TS<Int>> ts, Out<S> out)
         {
             const auto set = [&](auto &&self, const TSOutputView &output) -> void {
-                for (std::size_t index = 0; index < output.schema()->field_count(); ++index)
+                const auto *shape = output.schema();
+                const auto  size = shape->kind == TSTypeKind::TSL ? shape->fixed_size() : shape->field_count();
+                for (std::size_t index = 0; index < size; ++index)
                 {
                     auto        field  = output.indexed_child_at(index);
                     const auto *schema = field.schema();
-                    if (schema->kind == TSTypeKind::TSB)
+                    if (schema->kind == TSTypeKind::TSB || schema->kind == TSTypeKind::TSL)
                     {
                         self(self, field);
                         continue;
@@ -7995,4 +7997,21 @@ TEST_CASE("std operators: eq_ finds two unrelated bundles in lists of signals un
     SECTION("another field type") { check_unrelated<Unnamed, OtherType>(); }
     SECTION("another bundle name") { check_unrelated<Named, OtherName>(); }
     SECTION("another field name in a nested bundle") { check_unrelated<Outer, OtherOuter>(); }
+    SECTION("another bundle name in an inner list") { check_unrelated<TSL<Named, 2>, TSL<OtherName, 2>>(); }
+    SECTION("another field name in an inner list") { check_unrelated<TSL<Unnamed, 2>, TSL<OtherField, 2>>(); }
+}
+
+TEST_CASE("std operators: eq_ compares bundles of two names as the unnamed bundle that their lists declare")
+{
+    using namespace declared_list;
+    stdlib::register_standard_operators();
+    // Neither binds as the other, but both are what the list declares (hgraph#2634).
+    using Equal    = ComparedLists<stdlib::eq_, Unnamed, Named, OtherName>;
+    using NotEqual = ComparedLists<stdlib::ne_, Unnamed, Named, OtherName>;
+    using InField =
+        ComparedLists<stdlib::eq_, Outer, UnNamedTSB<Field<"s", Named>>, UnNamedTSB<Field<"s", OtherName>>>;
+    const auto lhs = values<Int>(1, 2, none), rhs = values<Int>(1, none, 2);
+    CHECK_OUTPUT(eval_node<Equal>(lhs, rhs), values<Bool>(true, false, true));
+    CHECK_OUTPUT(eval_node<NotEqual>(lhs, rhs), values<Bool>(false, true, false));
+    CHECK_OUTPUT(eval_node<InField>(lhs, rhs), values<Bool>(true, false, true));
 }
