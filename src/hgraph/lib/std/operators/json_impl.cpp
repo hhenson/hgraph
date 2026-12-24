@@ -621,7 +621,8 @@ namespace hgraph::stdlib::json_tree
                     if (!simdjson_equal(lhs_child, *rhs_it)) { return false; }
                     ++rhs_it;
                 }
-                return true;
+                // size() saturates at 0xFFFFFF, so two long arrays can differ in length here.
+                return rhs_it == rhs_array.end();
             }
             case simdjson::dom::element_type::OBJECT:
                 return simdjson_objects_equal(simdjson::dom::object(lhs), simdjson::dom::object(rhs));

@@ -291,6 +291,14 @@ namespace
         return stdlib::json_tree::box(root_entries.build());
     }
 
+    [[nodiscard]] Value materialized_json(const Value &node)
+    {
+        const auto inner = stdlib::json_tree::unbox(node.view());
+        const auto *lazy = stdlib::json_tree::try_lazy(inner);
+        REQUIRE(lazy != nullptr);
+        return lazy->materialize();
+    }
+
     struct EagerJsonReferenceNode
     {
         static constexpr auto name = "eager_json_reference_node";
@@ -1263,6 +1271,37 @@ TEST_CASE("dynamic json operators: objects are equal whatever the order of their
     CHECK_FALSE(equal(R"({"a": 2})", R"({"a": 2, "a": 3})"));
     CHECK_FALSE(equal(R"({"a": 1, "a": 1})", R"({"b": 1, "a": 1})"));
     CHECK_FALSE(equal(R"({"b": 1, "a": 1})", R"({"a": 1, "a": 1})"));
+}
+
+TEST_CASE("dynamic json operators: arrays of different lengths differ in both orders (hgraph#2626)")
+{
+    stdlib::register_standard_operators();
+    const auto differ = [](const char *shorter, const char *longer) {
+        // The lazy documents, then the trees they materialise to, then one of each.
+        const auto a = stdlib::json_tree::JsonValue::decode(shorter);
+        const auto b = stdlib::json_tree::JsonValue::decode(longer);
+        INFO(shorter << " and " << longer);
+        const auto unequal = values<Bool>(false);
+        CHECK_OUTPUT(eval_node<JsonDynamicEqualityGraph>(values<Str>(Str{shorter}), values<Str>(Str{longer})), unequal);
+        CHECK_OUTPUT(eval_node<JsonDynamicEqualityGraph>(values<Str>(Str{longer}), values<Str>(Str{shorter})), unequal);
+        CHECK_OUTPUT(eval_node<JsonDynamicEqualityGraph>(values<Str>(Str{longer}), values<Str>(Str{longer})),
+                     values<Bool>(true));
+        const Value a_tree = materialized_json(a), b_tree = materialized_json(b);
+        CHECK_FALSE(stdlib::json_tree::equals(a_tree.view(), b_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(b_tree.view(), a_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(a.view(), b_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(b_tree.view(), a.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(b.view(), a_tree.view()));
+        CHECK_FALSE(stdlib::json_tree::equals(a_tree.view(), b.view()));
+        CHECK(stdlib::json_tree::equals(b.view(), b_tree.view()));
+    };
+    differ("[1]", "[1, 2]");
+    differ("[]", "[1]");
+    differ("[]", "[null]");
+    differ("[[1]]", "[[1, 2]]");
+    differ(R"({"a": [1]})", R"({"a": [1, 2]})");
+    differ(R"({"a": 1})", R"({"a": 1, "b": 2})");
+    differ("{}", R"({"a": 1})");
 }
 
 TEST_CASE("dynamic json operators: an unset part of a value is the null node (hgraph#2365)")

@@ -4121,6 +4121,32 @@ TEST_CASE("std operators: eq_ resolves its TS<Bool> output independently of the 
                  values<Bool>(true, false, true));
 }
 
+TEST_CASE("std operators: eq_ of sequences and records of different lengths is false in both orders",
+          "[hgraph#2626]")
+{
+    stdlib::register_standard_operators();
+    using Items = std::vector<Int>;
+    const auto shorter = [] { return values<Items>(Items{1}, Items{}, Items{}, Items{1, 2}); };
+    const auto longer  = [] { return values<Items>(Items{1, 2}, Items{1}, Items{}, Items{1, 2}); };
+    CHECK_OUTPUT(eval_node<stdlib::eq_>(shorter(), longer()), values<Bool>(false, false, true, true));
+    CHECK_OUTPUT(eval_node<stdlib::eq_>(longer(), shorter()), values<Bool>(false, false, true, true));
+    CHECK_OUTPUT(eval_node<stdlib::ne_>(shorter(), longer()), values<Bool>(true, true, false, false));
+    CHECK_OUTPUT(eval_node<stdlib::ne_>(longer(), shorter()), values<Bool>(true, true, false, false));
+
+    using One = UnNamedTSB<Field<"a", TS<Int>>>;
+    using Two = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+    const auto one = [] { return values<Value>(tsb_delta<One>(1)); };
+    const auto two = [] { return values<Value>(tsb_delta<Two>(1, 2)); };
+    CHECK_OUTPUT((eval_node<stdlib::eq_, One, Two>(one(), two())), values<Bool>(false));
+    CHECK_OUTPUT((eval_node<stdlib::eq_, Two, One>(two(), one())), values<Bool>(false));
+
+    // Fixed lists of two sizes have no eq_ at all.
+    const auto one_element  = [] { return values<Value>(list_delta<TS<Int>>({{0, 1}})); };
+    const auto two_elements = [] { return values<Value>(list_delta<TS<Int>>({{0, 1}, {1, 2}})); };
+    CHECK_THROWS((eval_node<stdlib::eq_, TSL<TS<Int>, 1>, TSL<TS<Int>, 2>>(one_element(), two_elements())));
+    CHECK_THROWS((eval_node<stdlib::eq_, TSL<TS<Int>, 2>, TSL<TS<Int>, 1>>(two_elements(), one_element())));
+}
+
 TEST_CASE("std operators: comparison operators support ordering and cmp_")
 {
     stdlib::register_standard_operators();
