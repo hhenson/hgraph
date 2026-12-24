@@ -208,6 +208,8 @@ namespace hgraph::python_bridge
         mutable std::optional<CompiledSubGraph>             retained_compilation;
         mutable WiringOptions                               retained_compilation_options{};
         mutable std::uint64_t                               retained_compilation_wiring{0};
+        /** Identity of the top-level wiring the compilation belongs to. */
+        mutable std::uint64_t                               retained_compilation_root{0};
         mutable std::string                                 retained_compilation_component;
     };
 

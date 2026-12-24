@@ -10,7 +10,7 @@ from hgraph import (
     SCALAR, CompoundScalar, Frame, GlobalState, MIN_ST, MIN_TD, TS, TSB,
     TSD, graph, set_as_of,
 )
-from hgraph.adaptors.delta import delta_tsd_publisher
+from hgraph.adaptors.delta import delta_adaptor_raw, delta_tsd_publisher
 from hgraph.adaptors.delta.delta_tsd_publisher import tsd_to_frame_batched
 from hgraph.test import eval_node
 
@@ -137,3 +137,43 @@ def test_tsd_batching_appends_to_one_list_across_ticks():
     # A new container on every tick copies every row held so far.
     assert state.table is held
     assert tick("third") == ("first", "second", "third")
+
+
+def test_a_batch_keeps_the_destination_of_its_first_row():
+    class Destination:
+        def __init__(self):
+            self.written = []
+
+        def write(self, mode, schema_mode, keys, partition, data):
+            self.written.extend(data["key"].to_pylist())
+
+    offered = []
+
+    def destination():
+        offered.append(Destination())
+        return offered[-1]
+
+    state = SimpleNamespace()
+    delta_tsd_publisher._batch_table_start(_state=state)
+
+    def tick(key):
+        table = SimpleNamespace(value=((MIN_ST, MIN_ST, False, key),), modified=True)
+        return delta_tsd_publisher._batch_table.fn(
+            table, SimpleNamespace(value=3, modified=False),
+            SimpleNamespace(modified=False), destination=destination, _state=state)
+
+    assert tick(1) is None
+    assert tick(2) is None
+    assert len(tick(3)) == 3  # published through the writer
+    assert tick(4) is None
+    assert tick(5) is None
+    delta_tsd_publisher._batch_table_stop(
+        table_name="history", schema_names=(), destination=destination, _state=state)
+
+    # One destination for each batch, and none asked for at stop.
+    assert [bound.written for bound in offered] == [[], [4, 5]]
+
+
+def test_a_destination_is_resolved_when_it_is_taken():
+    destination = delta_adaptor_raw._WaitingBatchDestination("efs://mnt/lake/", "history")
+    assert destination.table_path == "mnt/lake/history"

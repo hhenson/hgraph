@@ -16,8 +16,8 @@ from hgraph.adaptors.data_catalogue import DataEnvironment
 from hgraph.stream import StreamStatus
 
 from .delta_adaptor_raw import (
-    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, _base_path, _credentials,
-    _storage_options, _write_frame, delta_write_adaptor_raw,
+    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, _stock_writers,
+    delta_write_adaptor_raw,
 )
 
 __all__ = ("publish_tsd_to_delta_table", "tsd_to_frame_batched")
@@ -84,9 +84,11 @@ def _frame_schema(key_type, names, types):
 def _batch_table(
     table: TS[TABLE], max_rows: TS[int], flush: TS[bool],
     table_name: str = "", schema_names: tuple[str, ...] = (),
-    write_at_stop: object = None, _state: STATE = None,
+    destination: object = None, _state: STATE = None,
 ) -> TS[TABLE]:
     if table.modified:
+        if not _state.table and destination is not None:
+            _state.destination = destination()
         _state.table.extend(table.value)
         publish = len(_state.table) >= max_rows.value
     else:
@@ -103,22 +105,29 @@ def _batch_table(
 @_batch_table.start
 def _batch_table_start(_state: STATE = None):
     _state.table = []
+    _state.destination = None
 
 
 @_batch_table.stop
 def _batch_table_stop(
-    table_name: str, schema_names: tuple[str, ...], write_at_stop: object = None,
+    table_name: str, schema_names: tuple[str, ...], destination: object = None,
     _state: STATE = None,
 ):
-    # The node cannot tick while it stops, so the publisher writes directly.
+    # The node cannot tick while it stops, so the rows cannot reach the writer
+    # as a batch does. They go where the batch was bound to, or nowhere.
     if not _state.table:
         return
-    if write_at_stop is not None:
+    if _state.destination is not None:
         try:
-            write_at_stop(_rows_to_frame(_state.table, schema_names))
+            _state.destination.write(
+                DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE, (), ("__date__",),
+                _rows_to_frame(_state.table, schema_names))
             return
         except Exception:
             logger.exception("Delta table write error for %s at stop", table_name)
+    elif destination is not None:
+        logger.error(
+            "The Delta writer registered for %s does not write at stop", table_name)
     logger.error(
         "Delta batch for %s: %d unwritten rows dropped at stop",
         table_name, len(_state.table))
@@ -155,7 +164,7 @@ def _tsd_to_frame_batched(
     max_rows: TS[int] = DEFAULT_DELTA_PUBLISH_BATCH_SIZE,
     flush_period: TS[timedelta] = DEFAULT_DELTA_PUBLISH_FLUSH_PERIOD,
     table_name: str = "tsd_to_frame_batched",
-    write_at_stop: object = None,
+    destination: object = None,
 ):
     """Convert native TSD table deltas to reference-compatible Delta batches."""
     ts_type = _TsExpr(_unwrap(tsd).ts_type, repr(_unwrap(tsd).ts_type))
@@ -167,7 +176,7 @@ def _tsd_to_frame_batched(
         return _tsd_to_frame_batched(
             rekey(tsd, scalar_keys), max_rows=max_rows,
             flush_period=flush_period, table_name=table_name,
-            write_at_stop=write_at_stop)
+            destination=destination)
 
     key_type = schema.types[3]
     names = tuple(schema.keys[4:])
@@ -175,7 +184,7 @@ def _tsd_to_frame_batched(
     batched = _batch_table(
         to_table(tsd), max_rows,
         schedule(flush_period, initial_delay=True),
-        table_name, names, write_at_stop,
+        table_name, names, destination,
     )
     return (_table_to_frame[SCHEMA:frame_schema](
         batched, schema_names=names), frame_schema)
@@ -202,16 +211,17 @@ def publish_tsd_to_delta_table(
         "table_history_path").environment_path
     target = table_name.replace(" ", "_")
 
-    def write_at_stop(data):
-        base = _base_path(cache_location)
-        base, options = _credentials(_storage_options(base), base)
-        _write_frame(
-            options, base + target, DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE,
-            (), ("__date__",), data)
+    # The writer is wired after its clients, so a batch takes its destination
+    # when its first row is queued. Both belong to the run being wired.
+    stock_writers = _stock_writers()
+
+    def destination():
+        writer = stock_writers.get(cache_location)
+        return None if writer is None else writer(target)
 
     frame, frame_schema = _tsd_to_frame_batched(
         tsd, max_rows=max_rows, flush_period=flush_period,
-        table_name=table_name, write_at_stop=write_at_stop)
+        table_name=table_name, destination=destination)
     written = delta_write_adaptor_raw(
         path=cache_location,
         table=target,
