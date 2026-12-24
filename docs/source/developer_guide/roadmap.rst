@@ -524,9 +524,12 @@ The following deliberate restrictions replace advanced Python-first code:
   native per-cycle table deltas until ``max_rows`` or ``flush_period``. Rows
   still held when the graph stops are written then by
   ``publish_tsd_to_delta_table``, through ``delta_write_adaptor_raw_impl`` when
-  that is the writer bound to the path. Another writer gets no batch at stop:
-  the publisher logs how many rows it dropped and never writes past the writer.
-  ``tsd_to_frame_batched`` cannot tick at stop and logs the same.
+  that is the writer bound to the path in the same run. The publisher finds it
+  in the root graph of the run, however the run ends. Another writer gets no
+  batch at stop: the publisher logs how many rows it dropped and never writes
+  past the writer. A writer that calls ``delta_write_adaptor_raw_impl.fn`` for
+  its own path counts as the stock writer. ``tsd_to_frame_batched`` cannot tick
+  at stop and logs the same.
 - Perspective read-only and editable tables, typed edit feedback, empty-row
   creation, multi-client reduction, and the Perspective websocket endpoint
   work. Perspective 2.10's legacy manager API is intentionally not restored;

@@ -12,7 +12,6 @@ from hgraph import (
     generator, graph, map_, push_queue, schedule, service_adaptor,
     service_adaptor_impl, sink_node,
 )
-from hgraph._wiring import _wiring_stack
 from hgraph.adaptors._async import KeyedAsyncState
 from hgraph.adaptors.executor import adaptor_executor
 from hgraph.stream import Data, Stream, StreamStatus
@@ -137,15 +136,41 @@ def _write_frame(credentials, table_path, mode, schema_mode, keys, partition, da
             predicate=predicate)
 
 
-def _stop_writers():
-    """The writes that stock writers offer for rows still waiting at stop.
+class _StopWriter:
+    """The write that the stock writer offers for rows still waiting at stop."""
 
-    Maps the path a writer is bound to in the graph being wired to its write.
-    A path bound to another writer has no entry. The wiring owns the mapping,
-    so a writer never serves a graph it is not bound in.
+    def __init__(self, path):
+        self.path = path
+
+    def write(self, table, mode, schema_mode, keys, partition, data):
+        path = _base_path(self.path)
+        base, options = _credentials(_storage_options(path), path)
+        _write_frame(
+            options, base + table, mode, schema_mode, keys, partition, data)
+
+
+@sink_node
+def _offer_stop_writer(options: TS[object], writer: object):
+    """Hold ``writer`` in the graph of the run that its path is bound in."""
+
+
+def _find_stop_writer(node, path):
+    """The stock writer bound to ``path`` in the run of ``node``, or ``None``.
+
+    Read from the running graph, not from state kept while wiring: an open
+    notebook session and a cached nested graph both outlive a run, and would
+    give one run the writer of another.
     """
-    return _wiring_stack[0]._acquire_extension_state(
-        "hgraph.adaptors.delta.stop_writers", dict)
+    graph = node.graph
+    while (parent := graph.parent_node) is not None:
+        graph = parent.graph
+    for candidate in graph.nodes:
+        # A label is the wiring path of the node; its last part is its name.
+        if candidate.label.rpartition(".")[2] == _offer_stop_writer.__name__:
+            for scalar in candidate.scalars["scalars"]:
+                if isinstance(scalar, _StopWriter) and scalar.path == path:
+                    return scalar
+    return None
 
 
 def _submit(executor, state, operation, *args):
@@ -318,15 +343,11 @@ def delta_write_adaptor_raw_impl(
     keys: TSD[int, TS[tuple[str, ...]]],
     partition: TSD[int, TS[tuple[str, ...]]],
 ) -> TSD[int, _TIME_STREAM]:
-    bound_path, path = path, _base_path(path)
+    stop_writer = _StopWriter(path)
+    path = _base_path(path)
+    credentials = delta_storage_options(path)
+    _offer_stop_writer(credentials, stop_writer)
     sender_ref = {}
-
-    def write_at_stop(table, mode, schema_mode, keys, partition, data):
-        base, options = _credentials(_storage_options(path), path)
-        _write_frame(
-            options, base + table, mode, schema_mode, keys, partition, data)
-
-    _stop_writers()[bound_path] = write_at_stop
 
     @push_queue(TSD[int, _TIME_STREAM])
     def delta_to_graph(sender):
@@ -365,7 +386,7 @@ def delta_write_adaptor_raw_impl(
     map_(
         send_query, __key_arg__="request_id", table=table, mode=write_mode,
         keys=keys, partition=partition, data=data,
-        credentials=delta_storage_options(path), executor=adaptor_executor(),
+        credentials=credentials, executor=adaptor_executor(),
         schema_mode=schema_mode)
     return delta_to_graph()
 

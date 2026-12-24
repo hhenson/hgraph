@@ -6,7 +6,7 @@ from functools import lru_cache
 import pyarrow as pa
 
 from hgraph import (
-    AUTO_RESOLVE, SCALAR, SCHEMA, STATE, TABLE, V, CompoundScalar, Frame, TS,
+    AUTO_RESOLVE, NODE, SCALAR, SCHEMA, STATE, TABLE, V, CompoundScalar, Frame, TS,
     TSD, compute_node, graph, map_, rekey, schedule, sink_node,
     table_schema, to_table,
 )
@@ -16,7 +16,7 @@ from hgraph.adaptors.data_catalogue import DataEnvironment
 from hgraph.stream import StreamStatus
 
 from .delta_adaptor_raw import (
-    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, _stop_writers,
+    DeltaSchemaMode, DeltaWriteMode, _TIME_STREAM, _find_stop_writer,
     delta_write_adaptor_raw,
 )
 
@@ -108,7 +108,7 @@ def _batch_table_start(_state: STATE = None):
 @_batch_table.stop
 def _batch_table_stop(
     table_name: str, schema_names: tuple[str, ...], write_at_stop: object = None,
-    _state: STATE = None,
+    _state: STATE = None, _node: NODE = None,
 ):
     # The node cannot tick while it stops, so the rows cannot reach the writer
     # as a batch does. write_at_stop is False when the writer takes none then.
@@ -116,7 +116,7 @@ def _batch_table_stop(
         return
     if write_at_stop is not None:
         try:
-            if write_at_stop(_rows_to_frame(_state.table, schema_names)):
+            if write_at_stop(_node, _rows_to_frame(_state.table, schema_names)):
                 return
         except Exception:
             logger.exception("Delta table write error for %s at stop", table_name)
@@ -203,18 +203,15 @@ def publish_tsd_to_delta_table(
         "table_history_path").environment_path
     target = table_name.replace(" ", "_")
 
-    # The writer is wired after its clients, so it is looked up at stop.
-    stop_writers = _stop_writers()
-
-    def write_at_stop(data):
-        write = stop_writers.get(cache_location)
-        if write is None:
+    def write_at_stop(node, data):
+        writer = _find_stop_writer(node, cache_location)
+        if writer is None:
             logger.error(
                 "The Delta writer registered for %s does not write at stop",
                 cache_location)
             return False
-        write(target, DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE,
-              (), ("__date__",), data)
+        writer.write(target, DeltaWriteMode.APPEND, DeltaSchemaMode.MERGE,
+                     (), ("__date__",), data)
         return True
 
     frame, frame_schema = _tsd_to_frame_batched(
