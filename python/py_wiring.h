@@ -263,13 +263,29 @@ namespace hgraph::python_bridge
             if (name == "const" && target.has_value() && target->meta != nullptr &&
                 target->meta->value_schema != nullptr && nb::len(args) >= 1)
             {
+                // A mapping that ticks nothing under one of its positions,
+                // {"a": {"b": None}}, is a delta only: as a whole value "a"
+                // is an empty dictionary, which ticks (hgraph#2497).
+                target_const = fallback_on_exception(std::optional<Value>{}, [&] {
+                    std::optional<Value> delta;
+                    if (holds_unticked_position(*target->meta, args[0]))
+                    {
+                        delta = initial_delta_from_python(*target->meta, args[0]);
+                        // Nothing ticks at all: the whole value says that too.
+                        if (!delta->has_value()) { delta.reset(); }
+                    }
+                    return delta;
+                });
                 // Whole value first, then the DELTA form (a partial value -
                 // dict over a TSL/TSD, set delta, ...) at the canonical delta
                 // schema; if both fail, generic conversion below reports the
                 // ordinary mismatch.
-                target_const = fallback_on_exception(std::optional<Value>{}, [&] {
-                    return std::optional<Value>{py_to_value_as(args[0], target->meta->value_schema)};
-                });
+                if (!target_const.has_value())
+                {
+                    target_const = fallback_on_exception(std::optional<Value>{}, [&] {
+                        return std::optional<Value>{py_to_value_as(args[0], target->meta->value_schema)};
+                    });
+                }
                 if (!target_const.has_value())
                 {
                     target_const = fallback_on_exception(std::optional<Value>{}, [&] {
@@ -559,12 +575,10 @@ namespace hgraph::python_bridge
             ensure_open();
             const auto *schema = stdlib::feedback_detail::require_feedback_schema(ts_type.meta);
             Value       initial_delta;
-            const bool  has_initial = !initial.is_none();
-            if (has_initial)
-            {
-                initial_delta = initial_delta_from_python(*schema, initial);
-                stdlib::feedback_detail::validate_initial_delta(*schema, initial_delta);
-            }
+            if (!initial.is_none()) { initial_delta = initial_delta_from_python(*schema, initial); }
+            // A default that ticks nothing, {"p": None}, is no default.
+            const bool has_initial = initial_delta.has_value();
+            if (has_initial) { stdlib::feedback_detail::validate_initial_delta(*schema, initial_delta); }
             NodeBuilder builder = make_feedback_source_node(*schema, has_initial);
             WiringPortRef ref   = wiring_ref().add_unique_node(
                 std::type_index(typeid(stdlib::feedback_detail::feedback_source_node_tag)), std::move(builder),

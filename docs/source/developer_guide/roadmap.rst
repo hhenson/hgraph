@@ -653,6 +653,10 @@ The following are intentional unless separately re-opened:
   absent ``"a"`` without ticking it, from a node, an ``eval_node`` input, a push
   source or a feedback default alike, and is silent when ``"a"`` is live
   (issue #2336). An authored delta says so with an unset ``modified`` entry.
+  A ``TSB`` field follows the same rule, at the top level too: a push or a
+  feedback default of ``{"p": None}`` ticks nothing, and ``{}`` validates a
+  fresh bundle. ``const`` starts such a nested position without a value
+  (issue #2497).
   Removals are the explicit sentinels, honouring upstream semantics
   exactly: ``REMOVE`` raises when the key is absent at delta application,
   ``REMOVE_IF_EXISTS`` does not; the canonical TSD delta carries strict

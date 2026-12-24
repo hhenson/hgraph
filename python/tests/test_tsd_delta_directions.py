@@ -11,6 +11,7 @@ failed while the conversion produced the authored shape unconditionally.
 """
 
 from datetime import timedelta
+from typing import Generic
 
 import pytest
 
@@ -20,6 +21,7 @@ from hgraph import (
     GraphConfiguration,
     REMOVE,
     REMOVE_IF_EXISTS,
+    TIME_SERIES_TYPE,
     TS,
     TSB,
     TSD,
@@ -27,6 +29,7 @@ from hgraph import (
     Size,
     TimeSeriesSchema,
     compute_node,
+    const,
     evaluate_graph,
     feedback,
     graph,
@@ -268,3 +271,127 @@ def test_push_and_feedback_add_a_key_whose_child_has_nothing_ticked(tp, quiet):
 
     evaluate_graph(pushed, GraphConfiguration(run_mode=EvaluationMode.REAL_TIME, end_time=timedelta(seconds=10)))
     assert seen == [{"a": False}, {"a": False, "z": False}]
+
+
+class _Holder(TimeSeriesSchema):
+    m: TS[int]
+    n: TSB[_Pair]
+
+
+class _Stoppable(TimeSeriesSchema, Generic[TIME_SERIES_TYPE]):
+    ts: TIME_SERIES_TYPE
+    stop: TS[bool]
+
+
+def _state(ts):
+    """``(valid, modified)`` of a position, and of each child by name or key."""
+    try:
+        keys = list(ts.keys())
+    except TypeError:  # a scalar position has no children
+        return ts.valid, ts.modified
+    return ts.valid, ts.modified, {key: _state(ts[key]) for key in keys}
+
+
+def _started(tp, source):
+    """The state of ``source()`` in the first cycle, whether or not it ticked."""
+    seen = []
+
+    @sink_node(valid=("first",))
+    def look(first: TS[bool], ts: tp):
+        seen.append(_state(ts))
+
+    @graph
+    def g():
+        look(const(True), source())
+
+    eval_node(g)
+    return seen[0]
+
+
+_QUIET = (False, False)
+_QUIET_PAIR = (False, False, {"p": _QUIET, "q": _QUIET})
+
+
+@pytest.mark.parametrize(
+    ("tp", "value", "expected"),
+    [
+        (TSB[_Pair], {"p": None}, _QUIET_PAIR),
+        (TSB[_Pair], {}, (True, True, {"p": _QUIET, "q": _QUIET})),
+        (TSB[_Holder], {"m": 1, "n": {"p": None}}, (True, True, {"m": (True, True), "n": _QUIET_PAIR})),
+        (TSB[_Holder], {"n": {"p": None}}, (False, False, {"m": _QUIET, "n": _QUIET_PAIR})),
+        (TSD[str, TS[int]], {"a": None}, (False, False, {})),
+    ],
+    ids=["bundle", "empty bundle", "inner bundle", "only an inner bundle", "dictionary"],
+)
+def test_push_and_feedback_tick_nothing_for_an_all_none_mapping(tp, value, expected):
+    """hgraph#2497: ``{}`` validates; ``{"p": None}`` names a position and ticks nothing."""
+    assert _started(tp, lambda: feedback(tp, value)()) == expected
+
+    seen = []
+
+    # One source sends the value and then the stop, each in its own cycle.
+    @push_queue(TSB[_Stoppable[tp]])
+    def source(sender):
+        sender({"ts": value})
+        sender({"stop": True})
+
+    @sink_node(valid=())
+    def look(ts: tp, stop: TS[bool], api: EvaluationEngineApi = None):
+        if ts.modified:
+            seen.append(_state(ts))
+        if stop.modified:
+            seen.append(ts.valid)
+            api.request_engine_stop()
+
+    @graph
+    def pushed():
+        both = source()
+        look(both.ts, both.stop)
+
+    evaluate_graph(pushed, GraphConfiguration(run_mode=EvaluationMode.REAL_TIME, end_time=timedelta(seconds=10)))
+    assert seen == ([expected, True] if expected[0] else [False])
+
+
+def test_a_push_of_a_bundle_with_only_none_fields_does_not_tick():
+    """hgraph#2497: at the top level the sender accepts it and queues nothing."""
+    seen = []
+
+    @push_queue(TSB[_Pair])
+    def source(sender):
+        assert sender({"p": None})
+        sender({"p": 1})
+
+    @sink_node(valid=())
+    def look(ts: TSB[_Pair], api: EvaluationEngineApi = None):
+        seen.append(_state(ts))
+        if ts.p.valid:
+            api.request_engine_stop()
+
+    @graph
+    def pushed():
+        look(source())
+
+    evaluate_graph(pushed, GraphConfiguration(run_mode=EvaluationMode.REAL_TIME, end_time=timedelta(seconds=10)))
+    assert seen == [(True, True, {"p": (True, True), "q": _QUIET})]
+
+
+@pytest.mark.parametrize(
+    ("tp", "value", "expected"),
+    [
+        (_NESTED, {"a": {"b": None}}, {"a": (False, False, {})}),
+        (_NESTED, {"a": {"b": None}, "c": {"d": 1}}, {"a": (False, False, {}), "c": (True, True, {"d": (True, True)})}),
+        (_NESTED, {"a": {}}, {"a": (True, True, {})}),
+        (_PAIRS, {"a": {"p": None}}, {"a": _QUIET_PAIR}),
+        (TSD[str, _NESTED], {"x": {"a": {"b": None}}}, {"x": (True, True, {"a": (False, False, {})})}),
+        (TSB[_Holder], {"m": 1, "n": {"p": None}}, {"m": (True, True), "n": _QUIET_PAIR}),
+    ],
+    ids=["dictionary", "beside a live key", "empty", "bundle", "two levels", "inner bundle"],
+)
+def test_const_adds_a_key_whose_child_has_nothing_ticked(tp, value, expected):
+    """hgraph#2497: ``"a"`` is a key with no value, as from a node result."""
+    assert _started(tp, lambda: const(value, tp)) == (True, True, expected)
+
+
+def test_const_that_ticks_nothing_below_its_top_level_still_wires():
+    source = lambda: const({"n": {"p": None}}, TSB[_Holder])  # noqa: E731
+    assert _started(TSB[_Holder], source) == (False, False, {"m": _QUIET, "n": _QUIET_PAIR})

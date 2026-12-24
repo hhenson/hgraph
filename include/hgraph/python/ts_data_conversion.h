@@ -54,6 +54,12 @@ namespace hgraph
             needs no authored delta. A strict removal is refused. */
         [[nodiscard]] HGRAPH_EXPORT Value initial_delta_from_python(const TSValueTypeMetaData &schema, nb::handle source);
 
+        /** Whether ``source`` holds a mapping that names positions and ticks
+            none of them, below its top level: ``{"a": {"b": None}}``. Only a
+            delta can say so; a whole value reads ``"a"`` as an empty
+            collection. */
+        [[nodiscard]] HGRAPH_EXPORT bool holds_unticked_position(const TSValueTypeMetaData &schema, nb::handle source);
+
         /** Apply a dense Python replay to a temporary endpoint and capture its canonical deltas. */
         [[nodiscard]] HGRAPH_EXPORT std::vector<std::optional<Value>> replay_deltas_from_python(
             const TSValueTypeMetaData &schema, const nb::list &values, DateTime start_time);

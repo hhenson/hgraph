@@ -805,6 +805,52 @@ namespace hgraph::python_bridge
             return true;
         }
 
+        /** Whether a position at any depth holds a mapping that ticks nothing,
+            such as ``"a"`` in ``{"a": {"b": None}}``. A whole value cannot say
+            that: there the position is an empty collection. */
+        [[nodiscard]] bool holds_unticked_position(TSRoleTypeRef type, nb::handle source)
+        {
+            const auto unticked = [](TSRoleTypeRef child, nb::handle item) {
+                return !item.is_none() && (ticks_nothing(child, item) || holds_unticked_position(child, item));
+            };
+            const auto family = type.ops_ref().python_family;
+            if (family == PythonTSDataFamily::bundle)
+            {
+                const bool mapping = nb::isinstance<nb::dict>(source);
+                if (!mapping && !positional_bundle(source)) { return false; }
+                const auto &schema = schema_of(type, "TSB delta_from_python");
+                validate_bundle_source(type, source, mapping);
+                nb::dict fields;
+                if (mapping) { fields = nb::cast<nb::dict>(source); }
+                const auto &layout = static_cast<const FixedTSBDataLayout &>(layout_of(type, "TSB delta_from_python"));
+                for (std::size_t index = 0; index < schema.field_count(); ++index)
+                {
+                    nb::object item = bundle_field_source(source, mapping, fields, schema.fields()[index].name, index);
+                    if (item.is_valid() && unticked(layout.field(index).type, item)) { return true; }
+                }
+                return false;
+            }
+            const bool list = family == PythonTSDataFamily::list;
+            if (!list && family != PythonTSDataFamily::dict) { return false; }
+            const auto child = list ? list_element_type(type, "TSL delta_from_python")
+                                    : static_cast<const TSDDataLayout &>(layout_of(type, "TSD delta_from_python")).element_type;
+            if (nb::isinstance<nb::dict>(source))
+            {
+                for (auto [key, item] : nb::cast<nb::dict>(source))
+                {
+                    static_cast<void>(key);
+                    if (unticked(child, item)) { return true; }
+                }
+                return false;
+            }
+            if (!list || !positional_bundle(source)) { return false; }
+            for (auto item : source)
+            {
+                if (unticked(child, item)) { return true; }
+            }
+            return false;
+        }
+
         [[nodiscard]] bool bundle_requires_authored(TSRoleTypeRef type,
                                                     nb::handle source)
         {
@@ -843,6 +889,7 @@ namespace hgraph::python_bridge
                 authored ? schema.authored_delta_schema
                          : schema.delta_value_schema,
                 "TSB delta_from_python")};
+            bool ticks = false;
             for (std::size_t index = 0; index < schema.field_count(); ++index)
             {
                 nb::object item = bundle_field_source(
@@ -850,7 +897,18 @@ namespace hgraph::python_bridge
                 if (!item.is_valid() || item.is_none()) { continue; }
                 Value child =
                     build_delta(layout.field(index).type, item, authored);
-                if (child.has_value()) { builder.set(index, std::move(child)); }
+                if (child.has_value())
+                {
+                    builder.set(index, std::move(child));
+                    ticks = true;
+                }
+            }
+            // ``{"p": None}`` names a field and ticks nothing, so it is no
+            // delta; ``{}`` is one, which validates a fresh bundle
+            // (hgraph#2497). An instance of the scalar is a whole value.
+            if (!ticks && (mapping || positional_bundle(source)) && nb::len(source) != 0)
+            {
+                return Value{*schema.delta_value_schema};
             }
             return builder.build();
         }
@@ -1101,6 +1159,11 @@ namespace hgraph::python_bridge
     Value initial_delta_from_python(const TSValueTypeMetaData &schema, nb::handle source)
     {
         return realized_delta(TSDataPlanFactory::instance().data_type_for(&schema).as_role(), source, true);
+    }
+
+    bool holds_unticked_position(const TSValueTypeMetaData &schema, nb::handle source)
+    {
+        return holds_unticked_position(TSDataPlanFactory::instance().data_type_for(&schema).as_role(), source);
     }
 
     std::vector<std::optional<Value>> replay_deltas_from_python(

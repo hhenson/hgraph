@@ -153,6 +153,8 @@ namespace hgraph::python_bridge
             Value value = slot->sender_value_schema != nullptr
                               ? py_to_value_as(object, slot->sender_value_schema)
                               : py_to_delta(object, slot->schema);
+            // ``{"p": None}`` ticks nothing, so there is nothing to queue.
+            if (slot->sender_value_schema == nullptr && !value.has_value()) { return true; }
             nb::gil_scoped_release release;
             return slot->sender.send_blocking(std::move(value));
         }
