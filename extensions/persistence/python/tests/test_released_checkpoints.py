@@ -444,6 +444,10 @@ def constant_period(ts: INT, config: hg.TS[Config]) -> DURATION:
     return config.value.period
 
 
+def first_period(ts: INT, *configs: hg.TSL[hg.TS[Config], hg.SIZE]) -> DURATION:
+    return configs[0].value.period
+
+
 def described(ts: hg.TS[hg.SCALAR], configs: object) -> hg.TS[str]:
     return str(ts.value)
 
@@ -461,10 +465,10 @@ def key_count(ts: INT, by_key: KEYED) -> INT:
     return len(by_key.value)
 
 
-(period, default_period, outer_period, periods, any_period, duration, constant_period, described, started_period,
- recorded_period, key_count) = map(_node, (
-     period, default_period, outer_period, periods, any_period, duration, constant_period, described, started_period,
-     recorded_period, key_count))
+(period, default_period, outer_period, periods, any_period, duration, constant_period, first_period, described,
+ started_period, recorded_period, key_count) = map(_node, (
+     period, default_period, outer_period, periods, any_period, duration, constant_period, first_period, described,
+     started_period, recorded_period, key_count))
 
 
 def started_period_start(config: Config):
@@ -702,7 +706,11 @@ CASES = {
     # A plain value for a **kwargs collector is a constant.
     "collected-config": (INT, DURATION, lambda x: collected(x, config=Config(1.001))),
     "collected-config-native": (INT, DURATION, printed(Config(1.001))),
+    # A plain value for *args. There can be no image for the tail of a native
+    # operator, print_(const("{} {}"), x, Config(1.001)): it takes the value
+    # through an operator_auto_const node, which 0.9.41 refuses to checkpoint.
     "arguments-config": (INT, DURATION, lambda x: one_of(x, Config(1.001), Config(2.5))),
+    "node-arguments-config": (INT, DURATION, lambda x: first_period(x, Config(1.001), Config(2.5))),
     "node-config-constant": (INT, DURATION, lambda x: constant_period(x, Config(1.001))),
     "node-config-start-stop": (INT, DURATION, lambda x: started_period(x, Config(1.001))),
     "node-config-recordable": (INT, DURATION, lambda x: recorded_period(x, Config(1.001))),
@@ -754,6 +762,7 @@ RESUMED = {
     "collected-plain": [timedelta(microseconds=1_000_999)] * 2,
     "node-config-constant": [timedelta(microseconds=1_000_999)] * 2,
     "arguments-config": [timedelta(microseconds=1_000_999)] * 2,
+    "node-arguments-config": [timedelta(microseconds=1_000_999)] * 2,
 }
 
 
@@ -859,6 +868,7 @@ def test_a_released_name_stands_for_a_specialization_with_the_same_fields(tmp_pa
     ("collected-config", lambda x: collected(x, config=Config(1.009))),
     ("collected-config-native", printed(Config(1.009))),
     ("arguments-config", lambda x: one_of(x, Config(1.009), Config(2.5))),
+    ("node-arguments-config", lambda x: first_period(x, Config(1.009), Config(2.5))),
     ("node-config-start-stop", lambda x: started_period(x, Config(1.009))),
     ("component-config", lambda x: period_in_component(x, Config(1.009))),
     ("switched-config", switched(Config(1.009))),

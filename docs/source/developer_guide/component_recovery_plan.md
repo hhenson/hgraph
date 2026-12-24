@@ -209,8 +209,7 @@ an image of 0.9.41 (hgraph#2650):
   with them.
 - *Signing.* Only a node in a component is signed. Where forms are active it
   writes its contract twice, the second time in a released `ReleasedSigningScope`,
-  where
-  `encode_manifest_scalar` writes the released form of a scalar at any depth.
+  where `encode_manifest_scalar` writes the released form of a scalar at any depth.
   Two nodes that differ in a released form only are not shared, as they were not
   in 0.9.41.
 - *Kept objects.* A dataclass that is no `CompoundScalar` stays a Python object,
@@ -234,13 +233,18 @@ one microsecond. These cases remain:
   and there are two now, so its image is refused.
 - Where one call has a duration in float seconds and, inside another scalar, the
   exact duration that it is rounded to, both can sign the released form. An image
-  of 0.9.41 is then refused.
+  of 0.9.41 is then refused. The same holds for an exact duration in a call that
+  an enclosing call wires, such as in the body of an overload, where the enclosing
+  call has the one in float seconds.
 - A case of a `switch_` selects by the present reading of its key. Where the key
   is, or has in it, a duration in float seconds that is read differently, the
   image of 0.9.41 is refused. No result may change silently.
 
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
-that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.
+that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1. It has
+one for each way that a scalar can reach a signature. There is none for a plain
+value that a native operator takes by position, such as one in the tail of
+`print_`: 0.9.41 refuses to checkpoint its `operator_auto_const` node.
 
 Recovery uses these phases:
 
