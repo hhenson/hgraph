@@ -40,12 +40,20 @@ them against wall-clock deadlines build into ``hgraph_integration_tests``, not
   destroying a refused payload. Run it for a change to the push-source policies
   or sender.
 
+Cases that join operators of different families, so that a failure does not say
+which one is at fault, are in the same tier:
+
+- ``test_frame_pipelines.cpp``: an emptied ``ungroup`` through ``to_table`` and
+  ``from_table``, ``concat``, ``join`` and an old ``record`` sink; and
+- ``hgraph_persistence_integration_tests`` of the persistence extension: a frame
+  with no rows through ``ungroup``, ``record`` and ``replay``.
+
 CTest labels them ``integration``. An unfiltered ``ctest`` still runs
 them; ``ctest -LE integration`` leaves them out, and ``ctest -L integration``
 runs them alone, which is required for a change to ``spawn_``, the distributed
 transport or the worker host.
 
-Each of these cases, and ``hgraph.push_source_stop_allocation``, has a CTest
+Each of these cases of the core, and ``hgraph.push_source_stop_allocation``, has a CTest
 ``TIMEOUT`` (``HGRAPH_TEST_HANG_TIMEOUT`` in ``tests/cpp/CMakeLists.txt``). It is
 a hang guard: a case that blocks fails instead of holding the run. No case may
 rely on its value.
@@ -79,7 +87,10 @@ Python cases that run real-time graphs in a subprocess under a deadline, or
 against real threads, files and sockets, carry ``@pytest.mark.integration``. In
 ``python/tests`` these are the push-source hang cases of
 ``test_push_source_queues.py`` and one or more cases of each of the ``delta``,
-``perspective``, ``sql`` and ``tornado`` adaptor suites. A case waits for the
+``perspective``, ``sql`` and ``tornado`` adaptor suites. Cases that join operators
+of different families carry the mark too: one in ``test_upstream_surface_parity.py``
+of the ``data_frame`` adaptor, and in the persistence extension the replay and
+``ungroup`` cases of ``test_native_table_recording.py``. A real-time case waits for the
 event it needs and sets no time limit: when its graph fails, ``run_graph``
 raises and the test releases every waiter. A failed request or a wrong result
 must end the graph too: the test signals that the work is done, not that it gave

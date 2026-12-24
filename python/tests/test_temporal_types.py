@@ -439,3 +439,24 @@ def test_period_arithmetic_refuses_other_operands(other):
         other + period
     with pytest.raises(TypeError):
         other - period
+
+
+def test_zoned_text_keeps_the_seconds_of_a_local_mean_time_offset():
+    """hgraph#2542: London was 75 seconds behind before 1847, and the text dropped the 15."""
+    zone = hg.ZoneId("Europe/London")
+    instant = dt.datetime(1836, 4, 23, 12)
+
+    @hg.graph
+    def write(instant: hg.TS[dt.datetime], zone: hg.TS[hg.ZoneId]) -> hg.TS[str]:
+        return hg.to_json(hg.at_zone(instant, zone))
+
+    @hg.graph
+    def read(text: hg.TS[str]) -> hg.TS[hg.ZonedDateTime]:
+        return hg.from_json[hg.TS[hg.ZonedDateTime]](text)
+
+    with hg.GlobalContext(hg.GlobalState()):
+        hg.set_time_zone_provider()
+        [zoned] = eval_node(hg.at_zone, [instant], [zone])
+        [text] = eval_node(write, [instant], [zone])
+        assert "1836-04-23T11:58:45-00:01:15" in text
+        assert eval_node(read, [text]) == [zoned]

@@ -521,7 +521,7 @@ if(APPLE)
 endif()
 
 # Integration tier: real worker processes, and thread hangs, under wall-clock
-# deadlines. Kept out of
+# deadlines; and pipelines that join operators of different families. Kept out of
 # HGRAPH_TEST_OBJECT_LIBS, so no unit-test executable runs these cases. CTest
 # labels them: ``ctest -L integration`` selects them, ``-LE integration`` leaves
 # them out.
@@ -530,6 +530,7 @@ endif()
 # block the run. Far above any real duration; no test depends on the value.
 set(HGRAPH_TEST_HANG_TIMEOUT 300)
 hgraph_add_test_objects(hgraph_integration_test_objects
+    test_frame_pipelines.cpp
     test_push_source_stop.cpp
     test_spawn_process_failures.cpp
 )

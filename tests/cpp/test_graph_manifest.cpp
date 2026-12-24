@@ -316,6 +316,40 @@ TEST_CASE("a framed descriptor missing required fields is rejected", "[manifest]
     CHECK_THROWS_AS(decode_graph(duplicate_frame.bytes()), CanonicalDecodeError);
 }
 
+TEST_CASE("a count larger than the descriptor is rejected before memory is reserved (hgraph#2365)", "[manifest]")
+{
+    using namespace hgraph::manifest;
+    const auto framed = [](const CanonicalWriter &descriptor) {
+        CanonicalWriter frame;
+        frame.varint(k_manifest_format_version);
+        frame.bytes_field(descriptor.bytes());
+        return std::vector<std::byte>{frame.bytes().begin(), frame.bytes().end()};
+    };
+    for (const std::uint64_t count : {std::uint64_t{1}, std::uint64_t{1} << 40, std::uint64_t{1} << 62})
+    {
+        CAPTURE(count);
+        for (const std::uint32_t tag : {3u, 4u})  // the nodes, the edges
+        {
+            CanonicalWriter descriptor;
+            descriptor.tag(tag);
+            descriptor.varint(count);
+            CHECK_THROWS_AS(decode_graph(framed(descriptor)), CanonicalDecodeError);
+        }
+        // The children of an endpoint, in a node of its own.
+        CanonicalWriter endpoint;
+        endpoint.varint(0);
+        endpoint.varint(count);
+        CanonicalWriter node;
+        node.tag(11);
+        node.scope(endpoint);
+        CanonicalWriter descriptor;
+        descriptor.tag(3);
+        descriptor.varint(1);
+        descriptor.scope(node);
+        CHECK_THROWS_AS(decode_graph(framed(descriptor)), CanonicalDecodeError);
+    }
+}
+
 TEST_CASE("temporal scalar arguments have canonical encodings", "[manifest]")
 {
     using namespace hgraph::manifest;

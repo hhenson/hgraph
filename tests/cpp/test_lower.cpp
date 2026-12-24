@@ -78,6 +78,28 @@ namespace
         }
     };
 
+    using AsOfBundle = UnNamedTSB<Field<"as_of", TS<Int>>, Field<"value", TS<Int>>>;
+
+    struct AsOfFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "lower_as_of_field_graph";
+
+        static Port<AsOfBundle> compose(Wiring &w, NamedPort<"quote", AsOfBundle> quote)
+        {
+            return wire<stdlib::pass_through_node>(w, quote).as<AsOfBundle>();
+        }
+    };
+
+    struct KeyedAsOfFieldGraph
+    {
+        [[maybe_unused]] static constexpr auto name = "lower_keyed_as_of_field_graph";
+
+        static Port<TSD<Str, AsOfBundle>> compose(Wiring &w, NamedPort<"quotes", TSD<Str, AsOfBundle>> quotes)
+        {
+            return wire<stdlib::pass_through_node>(w, quotes).as<TSD<Str, AsOfBundle>>();
+        }
+    };
+
     void require_arrow(const arrow::Status &status)
     {
         if (!status.ok())
@@ -348,4 +370,32 @@ TEST_CASE("lower selects the latest visible as-of version")
     REQUIRE(without_as_of.has_value());
     REQUIRE(frame_rows(*without_as_of) == 1);
     CHECK(value_at(*without_as_of, 0) == Int{1});
+}
+
+TEST_CASE("lower keeps an input column that the graph reads as its field as_of (hgraph#2365)")
+{
+    stdlib::register_standard_operators();
+    // date, key, as_of and value, where as_of is the graph's own integer.
+    const Frame keyed_rows = keyed_input_frame({{MIN_ST, Str{"a"}, Int{1}}, {MIN_ST + MIN_TD, Str{"a"}, Int{2}}});
+    auto        with_as_of = keyed_rows.table->AddColumn(2, arrow::field("as_of", arrow::int64()),
+                                                         keyed_rows.table->GetColumnByName("value"));
+    require_arrow(with_as_of.status());
+    auto without_key = (*with_as_of)->RemoveColumn(1);
+    require_arrow(without_key.status());
+    const auto check = [](const std::optional<Frame> &result) {
+        REQUIRE(result.has_value());
+        REQUIRE(frame_rows(*result) == 2);
+        for (std::int64_t row = 0; row < 2; ++row)
+        {
+            CHECK(frame_cell(*result, "as_of", scalar_descriptor<Int>::value_meta(), row).view().checked_as<Int>() ==
+                  row + 1);
+            CHECK(value_at(*result, row) == row + 1);
+        }
+    };
+    check(stdlib::lower<AsOfFieldGraph>(std::array{Frame{*without_key}}));
+    check(stdlib::lower<KeyedAsOfFieldGraph>(std::array{Frame{*with_as_of}}));
+    // A dictionary of plain values has no such field, so its column still goes.
+    const auto plain = stdlib::lower<DictGraph>(std::array{Frame{*with_as_of}});
+    REQUIRE(plain.has_value());
+    CHECK(value_at(*plain, 1) == Int{2});
 }

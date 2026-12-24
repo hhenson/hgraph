@@ -12,7 +12,6 @@
 
 #include <hgraph/lib/std/operators/table_rows.h>
 #include <hgraph/lib/std/std_operators.h>
-#include <hgraph/lib/std/operators/data_frame.h>
 #include <hgraph/lib/std/value_util.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
@@ -348,17 +347,6 @@ using namespace hgraph::persistence::store;
     using QuoteBundle = UnNamedTSB<Field<"bid", TS<Int>>, Field<"ask", TS<Int>>>;
     using BundledPrices = TSD<Str, QuoteBundle>;
 
-    struct UngroupRecordGraph
-    {
-        [[maybe_unused]] static constexpr auto name = "ungroup_record_graph";
-
-        static Port<TS<FrameOf<Row>>> compose(Wiring &w, Port<TSD<Str, TS<FrameOf<Row>>>> ts)
-        {
-            return RecordGraph<TS<FrameOf<Row>>>::compose(
-                w, wire<stdlib::data_frame::ungroup>(w, ts).as<TS<FrameOf<Row>>>());
-        }
-    };
-
     /** The process log while in scope, without the run's own lines. */
     struct CapturedWarnings
     {
@@ -658,12 +646,6 @@ TEST_CASE("partitioned record/replay: a frame with no rows is not written, and i
         check_warning(log, "1970-01-01 00:00:00.000002");
         // The rows held before the empty frames are written at stop.
         CHECK(frame_rows(test_detail::store_read("book.ticks")) == 3);
-        const auto replayed = eval_node<ReplayGraph<Frames>>();
-        REQUIRE(replayed.size() == 4);
-        CHECK(equals(replayed[0].value(), full));
-        CHECK_FALSE(replayed[1].has_value());
-        CHECK_FALSE(replayed[2].has_value());
-        CHECK(equals(replayed[3].value(), next));
     }
     SECTION("under a key")
     {
@@ -674,23 +656,6 @@ TEST_CASE("partitioned record/replay: a frame with no rows is not written, and i
         const Frame recorded = test_detail::store_read("book.ticks");
         CHECK(recorded.table->GetColumnByName("__key_1__")->ToString() ==
               arrow::ChunkedArray{key_column({"p", "p", "q"})}.ToString());
-        (void)eval_node<EchoGraph<KeyedFrames>>();
-        CHECK(equals(test_detail::store_read("book.echo"), recorded));
-    }
-    SECTION("ungroup whose last key goes away")
-    {
-        CapturedWarnings log;
-        (void)eval_node<UngroupRecordGraph>(values<Value>(first, dict_delta<Str, Frames>({}, {Str{"p"}})));
-        check_warning(log, "1970-01-01 00:00:00.000002");
-        CHECK(frame_rows(test_detail::store_read("book.ticks")) == 2);
-    }
-    SECTION("ungroup whose keys all hold a frame with no rows")
-    {
-        CapturedWarnings log;
-        (void)eval_node<UngroupRecordGraph>(
-            values<Value>(first, dict_delta<Str, Frames>({{Str{"p"}, empty}, {Str{"q"}, empty}})));
-        check_warning(log, "1970-01-01 00:00:00.000002");
-        CHECK(frame_rows(test_detail::store_read("book.ticks")) == 2);
     }
     SECTION("nothing to report")
     {

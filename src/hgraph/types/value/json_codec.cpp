@@ -1965,9 +1965,12 @@ namespace hgraph
                     }
                     const auto sign_position =
                         text.find_last_of("+-", bracket);
+                    // ``+HH:MM``, or ``+HH:MM:SS`` for a historical offset.
+                    const bool has_seconds = sign_position != std::string::npos && sign_position + 9 == bracket;
                     if (sign_position == std::string::npos ||
-                        sign_position + 6 != bracket ||
-                        text[sign_position + 3] != ':')
+                        (sign_position + 6 != bracket && !has_seconds) ||
+                        text[sign_position + 3] != ':' ||
+                        (has_seconds && text[sign_position + 6] != ':'))
                     {
                         reader.fail("invalid zoned datetime offset");
                     }
@@ -1987,7 +1990,8 @@ namespace hgraph
                     };
                     const int magnitude =
                         parse_two(sign_position + 1) * 3600 +
-                        parse_two(sign_position + 4) * 60;
+                        parse_two(sign_position + 4) * 60 +
+                        (has_seconds ? parse_two(sign_position + 7) : 0);
                     const int offset =
                         text[sign_position] == '-' ? -magnitude : magnitude;
                     const ZoneId zone{

@@ -2195,7 +2195,7 @@ class _from_data_frame_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``, and raises if there is none. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -2245,7 +2245,7 @@ class _from_data_frame_batches_Operator(_Protocol):
        Key column used by keyed output schemas. Optional in overloads that show ``= ...``.
 
     ``value_col`` : scalar; ``str``
-       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``. Optional in overloads that show ``= ...``.
+       Value column used by scalar output schemas, and by keyed output with one scalar per key. If the frame has no column of this name, or it is the key column, that keyed output reads the first column that is neither ``dt_col`` nor ``key_col``, and raises if there is none. Optional in overloads that show ``= ...``.
 
     ``offset`` : scalar; ``timedelta``
        Duration added to every replay timestamp. Optional in overloads that show ``= ...``.
@@ -3577,7 +3577,7 @@ class _keys__Operator(_Protocol):
 keys_: _keys__Operator
 
 class _lag_Operator(_Protocol):
-    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. Duration lag loses no value and keeps arrival order: at most one value comes out in each cycle, and overdue values follow in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the new period. @note Cost: O(delta) per tick; retains up to ``period`` pending deltas.
+    """Delay every input tick by a tick count or elapsed duration. Tick-count lag replays the value after that many later source ticks; duration lag schedules it for ``input_time + period``. Duration lag loses no value and keeps arrival order: at most one value comes out in each cycle, and overdue values follow in the next cycles. When a ``TS[timedelta]`` period changes, waiting values take the new period. @note Cost: O(delta) per tick. Tick-count lag retains up to ``period`` pending deltas. Duration lag retains every arrival that has not come out yet: those of the last ``period``, those before a ``TS[timedelta]`` period is valid, and the overdue ones that follow one in each cycle.
 
     Parameters
     ~~~~~~~~~~

@@ -354,7 +354,7 @@ def test_the_frame_columns_of_a_frame_valued_leaf_can_be_prefixed():
 
 
 def test_a_zero_row_frame_tick_is_not_written_and_is_reported_once(caplog):
-    """The rows before it are still written at stop, and a replay keeps them."""
+    """The rows before it are still written at stop."""
     import logging
     import pyarrow as pa
     from dataclasses import dataclass
@@ -373,10 +373,24 @@ def test_a_zero_row_frame_tick_is_not_written_and_is_reported_once(caplog):
     (message,) = [r.getMessage() for r in caplog.records if "empty frame" in r.getMessage()]
     assert "'native.out' at 1970-01-01 00:00:00.000002" in message
     assert "a replay keeps the rows before it" in message
-    (replayed,) = _round_trip([rows, empty], hg.TS[hg.Frame[PriceRow]])
+
+
+@pytest.mark.integration
+def test_a_replay_keeps_the_rows_before_a_zero_row_frame_tick():
+    import pyarrow as pa
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class PriceRow(hg.CompoundScalar):
+        instrument: str
+        value: float
+
+    rows = pa.table({"instrument": ["a", "b"], "value": [1.0, 2.0]})
+    (replayed,) = _round_trip([rows, rows.slice(0, 0)], hg.TS[hg.Frame[PriceRow]])
     assert replayed.equals(rows)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("nothing_left", ["last key removed", "every frame empty"])
 def test_ungroup_with_nothing_left_keeps_the_recording(nothing_left):
     """hgraph#2523: it published a frame with no table, and ``record`` stopped the graph."""

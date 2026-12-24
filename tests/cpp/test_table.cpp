@@ -3,6 +3,7 @@
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
+#include <hgraph/runtime/logger.h>
 #include <hgraph/types/graph_wiring.h>
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -12,9 +13,11 @@
 #include <hgraph/types/temporal.h>
 #include <hgraph/types/value/table_codec.h>
 #include <hgraph/types/value/value_builder.h>
+#include <hgraph/util/scope.h>
 
 #include <arrow/api.h>
 
+#include <spdlog/sinks/ringbuffer_sink.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -866,13 +869,14 @@ namespace
     struct OldRecordSink
     {
         static constexpr auto name = "old_record_sink";
+        static inline std::size_t rows{0};
 
         static void eval(In<"ts", TsVar<"S">> ts, DateTime now)
         {
             const auto &layout = stdlib::table_ts_detail::ts_table_layout(ts.base().schema(), "date", "as_of");
             const TableRowSink sink{.context = nullptr,
                                     .cell = [](void *, std::size_t, const ValueView &) {},
-                                    .end_row = [](void *) {}};
+                                    .end_row = [](void *) { ++rows; }};
             stdlib::table_ts_detail::emit_rows_to(layout, ts.base(), stdlib::table_ts_detail::kToTableModeTick, now,
                                                   now, true, sink, /*reject_empty_frames=*/true);
         }
@@ -896,16 +900,55 @@ TEST_CASE("table operators: a persistence extension built before 0.9.38 still wo
     // Such an extension allocates the sink itself, so the core must not grow it.
     STATIC_REQUIRE(sizeof(TableRowSink) == 3 * sizeof(void *));
 
+    // It drops the rows it holds when a tick raises, so an empty frame must not
+    // raise: the rows around it are written, and a warning tells of it (hgraph#2534).
     std::shared_ptr<arrow::Array> column;
-    REQUIRE(arrow::Int64Builder{}.Finish(&column).ok());
-    const Frame empty{arrow::Table::Make(arrow::schema({arrow::field("a", arrow::int64())}), {column})};
+    arrow::Int64Builder           builder;
+    REQUIRE(builder.AppendValues({1, 2}).ok());
+    REQUIRE(builder.Finish(&column).ok());
+    const Frame full{arrow::Table::Make(arrow::schema({arrow::field("a", arrow::int64())}), {column})};
+    const Frame empty{full.table->Slice(0, 0)};
     using Plain = TS<FrameOf<TableFrameRow>>;
     using Keyed = TSD<Str, Plain>;
-    const auto refused = Catch::Matchers::ContainsSubstring("record: zero-row Frame ticks cannot be recorded");
-    CHECK_THROWS_WITH(eval_node<OldRecordGraph<Plain>>(values<Frame>(empty)), refused);
-    CHECK_THROWS_WITH(eval_node<OldRecordGraph<Keyed>>(
-                          values<Value>(dict_delta<Str, Plain>({{Str{"p"}, empty}}))),
-                      refused);
+
+    const auto check = [](auto &&run, std::string_view key) {
+        const auto sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(8);
+        sink->set_pattern("%v");
+        log::set_logger(std::make_shared<spdlog::logger>("table-test", sink));
+        const auto restore = make_scope_exit([] { log::set_logger(nullptr); });
+        OldRecordSink::rows = 0;
+        run();
+        CHECK(OldRecordSink::rows == 4);
+        const auto lines = sink->last_formatted();
+        REQUIRE(lines.size() == 1);
+        CHECK_THAT(lines.front(), Catch::Matchers::ContainsSubstring(
+                                      "record: at 1970-01-01 00:00:00.000002: the empty frame" + std::string{key} +
+                                      " was not written"));
+    };
+    check([&] { (void)eval_node<OldRecordGraph<Plain>>(values<Frame>(full, empty, full)); }, "");
+    check(
+        [&] {
+            (void)eval_node<OldRecordGraph<Keyed>>(values<Value>(
+                dict_delta<Str, Plain>({{Str{"p"}, full}}),
+                dict_delta<Str, Plain>({{Str{"p"}, empty}, {Str{"q"}, full}})));
+        },
+        " under key 'p'");
+}
+
+TEST_CASE("table layouts: a dictionary field of a bundle is refused (hgraph#2365)")
+{
+    stdlib::register_standard_operators();
+    using Book   = UnNamedTSB<Field<"n", TS<Int>>, Field<"d", TSD<Str, TS<Int>>>>;
+    using Shelf  = UnNamedTSB<Field<"book", Book>>;
+    using Nested = TSD<Str, TSD<Int, TS<Int>>>;
+    const auto layout = [](const TSValueTypeMetaData *schema) -> const auto & {
+        return stdlib::table_ts_detail::ts_table_layout(schema, "date", "as_of");
+    };
+    using Catch::Matchers::ContainsSubstring;
+    CHECK_THROWS_WITH(layout(schema_descriptor<Book>::ts_meta()), ContainsSubstring("the TSD field 'd' of a bundle"));
+    CHECK_THROWS_WITH(layout(schema_descriptor<Shelf>::ts_meta()), ContainsSubstring("the TSD field 'book.d'"));
+    CHECK_THROWS_WITH(layout(schema_descriptor<TSD<Str, Book>>::ts_meta()), ContainsSubstring("the TSD field 'd'"));
+    CHECK(layout(schema_descriptor<Nested>::ts_meta()).levels.size() == 2);
 }
 
 TEST_CASE("table operators: a frame with no rows round-trips, and is refused under a TSD (hgraph#2364)")
