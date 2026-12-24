@@ -693,7 +693,7 @@ namespace hgraph::manifest
         }
 
         thread_local const ReleasedFormsScope *g_released_forms = nullptr;
-        thread_local bool                      g_signs_released = false;
+        thread_local ReleasedSigningScope     *g_signing = nullptr;
 
         [[nodiscard]] std::string released_form_key(const ValueTypeMetaData *schema, std::string_view present)
         {
@@ -711,11 +711,20 @@ namespace hgraph::manifest
 
     void ReleasedForms::add(const ValueView &present, const ValueView &released)
     {
-        static_cast<void>(fallback_on_exception(false, [&] {
-            forms_.try_emplace(released_form_key(present.schema(), signed_bytes(present)), signed_bytes(released));
-            schemas_.insert(present.schema());
-            return true;
-        }));
+        add(present.schema(), signed_form(present), signed_form(released));
+    }
+
+    void ReleasedForms::add(const ValueTypeMetaData *schema, const std::optional<std::string> &present,
+                            const std::optional<std::string> &released)
+    {
+        if (!present.has_value() || !released.has_value()) { return; }
+        forms_.try_emplace(released_form_key(schema, *present), *released);
+        schemas_.insert(schema);
+    }
+
+    std::optional<std::string> ReleasedForms::signed_form(const ValueView &value)
+    {
+        return fallback_on_exception(std::optional<std::string>{}, [&] { return std::optional{signed_bytes(value)}; });
     }
 
     void ReleasedForms::add_duration(std::int64_t present, std::int64_t released)
@@ -749,13 +758,23 @@ namespace hgraph::manifest
 
     const ReleasedFormsScope *active_released_forms() noexcept { return g_released_forms; }
 
-    ReleasedSigningScope::ReleasedSigningScope() noexcept : enclosing_(std::exchange(g_signs_released, true)) {}
+    ReleasedSigningScope::ReleasedSigningScope(bool released) noexcept
+        : enclosing_(std::exchange(g_signing, this)), released_(released)
+    {
+    }
 
-    ReleasedSigningScope::~ReleasedSigningScope() { g_signs_released = enclosing_; }
+    ReleasedSigningScope::~ReleasedSigningScope() { g_signing = enclosing_; }
+
+    bool sign_as_released() noexcept
+    {
+        if (g_signing == nullptr) { return false; }
+        g_signing->differs_ = true;
+        return g_signing->released_;
+    }
 
     void encode_manifest_scalar(CanonicalWriter &writer, const ValueView &value)
     {
-        if (g_signs_released)
+        if (g_signing != nullptr && g_signing->released())
         {
             std::optional<std::string> present;
             for (const auto *scope = g_released_forms; scope != nullptr; scope = scope->enclosing())
@@ -764,8 +783,8 @@ namespace hgraph::manifest
                 if (!forms.covers(value.schema())) { continue; }
                 if (!present.has_value())
                 {
-                    g_signs_released = false;
-                    const auto resume = make_scope_exit([]() noexcept { g_signs_released = true; });
+                    auto      *signing = std::exchange(g_signing, nullptr);
+                    const auto resume = make_scope_exit([&]() noexcept { g_signing = signing; });
                     present = signed_bytes(value);
                 }
                 if (const auto *form = forms.find(value.schema(), *present); form != nullptr)

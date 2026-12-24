@@ -1,5 +1,6 @@
 #include "ts_child_delta.h"
 
+#include <hgraph/manifest/released_forms.h>
 #include <hgraph/python/bridge_state.h>
 #include <hgraph/python/conversion.h>
 #include <hgraph/python/native_scalar_registration.h>
@@ -42,7 +43,8 @@ namespace hgraph::python_bridge
 
     bool read_as_released() noexcept
     {
-        if (g_released_reading == nullptr) { return false; }
+        // A Python object that a scalar keeps is read when it is signed.
+        if (g_released_reading == nullptr) { return manifest::sign_as_released(); }
         g_released_reading->differs_ = true;
         return g_released_reading->released_;
     }

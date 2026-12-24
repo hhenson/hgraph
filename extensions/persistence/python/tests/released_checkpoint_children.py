@@ -21,3 +21,18 @@ def configured_period(ts: hg.TS[int], config: WorkerConfig) -> hg.TS[timedelta]:
 @hg.graph
 def lasting_child(ts: hg.TS[int], config: WorkerConfig) -> hg.TS[timedelta]:
     return configured_period(ts, config)
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkerPlain:
+    period: timedelta
+
+
+@hg.compute_node
+def plain_period(ts: hg.TS[int], plain: WorkerPlain) -> hg.TS[timedelta]:
+    return timedelta(seconds=1)
+
+
+@hg.graph
+def plain_child(ts: hg.TS[int], plain: WorkerPlain) -> hg.TS[timedelta]:
+    return plain_period(ts, plain)

@@ -5,6 +5,7 @@
 #include <hgraph/types/value/value.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,6 +35,12 @@ namespace hgraph::manifest
             scope then has a say in such a scalar and its parts. A scalar that
             cannot be signed is in no image and is left out. */
         void add(const ValueView &present, const ValueView &released);
+        /** The same with what ``signed_form`` gave for each. A scalar that reads
+            its parts when it is signed has to be signed while they are read so. */
+        void add(const ValueTypeMetaData *schema, const std::optional<std::string> &present,
+                 const std::optional<std::string> &released);
+        /** What the scalar signs; nothing for one that cannot be signed. */
+        [[nodiscard]] static std::optional<std::string> signed_form(const ValueView &value);
         /** A duration of this many microseconds, wherever a scalar holds it. */
         void add_duration(std::int64_t present, std::int64_t released);
         void merge(const ReleasedForms &other);
@@ -78,18 +85,33 @@ namespace hgraph::manifest
     /** The innermost scope with any forms; null where nothing was read another way. */
     [[nodiscard]] HGRAPH_EXPORT const ReleasedFormsScope *active_released_forms() noexcept;
 
-    /** While it lives, ``encode_manifest_scalar`` writes the released forms. */
+    /** How ``encode_manifest_scalar`` writes scalars while the scope lives. A
+        scalar that keeps a source object reads its parts only then, so it has
+        no form: whoever reads one another way now asks ``sign_as_released``. */
     class HGRAPH_CLASS_EXPORT ReleasedSigningScope
     {
       public:
-        ReleasedSigningScope() noexcept;
+        /** ``released``: write the released forms. Otherwise only note a
+            part that is read another way. */
+        explicit ReleasedSigningScope(bool released) noexcept;
         ~ReleasedSigningScope();
         ReleasedSigningScope(const ReleasedSigningScope &) = delete;
         ReleasedSigningScope &operator=(const ReleasedSigningScope &) = delete;
 
+        [[nodiscard]] bool released() const noexcept { return released_; }
+        [[nodiscard]] bool differs() const noexcept { return differs_; }
+
       private:
-        bool enclosing_;
+        friend HGRAPH_EXPORT bool sign_as_released() noexcept;
+
+        ReleasedSigningScope *enclosing_;
+        bool                  released_;
+        bool                  differs_{false};
     };
+
+    /** Call where the two readings of a part that is being signed DIFFER: notes
+        that they do, and says whether the released one is wanted. */
+    [[nodiscard]] HGRAPH_EXPORT bool sign_as_released() noexcept;
 }  // namespace hgraph::manifest
 
 #endif  // HGRAPH_MANIFEST_RELEASED_FORMS_H

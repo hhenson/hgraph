@@ -271,10 +271,14 @@ namespace hgraph::python_bridge
         m.def("_distributed_pack_scalar", [](nb::handle object) {
             ReleasedReader reader;
             auto value = reader.read(object);
+            // A Python object that the scalar keeps is read here.
+            const ReleasedReadingScope packing{false};
             const auto bytes = to_binary_string(value.view());
             // A worker signs what it wires from this, so it needs to know the
             // durations that 0.9.41 read another way (hgraph#2650): those of
             // the scalar and, in an overload, of the call it came with.
+            for (const auto &[present, released] : packing.durations())
+                reader.duration(present, released);
             nb::list durations;
             const auto append = [&](const manifest::ReleasedForms &forms) {
                 for (const auto &[present, released] : forms.durations())

@@ -192,15 +192,21 @@ namespace hgraph::python_bridge
             Value value = convert();
             if (reading.differs())
             {
+                const auto form = [](const Value &read) {
+                    return read.has_value() ? manifest::ReleasedForms::signed_form(read.view())
+                                            : std::optional<std::string>{};
+                };
+                const auto present = form(value);
                 const ReleasedReadingScope again{true};
-                const Value released = convert();
-                if (value.has_value() && released.has_value()) { forms_.add(value.view(), released.view()); }
+                forms_.add(value.schema(), present, form(convert()));
                 durations_.insert(durations_.end(), reading.durations().begin(), reading.durations().end());
             }
             return value;
         }
 
         void merge(const manifest::ReleasedForms &forms) { forms_.merge(forms); }
+
+        void duration(std::int64_t present, std::int64_t released) { durations_.emplace_back(present, released); }
 
         [[nodiscard]] bool differs() const noexcept { return !forms_.empty() || !durations_.empty(); }
         /** A scalar beside one that differs: a part of it that looks like a

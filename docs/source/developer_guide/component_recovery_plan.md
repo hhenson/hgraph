@@ -197,8 +197,9 @@ an image of 0.9.41 (hgraph#2650):
 - *Reading.* The code that reads changed scalars reports each difference to the
   `ReleasedReadingScope` around it. Every reading of a scalar at wiring goes
   through a `ReleasedReader`: the arguments of a call, those of a Python node,
-  the defaults of an overload, and the target of a `const`. Where something
-  differed it reads the source again as 0.9.41 did. It collects both forms in
+  the defaults of an overload, the target of a `const`, and the constant key of
+  a `mesh_`. Where something differed it reads the source again as 0.9.41 did,
+  and signs each form under its own reading. It collects both forms in
   `manifest::ReleasedForms`, with each duration that differed, because the code of
   a graph can take a duration out of the scalar and wire it by itself.
 - *Wiring.* `manifest::ReleasedFormsScope` keeps the forms active while the call
@@ -207,10 +208,15 @@ an image of 0.9.41 (hgraph#2650):
   `spawn_` put the durations into the recipe of a worker, which wires its part
   with them.
 - *Signing.* Only a node in a component is signed. Where forms are active it
-  writes its contract twice, the second time in a `ReleasedSigningScope`, where
+  writes its contract twice, the second time in a released `ReleasedSigningScope`,
+  where
   `encode_manifest_scalar` writes the released form of a scalar at any depth.
   Two nodes that differ in a released form only are not shared, as they were not
   in 0.9.41.
+- *Kept objects.* A dataclass that is no `CompoundScalar` stays a Python object,
+  whose fields are read when they are used. So they are read by the signing
+  itself: the first contract notes a difference (`sign_as_released`), and the
+  second one reads as 0.9.41 did.
 - `NodeCheckpointIdentity::signature` has the scalars of 0.9.41. The owner of a
   child graph signs this one, so no other signature changes.
 - `NodeCheckpointIdentity::present_signature` has the present scalars, where they
@@ -229,8 +235,9 @@ one microsecond. These cases remain:
 - Where one call has a duration in float seconds and, inside another scalar, the
   exact duration that it is rounded to, both can sign the released form. An image
   of 0.9.41 is then refused.
-- A case of a `switch_` whose key is a duration in float seconds selects by the
-  present reading, so the image of 0.9.41 is refused if the two differ.
+- A case of a `switch_` selects by the present reading of its key. Where the key
+  is, or has in it, a duration in float seconds that is read differently, the
+  image of 0.9.41 is refused. No result may change silently.
 
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.

@@ -155,7 +155,7 @@ TEST_CASE("a released form is signed at any depth of a scalar, and only by a nod
     CHECK(manifest::active_released_forms() == &inner_scope);
     const auto present = signed_value(settings(4, 6));
     {
-        const manifest::ReleasedSigningScope signing;
+        const manifest::ReleasedSigningScope signing{true};
         CHECK(signed_value(settings(4, 6)) != present);
         const auto released = signed_value(settings(4, 6));
         const auto other = signed_value(settings(1, 6));
@@ -176,7 +176,7 @@ TEST_CASE("a released form is signed at any depth of a scalar, and only by a nod
     const auto as_read = signed_value(settings(9, 6));
     const auto by_enclosing = signed_value(settings(9, 7));
     const manifest::ReleasedFormsScope   whole_scope{whole};
-    const manifest::ReleasedSigningScope signing;
+    const manifest::ReleasedSigningScope signing{true};
     CHECK(signed_value(settings(9, 6)) != as_read);
     CHECK(signed_value(settings(9, 6)) == by_enclosing);
 }

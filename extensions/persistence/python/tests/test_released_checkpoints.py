@@ -24,7 +24,7 @@ from hgraph.nodes import keys_where_true, pass_through_node, where_true
 
 # A worker process gets this path too, and imports the module by its name.
 sys.path.append(str(Path(__file__).parent))
-from released_checkpoint_children import WorkerConfig, lasting_child  # noqa: E402
+from released_checkpoint_children import WorkerConfig, WorkerPlain, lasting_child, plain_child  # noqa: E402
 
 IMAGES = Path(__file__).with_name("released_checkpoints_0_9_41.json")
 VERSION_1_IMAGES = Path(__file__).with_name("released_checkpoints_0_8_27.json")
@@ -331,6 +331,7 @@ def nested(first, second):
 
 FLOATS = hg.TSL[hg.TS[float], hg.Size[2]]
 DURATION = hg.TS[timedelta]
+US = timedelta(microseconds=1)
 DURATIONS = hg.TSD[int, DURATION]
 KEYED = hg.TSD[str, hg.TSD[str, INT]]
 
@@ -393,6 +394,28 @@ class Outer(hg.CompoundScalar):
     config: Config
 
 
+@dataclasses.dataclass(frozen=True)
+class Periods(hg.CompoundScalar):
+    __module__ = MODULE
+
+    values: tuple[timedelta, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class Plain:
+    """No CompoundScalar: hgraph keeps the object, and reads a field when it uses it."""
+    __module__ = MODULE
+
+    period: timedelta
+
+
+@dataclasses.dataclass(frozen=True)
+class PlainOuter:
+    __module__ = MODULE
+
+    plain: Plain
+
+
 def period(ts: INT, config: Config) -> DURATION:
     return config.period
 
@@ -417,8 +440,58 @@ def duration(ts: INT, period: timedelta) -> DURATION:
     return period
 
 
-period, default_period, outer_period, periods, any_period, duration = map(
-    _node, (period, default_period, outer_period, periods, any_period, duration))
+def constant_period(ts: INT, config: hg.TS[Config]) -> DURATION:
+    return config.value.period
+
+
+def described(ts: hg.TS[hg.SCALAR], configs: object) -> hg.TS[str]:
+    return str(ts.value)
+
+
+def started_period(ts: INT, config: Config) -> DURATION:
+    return config.period
+
+
+def recorded_period(ts: INT, config: Config, state: hg.RECORDABLE_STATE[Pair] = None) -> DURATION:
+    state.a.value = ts.value
+    return config.period
+
+
+def key_count(ts: INT, by_key: KEYED) -> INT:
+    return len(by_key.value)
+
+
+(period, default_period, outer_period, periods, any_period, duration, constant_period, described, started_period,
+ recorded_period, key_count) = map(_node, (
+     period, default_period, outer_period, periods, any_period, duration, constant_period, described, started_period,
+     recorded_period, key_count))
+
+
+def started_period_start(config: Config):
+    pass
+
+
+def started_period_stop(config: Config):
+    pass
+
+
+started_period_start.__module__ = started_period_stop.__module__ = MODULE
+started_period.start(started_period_start)
+started_period.stop(started_period_stop)
+
+
+@hg.component(recordable_id="released-inner")
+def period_in_component(ts: INT, config: Config) -> DURATION:
+    return period(ts, config)
+
+
+@hg.operator
+def one_of(ts: INT, *configs: hg.TSL[hg.TS[Config], hg.SIZE]) -> DURATION: ...
+
+
+@hg.graph(overloads=one_of)
+def first_of(ts: INT, *configs: hg.TSL[hg.TS[Config], hg.SIZE]) -> DURATION:
+    return constant_period(ts, configs[0])
 
 
 @hg.graph
@@ -471,6 +544,41 @@ def printed(value):
         return duration(x, US)
 
     return compose
+
+
+def switched(value):
+    """The scalar is in the body of a case."""
+    return lambda x: described(hg.switch_(
+        x > hg.const(0), {True: lambda v: described(v, value), False: lambda v: described(v, 0)}, x), 0)
+
+
+def reduced(value):
+    return lambda x: x + hg.reduce(
+        lambda a, b: hg.len_(described(a, value)) + b, hg.const({"a": 1, "b": 2}, hg.TSD[str, INT]), 0)
+
+
+def selected(key):
+    """Which case one microsecond selects."""
+    return lambda x: described(hg.switch_(
+        hg.sample(x, hg.const(US, DURATION)),
+        {key: lambda v: described(v, 1), hg.DEFAULT: lambda v: described(v, 2)}, x), 0)
+
+
+def met(key):
+    """A mesh_ instance that asks for the constant key ``key``."""
+    @hg.graph
+    def instance(key_: hg.TS[timedelta]) -> INT:
+        return hg.switch_(key_ == hg.const(5 * US, DURATION), {
+            True: lambda k: hg.mesh_("released-mesh")[key] + hg.const(1),
+            False: lambda k: hg.const(1) + hg.const(1)}, key_)
+
+    return lambda x: x + hg.len_(hg.mesh_(
+        instance, __key_arg__="key_", __keys__=hg.const({5 * US}, hg.TSS[timedelta]), __name__="released-mesh"))
+
+
+def used(value, tp):
+    """Holds the constant ``value``, which is no part of the result."""
+    return lambda x: hg.merge(x, hg.filter_(hg.valid(hg.const(value, tp)), x))
 
 
 def beside(value):
@@ -594,17 +702,45 @@ CASES = {
     # A plain value for a **kwargs collector is a constant.
     "collected-config": (INT, DURATION, lambda x: collected(x, config=Config(1.001))),
     "collected-config-native": (INT, DURATION, printed(Config(1.001))),
+    "arguments-config": (INT, DURATION, lambda x: one_of(x, Config(1.001), Config(2.5))),
+    "node-config-constant": (INT, DURATION, lambda x: constant_period(x, Config(1.001))),
+    "node-config-start-stop": (INT, DURATION, lambda x: started_period(x, Config(1.001))),
+    "node-config-recordable": (INT, DURATION, lambda x: recorded_period(x, Config(1.001))),
+    "component-config": (INT, DURATION, lambda x: period_in_component(x, Config(1.001))),
+    "switched-config": (INT, hg.TS[str], switched(Config(1.001))),
+    "reduced-config": (INT, INT, reduced(Config(1.001))),
+    "mesh-key": (INT, INT, met(1.9e-6)),
+    # Each container of a scalar, and each shape of a constant.
+    "node-config-dict": (INT, hg.TS[str], lambda x: described(x, {"a": Config(1.001)})),
+    "node-config-dict-key": (INT, hg.TS[str], lambda x: described(x, {Config(1.001): 1})),
+    "node-config-set": (INT, hg.TS[str], lambda x: described(x, {Config(1.001)})),
+    "node-config-tuple-field": (INT, hg.TS[str], lambda x: described(x, Periods((1.001, 0.29)))),
+    "const-duration-tuple": (INT, INT, used((1.001, 0.29), hg.TS[tuple[timedelta, ...]])),
+    "const-duration-set": (INT, INT, used({1.001, 0.29}, hg.TSS[timedelta])),
+    "const-durations-by-key": (INT, INT, used({"a": 1.001}, hg.TSD[str, DURATION])),
+    "const-by-duration": (INT, INT, used({1.001: 1}, hg.TSD[timedelta, INT])),
+    "const-duration-list": (INT, INT, used((1.001, 0.29), hg.TSL[DURATION, hg.Size[2]])),
+    "node-quiet-key": (INT, INT, lambda x: key_count(x, {"a": {"b": None}, "c": {"d": 1}})),
+    # A plain dataclass is not converted when it is read.
+    "node-plain": (INT, hg.TS[str], lambda x: described(x, Plain(1.001))),
+    "node-plain-tuple": (INT, hg.TS[str], lambda x: described(x, (Plain(1.001),))),
+    "node-plain-dict": (INT, hg.TS[str], lambda x: described(x, {"a": Plain(1.001)})),
+    "node-plain-nested": (INT, hg.TS[str], lambda x: described(x, PlainOuter(Plain(1.001)))),
+    "collected-plain": (INT, DURATION, lambda x: collected(x, config=Plain(1.001))),
+    "const-plain": (INT, INT, used(Plain(1.001), hg.TS[Plain])),
     "mapped-config": (DICT, DURATIONS, mapped(Config(1.001))),
     "map-argument-config": (DICT, DURATIONS, lambda x: hg.map_(period, x, Config(1.001))),
     "dmap-config": (DICT, DURATIONS, distributed(period_in_graph, Config(1.001), in_process=True)),
     "dmap-process-config": (DICT, DURATIONS, distributed(lasting_child, WorkerConfig(1.001), in_process=False)),
+    "dmap-process-plain": (DICT, DURATIONS, distributed(plain_child, WorkerPlain(1.001), in_process=False)),
+    # Its image of 0.9.41 is refused: see the test of it below.
+    "switch-key": (INT, hg.TS[str], selected(1.9e-6)),
+    "switch-key-exact": (INT, hg.TS[str], selected(US)),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),
 }
 
-
-US = timedelta(microseconds=1)
 
 # A constant ticked on the first day, so a resumed run keeps the value that the
 # release gave it. A key that is new on the second day has the present one.
@@ -615,6 +751,9 @@ RESUMED = {
     "const-two-durations": [3 * US, 3 * US],
     "const-config": [timedelta(microseconds=1_000_999)] * 2,
     "collected-config": [timedelta(microseconds=1_000_999)] * 2,
+    "collected-plain": [timedelta(microseconds=1_000_999)] * 2,
+    "node-config-constant": [timedelta(microseconds=1_000_999)] * 2,
+    "arguments-config": [timedelta(microseconds=1_000_999)] * 2,
 }
 
 
@@ -654,7 +793,7 @@ def _check_loads(images, name, tmp_path):
     assert resumed == RESUMED.get(name, _run(name, first + second, 0)[len(first):])
 
 
-@pytest.mark.parametrize("name", CASES)
+@pytest.mark.parametrize("name", [name for name in CASES if name != "switch-key"])
 def test_an_image_of_0_9_41_loads(tmp_path, name):
     _check_loads(IMAGES, name, tmp_path)
 
@@ -719,6 +858,21 @@ def test_a_released_name_stands_for_a_specialization_with_the_same_fields(tmp_pa
     ("overload-config-beside-duration", lambda x: beside_another(x, Outer(Config(1.009)))),
     ("collected-config", lambda x: collected(x, config=Config(1.009))),
     ("collected-config-native", printed(Config(1.009))),
+    ("arguments-config", lambda x: one_of(x, Config(1.009), Config(2.5))),
+    ("node-config-start-stop", lambda x: started_period(x, Config(1.009))),
+    ("component-config", lambda x: period_in_component(x, Config(1.009))),
+    ("switched-config", switched(Config(1.009))),
+    ("mesh-key", met(2.9e-6)),
+    ("node-config-dict", lambda x: described(x, {"a": Config(1.009)})),
+    ("node-config-set", lambda x: described(x, {Config(1.009)})),
+    ("const-duration-set", used({1.009, 0.29}, hg.TSS[timedelta])),
+    ("const-durations-by-key", used({"a": 1.009}, hg.TSD[str, DURATION])),
+    ("node-quiet-key", lambda x: key_count(x, {"a": {"e": None}, "c": {"d": 1}})),
+    ("node-plain", lambda x: described(x, Plain(1.009))),
+    ("node-plain-nested", lambda x: described(x, PlainOuter(Plain(1.009)))),
+    ("collected-plain", lambda x: collected(x, config=Plain(1.009))),
+    ("const-plain", used(Plain(1.009), hg.TS[Plain])),
+    ("dmap-process-plain", distributed(plain_child, WorkerPlain(1.009), in_process=False)),
     ("mapped-config", mapped(Config(1.009))),
     ("dmap-config", distributed(period_in_graph, Config(1.009), in_process=True)),
     ("dmap-process-config", distributed(lasting_child, WorkerConfig(1.009), in_process=False)),
@@ -742,6 +896,7 @@ def test_a_changed_constant_is_refused(tmp_path, monkeypatch, name, op):
     ("const-config", constant_config(Config(timedelta(microseconds=1_000_999)))),
     ("node-config", lambda x: period(x, Config(timedelta(microseconds=1_000_999)))),
     ("collected-config", lambda x: collected(x, config=Config(timedelta(microseconds=1_000_999)))),
+    ("node-plain", lambda x: described(x, Plain(timedelta(microseconds=1_000_999)))),
     ("mapped-config", mapped(Config(timedelta(microseconds=1_000_999)))),
 ])
 def test_a_present_image_tells_apart_what_0_9_41_did_not(tmp_path, monkeypatch, name, op):
@@ -755,6 +910,17 @@ def test_a_present_image_tells_apart_what_0_9_41_did_not(tmp_path, monkeypatch, 
     monkeypatch.setitem(CASES, name, (*CASES[name][:2], op))
     with pytest.raises(Exception, match="component checkpoint"):
         _run(name, second, len(first), store, "day-2-changed", "day-1")
+
+
+def test_a_switch_key_in_float_seconds_that_reads_differently_is_refused(tmp_path):
+    """The operator's decision on hgraph#2650: which case is active would change."""
+    (tmp_path / "day-1").write_bytes(base64.b64decode(json.loads(IMAGES.read_text())["switch-key"]))
+    store = persistence.ComponentCheckpointStore(tmp_path)
+
+    with pytest.raises(Exception, match="component checkpoint"):
+        _run("switch-key", [3, 4], 2, store, "day-2", "day-1")
+    # Written as the duration that 0.9.41 read, it loads.
+    assert _run("switch-key-exact", [3, 4], 2, store, "day-2", "day-1") == ["3", "4"]
 
 
 def test_an_image_taken_after_a_released_one_loads(tmp_path):

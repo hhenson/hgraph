@@ -252,7 +252,7 @@ output_schema_of(const WiringInstance &instance) {
       return std::string{reinterpret_cast<const char *>(writer.bytes().data()), writer.size()};
     };
     const auto present = configuration();
-    const manifest::ReleasedSigningScope signing;
+    const manifest::ReleasedSigningScope signing{true};
     auto released = configuration();
     return released == present ? std::string{} : released;
   });
@@ -2425,10 +2425,11 @@ NodeCheckpointIdentity Wiring::checkpoint_identity_for(NodeBuilder &builder, std
   }
   return std::string{reinterpret_cast<const char *>(signature.bytes().data()), signature.size()};
   };
+  const manifest::ReleasedSigningScope noting{false};
   std::string present = contract();
   std::string released;
-  if (manifest::active_released_forms() != nullptr) {
-    const manifest::ReleasedSigningScope signing;
+  if (manifest::active_released_forms() != nullptr || noting.differs()) {
+    const manifest::ReleasedSigningScope signing{true};
     released = contract();
   }
   const bool reread = !released.empty() && released != present;
