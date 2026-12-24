@@ -165,11 +165,27 @@ Two that did so for 0.9.41 (hgraph#2634):
   overload with a policy is a separate node, so the policy is signed when given.
 - `eq_` and `ne_` over two fixed lists of one declared type wire one comparison
   per element pair and `all_`, also when an element was assembled from another
-  bundle type. That pair compares by field name in a node with the name and the
-  input types of `eq_tsb`. Its output in the image is kept until an input ticks,
-  so an unequal result that 0.9.41 gave for two such bundles lasts until then.
-  Lists that 0.9.41 could not compare by element, such as `TS[T]` beside
+  bundle type. An application's own `eq_` over the elements, or over a list
+  inside the list, applies there as it does anywhere else. Where hgraph's
+  `eq_tsb` would compare a pair of two bundle types, a node with its name and
+  input types compares them by field name instead. A list of `SIGNAL` can also
+  hold unrelated bundles, which stay with `eq_tsb` and are unequal. The output
+  of the comparison by name in the image is kept until an input ticks, so an
+  unequal result that 0.9.41 gave for two such bundles lasts until then. Lists
+  that 0.9.41 could not compare by element, such as `TS[T]` beside
   `TS[Optional[T]]`, compare whole in one node.
+
+  Two `TS[float]` elements of a list that declares `TS[Optional[float]]` compare
+  as `eq_` compares two `TS[float]`: within 1e-10, and infinity is not equal to
+  infinity.
+
+  Some images of such lists are still refused. 0.9.41 had one `eq_tsb` node for
+  every comparison of the same two bundles in the same order. The comparison by
+  name has another answer, so it needs a node of its own, and the graph has one
+  node more, where the component also compares the two bundles
+
+  - directly, with `eq_` or with `ne_`; or
+  - in two lists that declare different types.
 
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1.

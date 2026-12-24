@@ -231,6 +231,57 @@ named, unnamed, reordered, unnamed_reference, unnamed_list, named_by_key, unname
     _node, (named, unnamed, reordered, unnamed_reference, unnamed_list, named_by_key, unnamed_by_key))
 
 
+class Parity(hg.TimeSeriesSchema):
+    """Compared by the overload below. No other bundle here has these fields."""
+    __module__ = MODULE
+
+    p: hg.TS[int]
+    q: hg.TS[int]
+
+
+class Listed(hg.TimeSeriesSchema):
+    """A list of two of these has an overload of its own."""
+    __module__ = MODULE
+
+    m: hg.TS[int]
+    n: hg.TS[int]
+
+
+PARITY, UNNAMED_PARITY = hg.TSB[Parity], hg.TSB[hg.ts_schema(p=hg.TS[int], q=hg.TS[int])]
+LISTED, UNNAMED_LISTED = hg.TSB[Listed], hg.TSB[hg.ts_schema(m=hg.TS[int], n=hg.TS[int])]
+LISTED_LIST = hg.TSL[LISTED, hg.Size[2]]
+
+
+def eq_parity(lhs: PARITY, rhs: PARITY) -> hg.TS[bool]:
+    return lhs.p.value % 2 == rhs.p.value % 2
+
+
+def eq_listed(lhs: LISTED_LIST, rhs: LISTED_LIST) -> hg.TS[bool]:
+    return lhs[0].m.value % 2 == rhs[0].m.value % 2
+
+
+def parity(ts: INT) -> PARITY:
+    return {"p": ts.value, "q": 0}
+
+
+def unnamed_parity(ts: INT) -> UNNAMED_PARITY:
+    return {"p": ts.value, "q": 1}
+
+
+def listed(ts: INT) -> LISTED_LIST:
+    return {0: {"m": ts.value, "n": 0}, 1: {"m": 0, "n": 0}}
+
+
+def unnamed_listed(ts: INT) -> hg.TSL[UNNAMED_LISTED, hg.Size[2]]:
+    return {0: {"m": ts.value, "n": 1}, 1: {"m": 1, "n": 1}}
+
+
+for _overload in (eq_parity, eq_listed):
+    _overload.__module__ = MODULE
+    hg.compute_node(_overload, overloads=hg.eq_)
+parity, unnamed_parity, listed, unnamed_listed = map(_node, (parity, unnamed_parity, listed, unnamed_listed))
+
+
 def _zero():
     return PAIR.from_ts(a=hg.const(0), b=hg.const(0))
 
@@ -337,6 +388,10 @@ CASES = {
     "eq-optional": compared(OPTIONAL, lambda ts: ts, lambda ts: ts),
     "eq-windowed": compared(
         WINDOWED, windowed(WINDOWED), lambda ts: reordered_windowed_reference(windowed(REORDERED_WINDOWED)(ts))),
+    # An application's own eq_ compares the elements it takes.
+    "eq-overload": compared(PARITY, parity, unnamed_parity),
+    "ne-overload": compared(PARITY, unnamed_parity, parity, hg.ne_),
+    "eq-overload-on-list": compared(LISTED_LIST, listed, unnamed_listed),
     # Loaded all along: these show that the fixture is sound.
     "difference-dict": (DICT, DICT, lambda x: x - hg.filter_(hg.valid(x), x)),
     "filter-set": (SET, SET, lambda x: hg.filter_(hg.valid(x), x)),
