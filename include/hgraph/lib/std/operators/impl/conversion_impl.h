@@ -23,6 +23,7 @@
 #include <hgraph/types/subgraph_wiring.h>
 #include <hgraph/types/type_resolution.h>
 #include <hgraph/types/wired_fn.h>
+#include <hgraph/types/value/float_text.h>
 #include <hgraph/types/value/table_codec.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/value_conversion.h>
@@ -867,17 +868,7 @@ namespace hgraph::stdlib
         static void eval(In<"ts", TS<From>> ts, Out<TS<Str>> out)
         {
             if constexpr (std::same_as<From, Bool>) { out.set(Str{ts.value() ? "True" : "False"}); }
-            else if constexpr (std::same_as<From, Float>)
-            {
-                const Float value = ts.value();
-                std::string text  = fmt::format("{}", value);
-                if (text.find('.') == std::string::npos && text.find('e') == std::string::npos &&
-                    text.find("inf") == std::string::npos && text.find("nan") == std::string::npos)
-                {
-                    text += ".0";   // python float repr always shows the point
-                }
-                out.set(Str{std::move(text)});
-            }
+            else if constexpr (std::same_as<From, Float>) { out.set(Str{float_text(ts.value())}); }
             else { out.set(Str{fmt::format("{}", ts.value())}); }
         }
     };
