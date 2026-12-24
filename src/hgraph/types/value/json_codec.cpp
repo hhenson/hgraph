@@ -1595,7 +1595,7 @@ namespace hgraph
                     return;
                 case AtomicTag::Type:
                     json_detail::append_escaped(
-                        serialise_type_value(view.checked_as<TypeCarrier>()), out);
+                        encode_type_value(view.checked_as<TypeCarrier>()), out);
                     return;
                 case AtomicTag::ZonedTime:
                     json_detail::append_escaped(format_zoned_time(view.checked_as<ZonedTime>()), out);

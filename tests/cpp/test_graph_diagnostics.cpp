@@ -99,6 +99,29 @@ namespace
         static void eval(Out<TS<Optional<Int>>> out) { out.set(Null); }
     };
 
+    // A type too long for the codecs, which would not read it back.
+    struct DiagnosticsTypeSource
+    {
+        static constexpr auto name = "diagnostics_type_source";
+        static constexpr bool schedule_on_start = true;
+
+        static void eval(Out<TS<TypeCarrier>> out)
+        {
+            std::vector<std::pair<std::string, const TSValueTypeMetaData *>> fields;
+            for (int index = 0; index < 60; ++index)
+            {
+                fields.emplace_back("field_name_" + std::to_string(index), ts_type<TS<Int>>());
+            }
+            out.set(TypeCarrier::of_ts(TypeRegistry::instance().un_named_tsb(fields)));
+        }
+    };
+
+    struct DiagnosticsTypeGraph
+    {
+        static constexpr auto name = "diagnostics_type_graph";
+        static void compose(Wiring &w) { wire<DiagnosticsSink>(w, wire<DiagnosticsTypeSource>(w)); }
+    };
+
     struct DiagnosticsOptionalGraph
     {
         static constexpr auto name = "diagnostics_optional_graph";
@@ -890,4 +913,26 @@ TEST_CASE("diagnostics: table capture flattens nested TSDs through references")
     CHECK(static_cast<const arrow::StringArray &>(
               *publisher.output.frame.table->column(5)->chunk(0))
               .GetString(0) == "z");
+}
+
+TEST_CASE("diagnostics: a type renders as its name, however long")
+{
+    stdlib::register_standard_operators();
+    GraphDiagnostics diagnostics{GraphDiagnosticsOptions{
+        .recent_window = 4,
+        .capture_values = true,
+    }};
+
+    GraphExecutorBuilder builder;
+    builder.graph_builder(build_graph<DiagnosticsTypeGraph>())
+        .add_lifecycle_observer(&diagnostics);
+    GraphExecutorValue executor = builder.make_executor();
+    executor.view().run();
+
+    const GraphDiagnosticsSnapshot snapshot = diagnostics.snapshot();
+    const GraphDiagnosticEntry &type = entry_containing(snapshot, "diagnostics_type_source");
+    INFO(type.output.error);
+    CHECK(type.output.error.empty());
+    CHECK(type.output.json.size() > 1024);
+    CHECK(type.output.json.starts_with("\"ts:TSB{field_name_0:"));
 }

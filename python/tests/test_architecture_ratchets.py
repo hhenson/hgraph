@@ -259,7 +259,7 @@ RATCHETS: tuple[Ratchet, ...] = (
     # protobuf, because those are what the tools around a topic rely on.
     Ratchet(
         id="json-in-runtime",
-        baseline=14,
+        baseline=9,
         roots=("src/hgraph/runtime", "include/hgraph/runtime"),
         suffixes=(".h", ".cpp"),
         pattern=r"\b(?:to_json_string|from_json_string|bind_json_converter|BoundJsonConverter|JsonConverter|json_converter)\b",

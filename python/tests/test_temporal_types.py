@@ -1,4 +1,5 @@
 import datetime as dt
+import random
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -460,3 +461,30 @@ def test_zoned_text_keeps_the_seconds_of_a_local_mean_time_offset():
         [text] = eval_node(write, [instant], [zone])
         assert "1836-04-23T11:58:45-00:01:15" in text
         assert eval_node(read, [text]) == [zoned]
+
+
+def test_scaling_a_timedelta_by_a_float_is_pythons():
+    # Python rounds the exact result once, half to even (hgraph#2289).
+    counts = [1266427604390202, -2497164705525, 9007199254740993, 2**53 + 1, 3, 5, -7, 1]
+    factors = [1.359, 0.7, 1.0, 0.1, 0.5, 0.5, 0.5, 2.5]
+    choose = random.Random(2289)
+    for _ in range(4000):
+        counts.append(choose.randint(-(10 ** choose.randint(1, 16)), 10 ** choose.randint(1, 16)))
+        factors.append(choose.choice([-1, 1]) * choose.choice([
+            choose.uniform(0.01, 10.0),
+            round(choose.uniform(0.01, 10.0), choose.randint(1, 4)) or 1.0,
+            choose.randint(1, 64) / 2 ** choose.randint(0, 6),
+            2.0 ** choose.randint(-5, 5),
+        ]))
+    deltas = [dt.timedelta(microseconds=count) for count in counts]
+
+    @hg.graph
+    def scale(value: hg.TS[dt.timedelta], factor: hg.TS[float]) -> hg.TSL[hg.TS[dt.timedelta], hg.Size[2]]:
+        return hg.TSL.from_ts(value * factor, value / factor)
+
+    out = eval_node(scale, deltas, factors)
+    for delta, factor, row in zip(deltas, factors, out, strict=True):
+        assert (row[0], row[1]) == (delta * factor, delta / factor), (delta, factor)
+
+    longest = dt.timedelta(microseconds=2**63 - 1)
+    assert eval_node(hg.mul_, [longest], [1.0]) == [longest]

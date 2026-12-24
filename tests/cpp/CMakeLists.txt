@@ -405,6 +405,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_reference_transparency_owners.cpp
     test_type_registry.cpp
     test_value.cpp
+    test_writable_elements.cpp
     test_value_builder.cpp
     test_value_visitor.cpp
     test_value_types.cpp

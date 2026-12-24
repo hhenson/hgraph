@@ -5,6 +5,7 @@
 #include <hgraph/runtime/executor.h>
 #include <hgraph/runtime/graph.h>
 #include <hgraph/runtime/node.h>
+#include <hgraph/types/metadata/type_names.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/series.h>
@@ -562,6 +563,16 @@ namespace hgraph
 
         void append_json_string(std::string &target, std::string_view value);
 
+        // Text to look at, not to read back: a type of any length has one,
+        // where the JSON codec refuses a name its reader would not accept.
+        [[nodiscard]] std::string leaf_json(const ValueView &value)
+        {
+            if (!value.holds_alternative<TypeCarrier>()) { return to_json_string(value); }
+            std::string text;
+            append_json_string(text, serialise_type_value(value.checked_as<TypeCarrier>()));
+            return text;
+        }
+
         [[nodiscard]] std::uint64_t resolve_target_node(
             void *context, const TSOutputView &output)
         {
@@ -618,7 +629,7 @@ namespace hgraph
                         break;
                     }
                     result.push_back(
-                        to_json_string(dictionary.key_at_slot(child_id)));
+                        leaf_json(dictionary.key_at_slot(child_id)));
                     current = dictionary.at_slot(child_id);
                 }
                 else
@@ -798,7 +809,7 @@ namespace hgraph
                 {
                     if (!dictionary.slot_occupied(slot)) { continue; }
                     const std::string key_text =
-                        to_json_string(dictionary.key_at_slot(slot));
+                        leaf_json(dictionary.key_at_slot(slot));
                     auto child_path = source_path;
                     if (!key_text.empty() && key_text.front() == '"')
                     {
@@ -868,7 +879,7 @@ namespace hgraph
                     if (!dictionary.slot_occupied(slot)) { continue; }
                     auto child_path = source_path;
                     const std::string key_text =
-                        to_json_string(dictionary.key_at_slot(slot));
+                        leaf_json(dictionary.key_at_slot(slot));
                     if (!key_text.empty() && key_text.front() == '"')
                     {
                         child_path.push_back(key_text);
@@ -1048,7 +1059,7 @@ namespace hgraph
                         append_json_string(target, rendered.str());
                     }
 #endif
-                    else { target += to_json_string(atomic); }
+                    else { target += leaf_json(atomic); }
                 },
                 [&](TupleView tuple) {
                     append_sequence_json(target, tuple, evaluation_time,
@@ -1094,7 +1105,7 @@ namespace hgraph
                     {
                         if (!std::exchange(first, false)) { target.push_back(','); }
                         auto child_path = source_path;
-                        child_path.push_back(to_json_string(element));
+                        child_path.push_back(leaf_json(element));
                         append_diagnostic_json(target, element,
                                                evaluation_time, depth + 1,
                                                child_path, recorder);
@@ -1107,7 +1118,7 @@ namespace hgraph
                     for (const auto [key, child] : map)
                     {
                         if (!std::exchange(first, false)) { target.push_back(','); }
-                        const std::string key_text = to_json_string(key);
+                        const std::string key_text = leaf_json(key);
                         if (!key_text.empty() && key_text.front() == '"')
                         {
                             target += key_text;

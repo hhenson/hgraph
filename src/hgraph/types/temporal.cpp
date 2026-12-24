@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -361,57 +362,112 @@ namespace hgraph
             return registry;
         }
 
-        [[nodiscard]] std::int64_t round_to_int64(long double value,
-                                                  std::string_view operation)
+        [[nodiscard]] std::uint64_t magnitude(std::int64_t value) noexcept
         {
-            if (!std::isfinite(value))
-            {
-                throw std::overflow_error(std::string{operation} + " overflow");
-            }
-            if (value < static_cast<long double>(
-                            std::numeric_limits<std::int64_t>::min()) -
-                            0.5L ||
-                value > static_cast<long double>(
-                            std::numeric_limits<std::int64_t>::max()) +
-                            0.5L)
-            {
-                throw std::overflow_error(std::string{operation} + " overflow");
-            }
-
-            const long double base = std::floor(value);
-            const long double fraction = value - base;
-            long double rounded = base;
-            if (fraction > 0.5L ||
-                (fraction == 0.5L &&
-                 std::fmod(std::fabs(base), 2.0L) == 1.0L))
-            {
-                rounded += 1.0L;
-            }
-            if (rounded < static_cast<long double>(
-                              std::numeric_limits<std::int64_t>::min()) ||
-                rounded > static_cast<long double>(
-                              std::numeric_limits<std::int64_t>::max()))
-            {
-                throw std::overflow_error(std::string{operation} + " overflow");
-            }
-            return static_cast<std::int64_t>(rounded);
+            const auto bits = static_cast<std::uint64_t>(value);
+            return value < 0 ? std::uint64_t{0} - bits : bits;
         }
 
+        [[nodiscard]] std::int64_t signed_count(std::uint64_t value, bool negative, std::string_view operation)
+        {
+            constexpr std::uint64_t limit = std::uint64_t{1} << 63;
+            if (value > limit || (value == limit && !negative))
+            {
+                throw std::overflow_error(std::string{operation} + " overflow");
+            }
+            return static_cast<std::int64_t>(negative ? std::uint64_t{0} - value : value);
+        }
+
+        /** ``quotient`` plus the fraction ``remainder / divisor``, to the
+            nearest integer with ties to even; ``remainder < divisor``. */
+        [[nodiscard]] std::int64_t rounded_count(std::uint64_t quotient, std::uint64_t remainder,
+                                                 std::uint64_t divisor, bool negative, std::string_view operation)
+        {
+            const std::uint64_t to_next = divisor - remainder;
+            const bool up = remainder > to_next || (remainder == to_next && (quotient & 1) != 0);
+            // Not from the largest quotient, which would wrap to zero.
+            if (up && quotient != std::numeric_limits<std::uint64_t>::max()) { ++quotient; }
+            return signed_count(quotient, negative, operation);
+        }
+
+        /** A finite, non-zero double's magnitude, exactly:
+            ``odd * 2**exponent`` with ``odd`` odd and below 2**53. */
+        struct ExactDouble
+        {
+            std::uint64_t odd;
+            int           exponent;
+        };
+
+        [[nodiscard]] ExactDouble exact_magnitude(double value) noexcept
+        {
+            int        exponent = 0;
+            const auto scaled   = static_cast<std::uint64_t>(std::ldexp(std::frexp(std::fabs(value), &exponent), 53));
+            const int  zeros    = std::countr_zero(scaled);
+            return {scaled >> zeros, exponent - 53 + zeros};
+        }
+
+        // Scaling a count by a double is exact integer arithmetic rounded
+        // once, as Python's ``timedelta`` does it. Floating point would round
+        // twice, first to its own precision, and ``long double`` has a
+        // different precision on each platform.
         [[nodiscard]] std::int64_t rounded_product(std::int64_t value,
                                                    double factor)
         {
+            constexpr std::string_view operation = "temporal multiplication";
             if (!std::isfinite(factor))
             {
                 throw std::invalid_argument("temporal factor must be finite");
             }
-            const long double product =
-                static_cast<long double>(value) * static_cast<long double>(factor);
-            return round_to_int64(product, "temporal multiplication");
+            if (value == 0 || factor == 0.0) { return 0; }
+
+            const bool negative       = (value < 0) != (factor < 0);
+            const auto count          = magnitude(value);
+            const auto [odd, exponent] = exact_magnitude(factor);
+
+            // count * odd, at most 2**116, as high * 2**64 + low.
+            constexpr std::uint64_t half = 0xffff'ffffULL;
+            const std::uint64_t     cross = (count & half) * (odd >> 32) + (((count & half) * (odd & half)) >> 32);
+            const std::uint64_t     inner = (count >> 32) * (odd & half) + (cross & half);
+            const std::uint64_t     high  = (count >> 32) * (odd >> 32) + (cross >> 32) + (inner >> 32);
+            const std::uint64_t     low   = count * odd;
+
+            if (exponent >= 0)
+            {
+                if (high != 0 || exponent >= std::countl_zero(low) + 1)
+                {
+                    throw std::overflow_error(std::string{operation} + " overflow");
+                }
+                return signed_count(low << exponent, negative, operation);
+            }
+
+            const int shift = -exponent;
+            if (shift > 117) { return 0; }  // below a half
+            if (shift > 64)
+            {
+                const int           above     = shift - 64;
+                const std::uint64_t divisor   = std::uint64_t{1} << above;
+                const std::uint64_t quotient  = high >> above;
+                // The low word only decides between a tie and just above one:
+                // keep it as one sticky bit under the high remainder.
+                const std::uint64_t remainder = ((high & (divisor - 1)) << 1) | (low != 0 ? 1 : 0);
+                return rounded_count(quotient, remainder, divisor << 1, negative, operation);
+            }
+            if (shift == 64)
+            {
+                constexpr std::uint64_t tie = std::uint64_t{1} << 63;
+                const bool              up  = low > tie || (low == tie && (high & 1) != 0);
+                return signed_count(high + (up ? 1 : 0), negative, operation);
+            }
+            if ((high >> shift) != 0) { throw std::overflow_error(std::string{operation} + " overflow"); }
+            const std::uint64_t divisor  = std::uint64_t{1} << shift;
+            const std::uint64_t quotient = (high << (64 - shift)) | (low >> shift);
+            return rounded_count(quotient, low & (divisor - 1), divisor, negative, operation);
         }
 
         [[nodiscard]] std::int64_t rounded_ratio(std::int64_t value,
                                                  double divisor)
         {
+            constexpr std::string_view operation = "temporal division";
             if (divisor == 0.0)
             {
                 throw std::invalid_argument("division by zero");
@@ -420,11 +476,31 @@ namespace hgraph
             {
                 throw std::invalid_argument("temporal divisor must not be NaN");
             }
-            if (std::isinf(divisor)) { return 0; }
-            const long double quotient =
-                static_cast<long double>(value) /
-                static_cast<long double>(divisor);
-            return round_to_int64(quotient, "temporal division");
+            if (value == 0 || std::isinf(divisor)) { return 0; }
+
+            const bool negative       = (value < 0) != (divisor < 0);
+            const auto count          = magnitude(value);
+            const auto [odd, exponent] = exact_magnitude(divisor);
+            if (exponent >= 0)
+            {
+                // From 2**64 the quotient is at most a half, which ties to 0.
+                if (exponent >= std::countl_zero(odd) + 1) { return 0; }
+                const std::uint64_t whole = odd << exponent;
+                return rounded_count(count / whole, count % whole, whole, negative, operation);
+            }
+
+            // Long division, one binary place of the divisor at a time.
+            std::uint64_t quotient  = count / odd;
+            std::uint64_t remainder = count % odd;
+            for (int place = 0; place < -exponent; ++place)
+            {
+                if ((quotient >> 63) != 0) { throw std::overflow_error(std::string{operation} + " overflow"); }
+                remainder <<= 1;
+                const bool one = remainder >= odd;
+                quotient       = (quotient << 1) | (one ? 1 : 0);
+                if (one) { remainder -= odd; }
+            }
+            return rounded_count(quotient, remainder, odd, negative, operation);
         }
 
         [[nodiscard]] std::int64_t rounded_integer_ratio(
@@ -440,10 +516,6 @@ namespace hgraph
             const std::int64_t remainder = value % divisor;
             if (remainder == 0) { return quotient; }
 
-            const auto magnitude = [](std::int64_t number) {
-                const std::uint64_t bits = static_cast<std::uint64_t>(number);
-                return number < 0 ? std::uint64_t{0} - bits : bits;
-            };
             const std::uint64_t remainder_magnitude = magnitude(remainder);
             const std::uint64_t divisor_magnitude = magnitude(divisor);
             const bool above_half =

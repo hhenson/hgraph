@@ -270,7 +270,7 @@ TEST_CASE("mutable map: a default compact value compares and hashes (hgraph#2287
     CHECK_NOTHROW(map.view().hash());
 }
 
-TEST_CASE("mutable map: value() on a type that cannot be edited in place adds no entry (hgraph#2287)")
+TEST_CASE("mutable map: value() adds a default entry of a compact type and returns it (hgraph#2287)")
 {
     using namespace hgraph;
     auto       &registry = TypeRegistry::instance();
@@ -278,10 +278,12 @@ TEST_CASE("mutable map: value() on a type that cannot be edited in place adds no
     const auto *set_meta = registry.set(int_meta);
     Value       map      = make_mutable_map(int_meta, set_meta);
     const Value key{std::int32_t{1}};
+    const Value empty{ValuePlanFactory::instance().type_for(set_meta)};
     {
-        auto mutation = map.as_map().begin_mutation();
-        REQUIRE_THROWS_AS(mutation.value(key.view()), std::logic_error);
+        // It added the entry and then threw.
+        const auto mutation = map.as_map().begin_mutation();
+        CHECK(mutation.value(key.view()).equals(empty.view()));
     }
-    CHECK(map.as_map().size() == 0);
-    CHECK_FALSE(map.as_map().contains(key.view()));
+    CHECK(map.as_map().size() == 1);
+    CHECK(map.as_map().at(key.view()).equals(empty.view()));
 }
