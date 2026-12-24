@@ -516,8 +516,17 @@ The Python bridge keeps the last such probe of a graph, so that the selected
 overload takes it and the body is composed once. A body reads more than its
 input schemas while it is composed, such as the current ``DataEnvironment`` and
 service paths, so the probe serves only the use it was made for. It is reused
-only under the same top-level wiring, and it is dropped when the caller wires
-the graph inline instead, as ``map_`` over a fixed-size ``TSL`` does (#2632).
+only under the same root (``Wiring::root_identity``): the ``TopLevel`` wiring of
+a run, of a lowered graph, or of a ``spawn_`` or ``dmap_`` worker, or the
+``live_subgraph`` of a child composed during evaluation. A child wiring has the
+root of its parent, and so has the detached context of a probe. The native
+wirings carry it, so it holds where no Python graph runs on the root itself, as
+in the worker of a ``dmap_`` over a ``TSD``, and it is never a notebook session
+that is open around the composition.
+When the caller wires the graph inline instead, as ``map_`` over a fixed-size
+``TSL`` does, no use may take the probe any more. It then only answers for the
+output schema, which the input schemas determine, so nested inline uses compose
+each level a constant number of times (#2632).
 
 Failure reports
 ~~~~~~~~~~~~~~~

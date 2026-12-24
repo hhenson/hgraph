@@ -3,6 +3,7 @@
 
 #include <spdlog/sinks/stdout_color_sinks.h>
 
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -67,7 +68,15 @@ namespace hgraph::log
         std::shared_ptr<spdlog::logger> make_default_logger()
         {
             if (auto existing = spdlog::get("hgraph")) { return existing; }
-            return spdlog::stdout_color_mt("hgraph");
+            // Not spdlog::stdout_color_mt: a template is a weak symbol, which
+            // macOS may bind to the copy of another library in the process.
+            // That copy registers in a registry of its own, and then neither
+            // get() above nor drop() below finds the logger. The functions
+            // used here all belong to the spdlog this library links.
+            auto created = std::make_shared<spdlog::logger>(
+                "hgraph", std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
+            spdlog::initialize_logger(created);
+            return created;
         }
     }  // namespace
 

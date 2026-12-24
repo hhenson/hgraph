@@ -221,7 +221,8 @@ def publish_tsd_to_delta_table(
 
     frame, frame_schema = _tsd_to_frame_batched(
         tsd, max_rows=max_rows, flush_period=flush_period,
-        table_name=table_name, destination=destination)
+        table_name=table_name,
+        destination=None if stock_writers is None else destination)
     written = delta_write_adaptor_raw(
         path=cache_location,
         table=target,

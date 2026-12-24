@@ -368,6 +368,11 @@ Each entry names the layer that owns the rule:
   and JSON reached the internal paths twice because of it. (The floor fell
   from 10 to 9 when the RFC 0026 Fabric extension and its notification codec
   were removed, hgraph#2092.)
+* spdlog factory templates (#2632): ``spdlog::stdout_color_mt`` and its kin are
+  weak symbols. macOS may bind one to the copy of another library in the
+  process, which registers the logger in a registry hgraph never reads.
+  ``runtime/logger.cpp`` makes the logger itself and calls
+  ``spdlog::initialize_logger``; the ratchet holds the factories at zero.
 
 The test fails when a count moves in either direction. A rise is a new copy
 of a rule that already has an owner: fix it at the owning layer, or record the

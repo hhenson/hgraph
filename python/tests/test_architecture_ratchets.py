@@ -286,6 +286,18 @@ RATCHETS: tuple[Ratchet, ...] = (
         "binary codecs. What hgraph encodes onto Kafka, an external boundary, "
         "is JSON, Avro or protobuf",
     ),
+    Ratchet(
+        id="spdlog-factory-templates",
+        baseline=0,
+        roots=("src/hgraph", "include/hgraph", "python", "extensions"),
+        suffixes=(".h", ".cpp"),
+        pattern=r"\bspdlog::(?:create(?:_async(?:_nb)?)?\s*<|\w+_(?:mt|st)\s*[<(])",
+        owner="runtime/logger.cpp makes the logger and hands it to "
+        "spdlog::initialize_logger. A spdlog factory is a template, so a weak "
+        "symbol, which macOS may bind to the copy of another library in the "
+        "process. That copy has a registry of its own, and spdlog::get and "
+        "drop do not see the logger (#2632)",
+    ),
 )
 
 

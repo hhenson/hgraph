@@ -54,12 +54,16 @@ def _current_wiring():
 def _top_level_wiring():
     """The wiring of the run that is being composed, or ``None``.
 
-    The innermost entry that owns its wiring. An outer run or an open notebook
-    session is below it; the borrowed wirings of nested graphs are above it.
+    The root of a lowered graph or of a worker belongs to C++: its entry is the
+    handle a Python graph borrows. There is none when C++ wires nodes of its own
+    on the root and only a child of it runs Python, as the worker of a ``dmap_``
+    over a ``TSD`` does, or a child composed during evaluation. An outer run or
+    an open notebook session further down the stack is not the answer then.
     """
+    root = getattr(_wiring_stack[-1], "_root_identity", 0) if _wiring_stack else 0
     return next(
         (wiring for wiring in reversed(_wiring_stack)
-         if getattr(wiring, "_is_top_level", False)), None)
+         if getattr(wiring, "_is_top_level", False) and wiring.identity() == root), None)
 
 
 def is_realtime():

@@ -1,4 +1,5 @@
 import inspect
+import os
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -211,6 +212,113 @@ def test_a_run_does_not_take_the_output_probe_of_an_earlier_run(in_session):
         assert hg.eval_node(_map_over_dict(scaled), [{"a": 1}]) == [{"a": 3}]
 
 
+@pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
+def test_a_lowered_graph_does_not_take_the_probe_of_an_earlier_one(in_session):
+    from contextlib import nullcontext
+
+    import pyarrow as pa
+    from hgraph.notebook import session
+
+    scaled, choice = _graph_that_reads_a_wiring_choice()
+
+    @hg.graph
+    def over_list(value: hg.TS[int]) -> hg.TS[int]:
+        return hg.map_(scaled, hg.TSL.from_ts(value))[0]
+
+    @hg.graph
+    def over_dict(value: hg.TS[int]) -> hg.TS[int]:
+        return hg.map_(scaled, hg.TSD.from_ts(only=value))["only"]
+
+    frame = pa.table({"date": [hg.MIN_ST], "value": [1]})
+    with session() if in_session else nullcontext():
+        for factor, graph in ((2, over_list), (3, over_dict), (4, over_list), (5, over_dict)):
+            choice["factor"] = factor
+            assert hg.lower(graph)(frame)["value"].to_pylist() == [factor]
+
+
+def _note_wiring_roots(file, place):
+    root = wiring_core._top_level_wiring()
+    with open(file, "a") as stream:
+        stream.write(f"{place} {None if root is None else root.identity()}\n")
+
+
+@hg.graph
+def _nested_that_notes_its_root(value: hg.TS[int], file: str) -> hg.TS[int]:
+    _note_wiring_roots(file, "nested")
+    return value
+
+
+@hg.graph
+def _notes_its_root(value: hg.TS[int], file: str) -> None:
+    with open(file, "a") as stream:
+        stream.write(f"own {wiring_core._current_wiring().identity()}\n")
+    _note_wiring_roots(file, "root")
+    hg.null_sink(hg.map_(
+        lambda value: _nested_that_notes_its_root(value, file),
+        hg.TSD.from_ts(only=value)))
+
+
+def _lower_a_graph(file):
+    import pyarrow as pa
+
+    hg.lower(_notes_its_root)(
+        pa.table({"date": [hg.MIN_ST], "value": [1]}), file=file)
+
+
+def _spawn_a_graph(file):
+    @hg.graph
+    def app():
+        hg.spawn_(_notes_its_root, hg.const(1), file=file)
+
+    hg.run_graph(app, end_time=hg.MIN_ST + hg.MIN_TD)
+
+
+@pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
+@pytest.mark.parametrize("run", [
+    pytest.param(_lower_a_graph, id="lower"),
+    pytest.param(_spawn_a_graph, id="spawn", marks=pytest.mark.integration),
+])
+def test_the_native_root_of_a_graph_is_its_top_level_wiring(tmp_path, run, in_session):
+    from contextlib import nullcontext
+
+    from hgraph.notebook import session
+
+    file = tmp_path / "roots"
+    with session() if in_session else nullcontext():
+        run(str(file))
+
+    lines = [line.split() for line in file.read_text().splitlines()]
+    assert {place for place, _ in lines} == {"own", "root", "nested"}
+    own = None
+    for place, identity in lines:
+        own = identity if place == "own" else own
+        assert identity == own, lines
+
+
+@hg.graph
+def _notes_its_root_in_a_keyed_child(value: hg.TS[int], file: str) -> hg.TS[int]:
+    _note_wiring_roots(file, "child")
+    return value
+
+
+@pytest.mark.parametrize("in_process", [
+    True, pytest.param(False, marks=pytest.mark.integration)], ids=["in_process", "worker"])
+def test_the_run_around_a_keyed_dmap_child_is_not_its_top_level_wiring(tmp_path, in_process):
+    """C++ wires the child of a worker below a root that no Python graph runs on."""
+    from hgraph.notebook import session
+
+    file = tmp_path / "roots"
+
+    @hg.graph
+    def app(values: hg.TSD[str, hg.TS[int]]) -> hg.TSD[str, hg.TS[int]]:
+        return hg.dmap_(_notes_its_root_in_a_keyed_child, values, file=str(file),
+                        in_process=in_process)
+
+    with session():
+        assert hg.eval_node(app, [{"a": 1}]) == [{"a": 1}]
+    assert set(file.read_text().splitlines()) == {"child None"}
+
+
 def test_a_map_does_not_take_the_output_probe_of_an_earlier_map():
     scaled, choice = _graph_that_reads_a_wiring_choice()
 
@@ -224,6 +332,104 @@ def test_a_map_does_not_take_the_output_probe_of_an_earlier_map():
         return hg.map_(scaled, keyed)
 
     assert hg.eval_node(app, [{0: 1}], [{"a": 1}]) == [{"a": 3}]
+
+
+@pytest.mark.parametrize("inner", ["list", "dict", "mixed"])
+def test_nested_maps_compose_a_graph_in_proportion_to_their_depth(inner):
+    count = 0
+
+    @hg.graph
+    def leaf(value: hg.TS[int]) -> hg.TS[int]:
+        nonlocal count
+        count += 1
+        return value + 1
+
+    def over(func, use_list):
+        @hg.graph
+        def nested(value: hg.TS[int]) -> hg.TS[int]:
+            if use_list:
+                return hg.map_(func, hg.TSL.from_ts(value))[0]
+            return hg.map_(func, hg.TSD.from_ts(only=value))["only"]
+
+        return nested
+
+    counts = []
+    for depth in (2, 4, 8):
+        graph, count = leaf, 0
+        for level in range(depth):
+            graph = over(graph, inner == "list" or (inner == "mixed" and level % 2))
+        assert hg.eval_node(graph, [1]) == [2]
+        counts.append(count)
+
+    assert all(composed <= depth + 1 for composed, depth in zip(counts, (2, 4, 8))), counts
+
+
+_compositions_file = None
+
+
+@hg.graph
+def _counted_leaf(value: hg.TS[int]):
+    with open(_compositions_file, "a") as stream:
+        stream.write("leaf\n")
+    return value + 1
+
+
+def _over(func, use_list):
+    # Without an output annotation each map_ has to probe for the output.
+    @hg.graph
+    def nested(value: hg.TS[int]):
+        if use_list:
+            return hg.map_(func, hg.TSL.from_ts(value))[0]
+        return hg.map_(func, hg.TSD.from_ts(only=value))["only"]
+
+    return nested
+
+
+def _chain_of_maps(use_list, depth=8):
+    chain = [_counted_leaf]
+    for _ in range(depth):
+        chain.append(_over(chain[-1], use_list))
+    return chain
+
+
+# Made once: a function that is new in each composition has no probe to reuse.
+_NESTED_MAPS = {use_list: _chain_of_maps(use_list) for use_list in (True, False)}
+
+
+@hg.graph
+def _worker_of_nested_maps(
+        value: hg.TS[int], file: str, depth: int, use_list: bool) -> hg.TS[int]:
+    global _compositions_file
+    _compositions_file = f"{file}.{os.getpid()}"
+    return _NESTED_MAPS[use_list][depth](value)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("in_session", [False, True], ids=["alone", "session"])
+@pytest.mark.parametrize("use_list", [True, False], ids=["list", "dict"])
+def test_nested_maps_in_a_dmap_worker_compose_in_proportion_to_their_depth(
+        tmp_path, use_list, in_session):
+    from contextlib import nullcontext
+
+    from hgraph.notebook import session
+
+    counts = {}
+    for depth in (2, 4, 8):
+        file = tmp_path / str(depth)
+
+        @hg.graph
+        def app(values: hg.TSD[str, hg.TS[int]]) -> hg.TSD[str, hg.TS[int]]:
+            return hg.dmap_(_worker_of_nested_maps, values, file=str(file),
+                            depth=depth, use_list=use_list, __workers__=1)
+
+        with session() if in_session else nullcontext():
+            assert hg.eval_node(app, [{"a": 1}]) == [{"a": 2}]
+        # Both the caller and the worker compose the graph.
+        written = sorted(tmp_path.glob(f"{depth}.*"))
+        assert len(written) == 2
+        counts[depth] = [len(path.read_text().splitlines()) for path in written]
+
+    assert all(max(composed) <= depth + 1 for depth, composed in counts.items()), counts
 
 
 def test_a_run_does_not_take_the_probe_of_a_run_that_failed_to_wire():
