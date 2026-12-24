@@ -1653,7 +1653,7 @@ namespace hgraph::python_bridge
         },
         nb::arg("state"), nb::arg("name"), nb::arg("args") = nb::tuple(), nb::arg("kwargs") = nb::dict(),
         nb::arg("output_type") = nb::none());
-    // The state of a spawn_ worker, while its stage is being composed.
+    // The state of a spawn_ or dmap_ worker, while its graph is being composed.
     m.def(
         "_evaluate_const",
         [evaluate_const](const PyRuntimeGlobalState &state, const std::string &name, nb::tuple args,

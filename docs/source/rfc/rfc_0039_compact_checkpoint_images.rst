@@ -417,6 +417,11 @@ and the two places that need it read it:
   component therefore still learns at wiring that a child cannot be recovered,
   which is where a component learns everything else.
 
+A scalar configuration with no canonical form, such as one that holds a Python
+type or enum, is such a refusal. Every node signs its configuration through
+``sign_scalar_configuration``, which says so; a node that signs a value itself
+must not let another error out, because that would stop the worker from wiring.
+
 Protocol
 ~~~~~~~~
 
