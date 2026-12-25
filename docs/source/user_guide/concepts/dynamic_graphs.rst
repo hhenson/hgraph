@@ -221,6 +221,9 @@ Sometimes we only want a new graph instantiated if the value of the selector cha
 may wish to cause the graph to be re-loaded if the selector changes, to do this use the ``reload_on_ticked``
 kwarg and set it to ``True`` (the default is ``False``).
 
+If the selector loses its value, the running graph is stopped and the result becomes invalid. When the selector
+has a value again a new graph is started, with new state, even if the value is the same as before.
+
 An example of how this can be useful is for things like order management where a collection of order requests are
 collected, then using a combination of ``map_`` and ``switch_`` the orders can be split up and then using the switch
 the correct graph for the type of order can be instantiated and the order can be correctly handled.

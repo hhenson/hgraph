@@ -330,6 +330,10 @@ void reset_switch_output(const NodeView &view, const SwitchNodeContext &context,
   }
 
   if (context.spec.output_mode == SwitchOutputMode::RefCopy) {
+    // With no token published there is nothing to withdraw.
+    if (!output.valid() || output.value().checked_as<TimeSeriesReference>().is_empty()) {
+      return;
+    }
     Value empty{TimeSeriesReference{}};
     auto mutation = output.begin_mutation(evaluation_time);
     static_cast<void>(mutation.move_value_from(std::move(empty)));
@@ -539,8 +543,11 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
                      SwitchNodeStorage &storage,
                      const SwitchBranch &branch, Value key,
                      DateTime evaluation_time) {
-  const std::size_t next_slot =
-      storage.active_slot.has_value() ? 1U - *storage.active_slot : 0U;
+  // With no active branch the retired one, if any, is replaced: a key that
+  // lost its value can have stopped a branch in either slot.
+  const std::size_t next_slot = storage.active_slot.has_value()
+                                    ? 1U - *storage.active_slot
+                                    : storage.previous_slot.value_or(0U);
 
   // This slot contains the graph retired on the previous switch. Its
   // stop phase has already completed, so it can now be destructed and
@@ -629,8 +636,15 @@ bool switch_evaluate(const NodeView &view, DateTime evaluation_time) {
   auto root_bundle = root_input.as_bundle();
   auto key_input = root_bundle[0];
 
-  if (key_input.valid() &&
-      (key_input.modified() || !storage.active_slot.has_value())) {
+  if (!key_input.valid()) {
+    // A key with no value selects no branch: stop the active one and withdraw
+    // its result. The next value selects afresh, even if it is the old one.
+    switch_teardown(view, context, storage, evaluation_time);
+    storage.output_token_pending = false;
+    return true;
+  }
+
+  if (key_input.modified() || !storage.active_slot.has_value()) {
     Value key_value{key_input.value()};
     const bool same_key = storage.active_slot.has_value() &&
                           storage.active_key.has_value() &&
