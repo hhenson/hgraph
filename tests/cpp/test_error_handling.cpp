@@ -2655,6 +2655,58 @@ namespace abandoned_pass
         }
     };
 
+    // Pass a value on, after ``earlier`` has had its turn in the cycle.
+    struct LinkAfter
+    {
+        static constexpr auto name = "abandoned_link_after";
+        static void eval(In<"earlier", TS<Int>, InputActivity::Passive>, In<"link", TS<Int>> link, Out<TS<Int>> out)
+        {
+            out.set(link.value());
+        }
+    };
+    struct RiskyAfter
+    {
+        static constexpr auto name = "abandoned_risky_after";
+        static void eval(In<"earlier", TS<Int>, InputActivity::Passive>, In<"x", TS<Int>> x, Out<TS<Int>> out)
+        {
+            if (x.value() < 0) { throw std::runtime_error("negative"); }
+            out.set(x.value());
+        }
+    };
+
+    // ``RiskyExprFn`` with two links. ``InTurn``: ``val`` is checked after the
+    // first is read and before the second is.
+    template <bool InTurn>
+    struct RiskyTwoLinkFn
+    {
+        static constexpr auto name = "abandoned_risky_two_link_fn";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            auto       zero = wire<stdlib::const_, TS<Int>>(w, Int{0});
+            const auto read = [&](Port<TS<Int>> link) {
+                return wire<stdlib::default_>(w, stdlib::mesh_ref<TS<Int>>(w, link), zero).template as<TS<Int>>();
+            };
+            auto first = read(a);
+            if constexpr (InTurn)
+            {
+                auto risky = wire<RiskyAfter>(w, first, val);
+                return wire<Add>(w, wire<Add>(w, risky, first), read(wire<LinkAfter>(w, risky, b)));
+            }
+            else { return wire<Add>(w, wire<Add>(w, wire<Risky>(w, val), first), read(b)); }
+        }
+    };
+
+    template <bool InTurn>
+    struct RiskyTwoLinkMeshG
+    {
+        static constexpr auto name = "abandoned_risky_two_link_mesh_g";
+        static Port<Dict> compose(Wiring &w, Port<Dict> val, Port<Dict> a, Port<Dict> b, Port<TSS<Int>> keys)
+        {
+            return wire<stdlib::mesh_>(w, fn<RiskyTwoLinkFn<InTurn>>(), val, a, b, arg<"__keys__">(keys))
+                .template as<Dict>();
+        }
+    };
+
     // Field 0 of the capture is its error, field 1 the output of ``G``.
     template <typename G, std::size_t Field, typename Out, typename... In>
     struct CapturedField
@@ -3160,6 +3212,46 @@ TEST_CASE("error handling: a mesh_ wait and a half-made link do not outlive the 
               values<Value>(set_delta<Int>({0, 1, 2, 3}, {}), none, none, none),
               values<Value>(dict({{0, 0}, {1, 30}, {2, 20}, {3, 30}}), none, dict({{1, 10}, {2, 30}, {3, 31}}),
                             dict({{1, 11}, {2, 31}})));
+    }
+}
+
+TEST_CASE("error handling: each read a mesh_ instance has of one key is asked again after a failed pass (hgraph#2498)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    using namespace abandoned_pass;
+
+    stdlib::register_standard_operators();
+    const auto dict = [](std::initializer_list<std::pair<Int, Int>> changes) {
+        return dict_delta<Int, TS<Int>>(changes);
+    };
+    const auto run = []<bool InTurn>(std::bool_constant<InTurn>, const auto &val, const auto &a, const auto &b,
+                                     const auto &keys) {
+        return eval_node<CapturedField<RiskyTwoLinkMeshG<InTurn>, 1, Dict, Dict, Dict, Dict, TSS<Int>>>(val, a, b, keys);
+    };
+
+    SECTION("both were being reversed")
+    {
+        // Cycle 2: both links from 1 to 2 move to 0, and 2 asks for 1, which
+        // sets them aside. 3 then raises, before 1 has run.
+        CHECK_OUTPUT(run(std::false_type{},
+                         values<Value>(dict({{0, 0}, {1, 10}, {2, 20}, {3, 30}}), dict({{3, -1}}), dict({{3, 31}}),
+                                       dict({{1, 11}})),
+                         values<Value>(dict({{1, 2}}), dict({{1, 0}, {2, 1}})),
+                         values<Value>(dict({{1, 2}}), dict({{1, 0}})), values<Value>(set_delta<Int>({0, 1, 2, 3}, {}))),
+                     values<Value>(dict({{0, 0}, {1, 50}, {2, 20}, {3, 30}}), none, dict({{1, 10}, {2, 30}, {3, 31}}),
+                                   dict({{1, 11}, {2, 31}})));
+    }
+    SECTION("one was answered in the next pass, which failed before the other")
+    {
+        // Cycle 2: 1's second link moves to the new key 4 and waits, and 4
+        // raises. Cycle 3: its first link moves to 4 too and reads it, and then
+        // 1 raises. Cycle 4 ticks 1 alone.
+        CHECK_OUTPUT(run(std::true_type{},
+                         values<Value>(dict({{1, 10}, {2, 20}}), dict({{4, -1}}), dict({{1, -1}, {4, 7}}), dict({{1, 11}})),
+                         values<Value>(dict({{1, 2}}), none, dict({{1, 4}})),
+                         values<Value>(dict({{1, 2}}), dict({{1, 4}})), values<Value>(set_delta<Int>({1, 2}, {}))),
+                     values<Value>(dict({{1, 50}, {2, 20}}), dict({}), dict({{4, 7}}), dict({{1, 25}})));
     }
 }
 

@@ -228,6 +228,11 @@ def test_mesh_keeps_a_key_read_twice_until_its_last_read_is_invalid(swap):
     ]
 
 
+@hg.compute_node
+def _links_above_zero(links: hg.TSD[int, hg.TS[int]]) -> hg.TSD[int, hg.TS[int]]:
+    return {key: link.value or hg.REMOVE_IF_EXISTS for key, link in links.modified_items()}
+
+
 @hg.component(recordable_id="mesh-key-read-twice")
 def _checkpointed_two_peers(
     spot: hg.TSD[int, hg.TS[int]],
@@ -235,15 +240,15 @@ def _checkpointed_two_peers(
     b: hg.TSD[int, hg.TS[int]],
     keys: hg.TSS[int],
 ) -> hg.TSD[int, hg.TS[int]]:
-    return hg.mesh_(_two_peers, spot, a, b, __keys__=keys)
+    return hg.mesh_(_two_peers, spot, _links_above_zero(a), _links_above_zero(b), __keys__=keys)
 
 
-@pytest.mark.parametrize("leave", [2, hg.REMOVE_IF_EXISTS], ids=["moves", "invalid"])
+@pytest.mark.parametrize("leave", [2, 0], ids=["moves", "invalid"])
 def test_restored_mesh_keeps_a_key_read_twice_until_its_last_read_goes(tmp_path, leave):
     # hgraph#2498
     persistence = pytest.importorskip("hgraph_persistence")
     store = persistence.ComponentCheckpointStore(tmp_path)
-    left = 5 if leave == 2 else 0
+    left = 5 if leave else 0  # what the moved read adds
     steps = [
         # spot, a, b, keys, expected; the graph restarts after each step
         ({1: 10, 2: 5, 3: 0}, {3: 1}, {3: 1}, {3}, {1: 10, 3: 20}),
