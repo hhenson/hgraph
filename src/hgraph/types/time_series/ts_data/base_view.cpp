@@ -11,6 +11,7 @@
 #include "../detail/ts_input_seams.h"
 #include "deferred_publish.h"
 #include "ownership.h"
+#include "whole_value_write.h"
 
 #include <stdexcept>
 #include <string>
@@ -633,39 +634,20 @@ void TSDataMutationView::mark_empty_delta() {
   }
 }
 
+namespace {
+// These kinds write a value in parts, so a refusal must come before the first
+// part. Every other kind checks its source in the write op itself.
+[[nodiscard]] bool written_in_parts(TSTypeKind kind) noexcept {
+  return kind == TSTypeKind::TSB || kind == TSTypeKind::TSL || kind == TSTypeKind::TSW || kind == TSTypeKind::TSD;
+}
+} // namespace
+
 bool TSDataMutationView::copy_value_from(const ValueView &source) {
   require_active_mutation();
-
-  // A dictionary's whole-value write is a VIEW-layer algorithm -- set every
-  // entry the source names, erase the rest -- so that its child
-  // notifications run through TSParentLink. The ops thunk cannot express
-  // that and refuses outright, which previously made every caller ask what
-  // kind of time series it was holding before it could copy into it. The
-  // erased contract is what nodes are written against, so the dispatch
-  // belongs here and nowhere else (review, PR #950).
-  if (view().schema()->kind == TSTypeKind::TSD) {
-    TSDDataMutationView dict{view(), mutation_time_};
-    return dict.copy_value_from(source);
+  if (written_in_parts(ops().kind)) {
+    detail::WholeValueWrite::require_accepted(view(), source, detail::WholeValueWrite::Mode::Copy);
   }
-
-  const auto &table = ops();
-  const bool repointed = table.kind == TSTypeKind::REF && modified(table, mutation_time_) &&
-                         !value().equals(source);
-  const bool newly_modified = table.copy_value_from_impl(
-      table.context, storage_.data(), source, mutation_time_);
-  if (newly_modified) {
-    // The modification may already be recorded for this cycle — e.g.
-    // the storage was structurally created earlier in the same dict
-    // mutation (which marks it), or a write-through forwarding link
-    // landed on pre-marked storage. Recording is idempotent; parents
-    // are notified only by the first recording.
-    mark_modified(table);
-  } else if (repointed) {
-    // Routing observers follow every different designation. The graph still
-    // coalesces node evaluations and the parent's delta at this time.
-    view().tracking().observers.notify(mutation_time_);
-  }
-  return newly_modified;
+  return write_accepted(source, false);
 }
 
 bool TSDataMutationView::move_value_from(Value &&source) {
@@ -678,16 +660,34 @@ bool TSDataMutationView::move_value_from(ValueView source) {
     throw std::invalid_argument(
         "TSDataMutationView::move_value_from requires writable source storage");
   }
-  if (view().schema()->kind == TSTypeKind::TSD) {
+  if (written_in_parts(ops().kind)) {
+    detail::WholeValueWrite::require_accepted(view(), source, detail::WholeValueWrite::Mode::Move);
+  }
+  return write_accepted(source, true);
+}
+
+bool TSDataMutationView::write_accepted(const ValueView &source, bool move) {
+  require_active_mutation();
+
+  // A dictionary's whole-value write is a VIEW-layer algorithm -- set every
+  // entry the source names, erase the rest -- so that its child
+  // notifications run through TSParentLink. The ops thunk cannot express
+  // that and refuses outright, which previously made every caller ask what
+  // kind of time series it was holding before it could copy into it. The
+  // erased contract is what nodes are written against, so the dispatch
+  // belongs here and nowhere else (review, PR #950).
+  const auto &table = ops();
+  if (table.kind == TSTypeKind::TSD) {
     TSDDataMutationView dict{view(), mutation_time_};
-    return dict.move_value_from(std::move(source));
+    return move ? dict.move_accepted(source) : dict.copy_accepted(source);
   }
 
-  const auto &table = ops();
   const bool repointed = table.kind == TSTypeKind::REF && modified(table, mutation_time_) &&
                          !value().equals(source);
-  const bool newly_modified = table.move_value_from_impl(
-      table.context, storage_.data(), std::move(source), mutation_time_);
+  const bool newly_modified =
+      move ? table.move_value_from_impl(table.context, storage_.data(),
+                                        ValueView{source.binding(), const_cast<void *>(source.data())}, mutation_time_)
+           : table.copy_value_from_impl(table.context, storage_.data(), source, mutation_time_);
   if (newly_modified) {
     // The modification may already be recorded for this cycle — e.g.
     // the storage was structurally created earlier in the same dict
@@ -696,6 +696,8 @@ bool TSDataMutationView::move_value_from(ValueView source) {
     // are notified only by the first recording.
     mark_modified(table);
   } else if (repointed) {
+    // Routing observers follow every different designation. The graph still
+    // coalesces node evaluations and the parent's delta at this time.
     view().tracking().observers.notify(mutation_time_);
   }
   return newly_modified;

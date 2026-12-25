@@ -169,6 +169,15 @@ namespace hgraph
         [[nodiscard]] bool move_value_from(ValueView source);
 
       private:
+        friend class TSDataMutationView;
+
+        /** Write a source that this dictionary is known to accept. */
+        [[nodiscard]] bool copy_accepted(const ValueView &source);
+        [[nodiscard]] bool move_accepted(const ValueView &source);
+
+        /** Remove the live entry in ``slot``, whatever its key. */
+        bool erase_slot(std::size_t slot);
+
         [[nodiscard]] TSDataView at_slot(std::size_t slot);
 
         TSDataMutationView mutation_;

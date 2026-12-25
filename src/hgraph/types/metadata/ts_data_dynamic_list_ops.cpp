@@ -21,6 +21,7 @@
 
 #include "../time_series/detail/ts_input_seams.h"
 #include "../time_series/ts_data/ownership.h"
+#include "../time_series/ts_data/whole_value_write.h"
 
 #include <fmt/format.h>
 
@@ -44,6 +45,8 @@
 
 namespace hgraph::ts_data_plan_factory_detail
 {
+    using hgraph::detail::WholeValueWrite;
+
     namespace
     {
         [[nodiscard]] std::size_t dynamic_combine_hash(std::size_t seed, std::size_t value) noexcept
@@ -1830,7 +1833,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     if (!source_value.has_value()) { continue; }
                     // The mutation view chooses the writer for the child's kind.
                     TSDataView child{state->element_type, target.child_memory(index)};
-                    if (child.begin_mutation(modified_time).copy_value_from(source_value))
+                    auto mutation = child.begin_mutation(modified_time);
+                    if (WholeValueWrite::write(mutation, source_value, WholeValueWrite::Mode::Copy))
                     {
                         target.record_child_modified(index, modified_time);
                     }
@@ -1868,11 +1872,6 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 const auto source_values = source.as_list();
                 auto      &target = storage(memory);
-                const auto &ops = child_ops(state->element_type);
-                if (ops.move_value_from_impl == &ts_data_detail::missing_move_value_from)
-                {
-                    throw std::logic_error("dynamic TSL move requires the child to support move_value_from");
-                }
                 const bool first_for_parent = target.tracking().last_modified_time != modified_time;
                 target.resize(source_values.size(), state->element_type, modified_time);
 
@@ -1880,19 +1879,12 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     auto source_value = source_values.at(index);
                     if (!source_value.has_value()) { continue; }
-                    void *data = target.child_memory(index);
-                    ValueView source_child{source_value.binding(), const_cast<void *>(source_value.data())};
-                    if (!ops.move_value_from_impl(ops.context, data, std::move(source_child), modified_time))
+                    TSDataView child{state->element_type, target.child_memory(index)};
+                    auto       mutation = child.begin_mutation(modified_time);
+                    if (WholeValueWrite::write(mutation, source_value, WholeValueWrite::Mode::Move))
                     {
-                        continue;
+                        target.record_child_modified(index, modified_time);
                     }
-                    auto *tracking = ops.mutable_tracking_impl(ops.context, data);
-                    if (tracking == nullptr) { throw std::logic_error("dynamic TSL child has no tracking record"); }
-                    if (!tracking->record_modified(modified_time))
-                    {
-                        throw std::logic_error("dynamic TSL child reported a duplicate modification");
-                    }
-                    target.record_child_modified(index, modified_time);
                 }
 
                 return first_for_parent;

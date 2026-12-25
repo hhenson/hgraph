@@ -9,6 +9,7 @@
 #include <hgraph/types/python_ops.h>
 #include <hgraph/types/time_series_reference.h>
 
+#include "../time_series/ts_data/whole_value_write.h"
 #include "detail/ts_data_seams.h"
 
 #include <cstddef>
@@ -230,18 +231,6 @@ namespace hgraph::ts_data_plan_factory_detail
                 atomic_value_memory(context, memory));
         }
 
-        /** Same binding, or distinct schema identities over ONE layout
-            (variadic tuple vs list: the PLAN is the layout contract; the ops
-            may be per-binding variants, e.g. tuple-shaped python read-back). */
-        [[nodiscard]] static bool atomic_value_binding_compatible(ValueTypeRef source,
-                                                                  ValueTypeRef bound) noexcept
-        {
-            if (source == bound) { return true; }
-            if (source == nullptr || bound == nullptr) { return false; }
-            if (bound.ops_ref().accepts_source(bound, source)) { return true; }
-            return source.plan() == bound.plan();
-        }
-
         /** REF storage only. True when the release found an expired peer. */
         static bool release_expired_designation_peers(const void *context, void *memory) noexcept
         {
@@ -257,21 +246,6 @@ namespace hgraph::ts_data_plan_factory_detail
             return !release_expired_designation_peers(context, memory) &&
                    atomic_layout(context)->value_binding.ops_ref().equals(
                        atomic_value_memory(context, memory), source);
-        }
-
-        /** The value behind an ``Owned`` source of a plain bound value, or an
-            invalid view. The owner is how the source is stored, not its type,
-            so a node may write an element of its ``tuple[Owned[B], ...]`` input
-            to its ``TS[B]`` output (hgraph#2444). */
-        [[nodiscard]] static ValueView owned_source_value(const ValueView &source, ValueTypeRef bound)
-        {
-            const auto *schema = source.schema();
-            if (schema == nullptr || !schema->is_owned() || bound.schema() == nullptr || bound.schema()->is_indirect())
-            {
-                return ValueView{};
-            }
-            ValueView value = source.concrete();
-            return value.has_value() && value.binding() != source.binding() ? std::move(value) : ValueView{};
         }
 
         template <bool InvalidatePythonCache, bool SuppressEqualDesignation = false>
@@ -293,9 +267,9 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
             const auto *layout = atomic_layout(context);
-            if (!atomic_value_binding_compatible(source.binding(), layout->value_binding))
+            if (!hgraph::detail::atomic_value_binding_compatible(source.binding(), layout->value_binding))
             {
-                if (const ValueView owned = owned_source_value(source, layout->value_binding); owned.has_value())
+                if (const ValueView owned = hgraph::detail::owned_source_value(source, layout->value_binding); owned.has_value())
                 {
                     return atomic_copy_value_from<InvalidatePythonCache, SuppressEqualDesignation>(
                         context, memory, owned, modified_time);
@@ -354,9 +328,9 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
             const auto *layout = atomic_layout(context);
-            if (!atomic_value_binding_compatible(source.binding(), layout->value_binding))
+            if (!hgraph::detail::atomic_value_binding_compatible(source.binding(), layout->value_binding))
             {
-                if (const ValueView owned = owned_source_value(source, layout->value_binding); owned.has_value())
+                if (const ValueView owned = hgraph::detail::owned_source_value(source, layout->value_binding); owned.has_value())
                 {
                     return atomic_copy_value_from<InvalidatePythonCache, SuppressEqualDesignation>(
                         context, memory, owned, modified_time);

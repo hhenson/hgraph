@@ -1304,6 +1304,22 @@ namespace hgraph::detail
         }
 
         template <typename Ops>
+        [[nodiscard]] SlotTSDataMutationResult target_link_remove_slot(const void *context, void *memory,
+                                                                       std::size_t slot, DateTime modified_time)
+        {
+            auto *link = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
+            auto target = target_link_target_view(context, memory);
+            if (link == nullptr || !target.valid()) { return {}; }
+
+            auto mutation = target.begin_mutation(modified_time);
+            const auto &ops = static_cast<const Ops &>(target.ops());
+            const auto result = ops.remove_slot_impl(ops.context, target.mutable_data(), slot, modified_time);
+            apply_slot_mutation_result(mutation, result);
+            sync_target_link_after_write<Ops>(*link, target, modified_time);
+            return result;
+        }
+
+        template <typename Ops>
         [[nodiscard]] SlotTSDataMutationResult target_link_remove_key(const void *context, void *memory,
                                                                       const ValueView &key,
                                                                       DateTime modified_time)
@@ -2060,7 +2076,8 @@ namespace hgraph::detail
         void configure_target_link_set_ops(
             TSSDataOps &ops,
             SlotTSDataMutationResult (*insert_key)(const void *, void *, const ValueView &, DateTime),
-            SlotTSDataMutationResult (*remove_key)(const void *, void *, const ValueView &, DateTime))
+            SlotTSDataMutationResult (*remove_key)(const void *, void *, const ValueView &, DateTime),
+            SlotTSDataMutationResult (*remove_slot)(const void *, void *, std::size_t, DateTime))
         {
             ops.size_impl                      = &target_link_set_size;
             ops.slot_capacity_impl             = &target_link_set_slot_capacity;
@@ -2080,6 +2097,7 @@ namespace hgraph::detail
             ops.make_removed_values_range_impl = &target_link_set_removed_range;
             ops.insert_key_impl                = insert_key;
             ops.remove_key_impl                = remove_key;
+            ops.remove_slot_impl               = remove_slot;
             ops.touch_impl                     = &target_link_touch_slots;
             ops.reserve_impl                   = &target_link_reserve_slots;
             ops.subscribe_slot_observer_impl   = &target_link_subscribe_slot_observer;
@@ -2136,7 +2154,8 @@ namespace hgraph::detail
             context->ops.delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_set_delta_to_python>::call;
             configure_target_link_set_ops(context->ops, &target_link_insert_key<TSSDataOps>,
-                                          &target_link_remove_key<TSSDataOps>);
+                                          &target_link_remove_key<TSSDataOps>,
+                                          &target_link_remove_slot<TSSDataOps>);
             configure_target_link_delta_binding(*context, schema, root_plan, context->layout, context->ops);
             context->slot_access = &target_link_set_access;
             context->active_layout = &context->layout;
@@ -2164,7 +2183,8 @@ namespace hgraph::detail
             static_cast<TSDataOps &>(context->dict_ops) = target_link_base_ops(*context);
             static_cast<TSDataOps &>(context->dict_ops).clear_collection_impl = &ts_data_detail::clear_tsd_collection;
             configure_target_link_set_ops(context->dict_ops, &target_link_insert_key<TSDDataOps>,
-                                          &target_link_remove_key<TSDDataOps>);
+                                          &target_link_remove_key<TSDDataOps>,
+                                          &target_link_remove_slot<TSDDataOps>);
             context->dict_ops.delta_to_python_impl =
                 &python_ops_detail::forwarder<&PythonOps::TSData::target_link_dict_delta_to_python>::call;
             context->dict_ops.child_binding_at_slot_impl = &target_link_dict_child_binding_at_slot;
@@ -2250,7 +2270,8 @@ namespace hgraph::detail
             key_set_base_ops.apply_delta_impl = &ts_data_detail::apply_delta_tss;
             static_cast<TSDataOps &>(context->key_set_ops) = key_set_base_ops;
             configure_target_link_set_ops(context->key_set_ops, &target_link_insert_key<TSDDataOps>,
-                                          &target_link_remove_key<TSDDataOps>);
+                                          &target_link_remove_key<TSDDataOps>,
+                                          &target_link_remove_slot<TSDDataOps>);
             context->dict_layout.key_set_type = TSRoleTypeRef{intern_ts_type(
                 *key_set_schema, storage_role, root_plan, context->key_set_ops,
                 ts_labels::tsd_key_set_label(storage_role))};

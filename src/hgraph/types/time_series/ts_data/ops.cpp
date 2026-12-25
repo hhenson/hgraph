@@ -378,10 +378,14 @@ namespace hgraph::ts_data_detail
         if (!view.valid()) { return false; }
         auto set      = view.as_set();
         auto mutation = set.begin_mutation(modified_time);
-        std::vector<Value> keys;
-        for (const auto key : set.values()) { keys.emplace_back(key); }
-        if (keys.empty() && !view.has_current_value()) { mutation.touch(); }
-        for (const auto &key : keys) { static_cast<void>(mutation.remove(key.view())); }
+        // By slot: a NaN member equals no copy of itself (hgraph#2515).
+        std::vector<std::size_t> slots;
+        for (std::size_t slot = 0; slot < set.slot_capacity(); ++slot)
+        {
+            if (set.slot_live(slot)) { slots.push_back(slot); }
+        }
+        if (slots.empty() && !view.has_current_value()) { mutation.touch(); }
+        for (const auto slot : slots) { static_cast<void>(mutation.remove_slot(slot)); }
         return true;
     }
 
