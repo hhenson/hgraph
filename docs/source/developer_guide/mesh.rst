@@ -105,6 +105,11 @@ depended upon by at least one live instance. It is destroyed
 removed from the key set whose only remaining users are internal dependents
 stays alive; once those dependents drop it, it is removed.
 
+An instance can read one key more than once, with several ``mesh_(func)[k]``
+or from the children of a nested ``map_``. It depends on that key until the
+**last** of those reads moves to another key, becomes invalid or stops
+(hgraph#2498).
+
 A key that is removed and then requested again in the same cycle gets a **new**
 instance: any state the old one held starts again, including what its output
 held, and the new one publishes its value in that cycle. If the new one publishes
@@ -237,7 +242,10 @@ into it).
 *dependent → dependency* and the reverse — accumulated from ``mesh_subscribe``
 registrations. It records **only** internal (instance ↔ instance) edges and
 orders **only** the call sequence of instance evaluation; each instance's
-internal nodes keep their own scheduler.
+internal nodes keep their own scheduler. All the ``mesh_subscribe`` nodes of one
+instance that read the same key share one edge. The edge holds each of them
+(``MeshLinkReaders``) and goes when the last one leaves. A node joins or leaves
+at a cost that does not depend on how many there are.
 
 **The mesh evaluation engine (pause / resume) — the core.** Because the
 evaluation engine folds into ops in this runtime, the **mesh node is the
@@ -311,10 +319,10 @@ pause, and the mesh node is the pause *boundary* that resolves it). The model:
   below the dependency and those above the requester in step and stops with the
   shorter, so an instance that joins the end of a long chain does not walk it.
   A wait on the cycle may come from a link recorded in an earlier cycle, whose
-  reader has not run in this one. Every such link is **set aside**: nothing
-  waits for it, and its ``mesh_subscribe`` is scheduled for now. If the reader
-  asks for another key, the link is removed. If it asks for the same key, it
-  meets the cycle again. The error is raised only when every link on the cycle
+  readers have not run in this one. Every such link is **set aside**: nothing
+  waits for it, and each ``mesh_subscribe`` that reads it is scheduled for now.
+  If they all ask for another key, the link is removed. If one asks for the same
+  key, it meets the cycle again. The error is raised only when every link on the cycle
   was asked for in this cycle.
 
 This requires a **resumable instance-evaluation entry point**: the instance
@@ -443,16 +451,18 @@ multi-cycle-settle ordering:
   :doc:`nested_graphs`, "A failed pass"). A ``mesh_subscribe`` whose request was
   not answered by then is asked again by the next pass. It has let go of what it
   read before and not bound the new key, or its link was set aside and orders
-  nothing. A request that was refused as a cycle is not repeated, and
+  nothing. That holds for each reader of a link, even if another reader of it
+  has been answered since. A request that was refused as a cycle is not repeated, and
   nothing waits for its link, so a corrected link gets through later. The forward edges (requester → its
   dependencies) mirror the reverse ``dependents`` map so that removing an
   instance visits its own edges only; the pair changes through ``add_edge``,
-  ``remove_edge`` and ``remove_requester_edges`` alone.
+  ``remove_reader`` and ``remove_requester_edges`` alone. A checkpoint image
+  holds each edge once; each restored ``mesh_subscribe`` joins its edge again.
 
   ``tests/cpp/test_mesh.cpp`` ``[mesh-scaling]`` creates a chain on demand from
   its top: 1,000 deep went from 277 ms to 7.9 ms, flat at about 8 µs per
   instance. The same tag covers one instance that reads up to 2,000 others, alone
-  and beside a chain as deep.
+  and beside a chain as deep, and one that reads a single key up to 2,000 times.
 - **Wiring**: the ``mesh_`` operator (``wire_mesh``, peer instantiation = ``map_``),
   the wiring-time **mesh-context stack** (pushed around the child compile), and
   ``mesh_(func)[k]`` access via ``mesh_ref<OUT>(w, key)`` (resolves the scope, wires a

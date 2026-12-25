@@ -2844,6 +2844,15 @@ TEST_CASE("mesh_: an instance that reads many others settles in linear time",
               static_node_detail::build_dict_delta<Int, TS<Int>>(ticks, {})};
         });
   }
+  SECTION("its links all read one key, and move to another") {
+    const auto links = [](Int width, Int target) {
+      std::map<Str, Int> items;
+      for (Int key = 1; key <= width; ++key) { items[std::to_string(1'000'000 + key)] = target; }
+      return static_node_detail::build_dict_delta<Str, TS<Int>>(items, {});
+    };
+    run("shares_key", true, [&](Int width) { return one(wide, links(width, 1)); },
+        [&](Int width) { return one(wide, links(width, 2)); }, no_base);
+  }
   SECTION("it creates them on demand") {
     run("creates", false,
         [&](Int) { return one(wide, group_of(1, 1, 0)); },
