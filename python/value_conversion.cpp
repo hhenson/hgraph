@@ -503,8 +503,8 @@ namespace hgraph::python_bridge
             };
             // A converted value can have another binding than its schema's
             // canonical one: a Bundle whose fields hold a class with a subclass
-            // keeps the subclass only in its realized binding. A set or a map
-            // stores the binding that its members have (hgraph#2653).
+            // keeps the subclass only in its realized binding. A set, a map or
+            // a list stores the binding that its members have (hgraph#2653).
             const auto shared_binding = [](const auto &values, auto &&member) {
                 const ValueTypeRef first = member(values.front()).binding();
                 return std::ranges::all_of(values, [&](const auto &value) { return member(value).binding() == first; })
@@ -588,8 +588,8 @@ namespace hgraph::python_bridge
                 {
                     return box_python_object(object);
                 }
-                const auto list_type = ValuePlanFactory::instance().type_for(registry.mutable_list(elements.front().schema()));
-                return build(list_type, [&](ValueView view) {
+                const auto element_binding = shared_binding(elements, std::identity{});
+                return build(mutable_list_type(element_binding), [&](ValueView view) {
                     MutableListView list{std::move(view)};
                     for (const auto &element : elements) { list.push_back(element.view()); }
                 });

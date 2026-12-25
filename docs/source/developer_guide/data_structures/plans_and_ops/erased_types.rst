@@ -487,6 +487,6 @@ canonical container. The views therefore borrow a key or value that has the
 stored binding, and convert any other through ``copy_assign_from`` of the stored
 binding (hgraph#2653). A value that the stored binding cannot hold, such as a
 subclass value for an exact struct, is refused and the container is unchanged.
-A plain Python ``dict`` or ``set`` scalar is therefore stored in the bindings that
-its converted members have, not in the canonical ones, so a member keeps a
-subclass value in any of its fields.
+A plain Python ``dict``, ``set`` or ``list`` scalar is therefore stored in the
+bindings that its converted members have, not in the canonical ones, so a member
+keeps a subclass value in any of its fields.
