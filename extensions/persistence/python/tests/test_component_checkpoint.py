@@ -1,5 +1,6 @@
 """Completed-day component recovery through the native persistence contract."""
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import hgraph as hg
@@ -588,3 +589,52 @@ def test_fresh_start_replaces_restored_pending_and_due_alarms(tmp_path, initial_
                                 __end_time__=hg.MIN_ST + end * hg.MIN_TD) == expected
         assert store.contains(key)
         previous = key
+
+
+@dataclass(frozen=True)
+class Limits(hg.CompoundScalar):
+    period: timedelta
+    n: int = 4
+
+
+@dataclass(frozen=True)
+class NarrowLimits(Limits):
+    """Makes ``Limits`` a class with a subclass, which is stored in another way."""
+    m: int = 0
+
+
+@pytest.mark.parametrize("hold", [
+    pytest.param(lambda limits: {"a": limits}, id="dict-value"),
+    pytest.param(lambda limits: {limits: 1}, id="dict-key"),
+    pytest.param(lambda limits: frozenset({limits}), id="set"),
+    pytest.param(lambda limits: {"a": {"b": limits}}, id="nested-dict"),
+    pytest.param(lambda limits: (limits,), id="tuple"),
+])
+@pytest.mark.parametrize("changed", [
+    pytest.param(Limits(1.009), id="period"),
+    pytest.param(Limits(1.001, 12), id="n"),
+])
+def test_a_changed_field_inside_a_container_scalar_is_refused(tmp_path, hold, changed):
+    """hgraph#2653: the node signed the bytes of another layout, not the fields."""
+    @hg.compute_node
+    def described(ts: hg.TS[int], c: object) -> hg.TS[str]:
+        return f"{ts.value} {c!r}"
+
+    store = persistence.ComponentCheckpointStore(tmp_path)
+
+    def day(key, limits, start, previous=None):
+        @hg.component(recordable_id="limits")
+        def component(ts: hg.TS[int]) -> hg.TS[str]:
+            return described(ts, hold(limits))
+
+        with hg.GlobalState() as state:
+            persistence.configure_component_recovery(store, "limits", key, previous, global_state=state)
+            return hg.eval_node(component, [start], __start_time__=hg.MIN_ST + start * hg.MIN_TD,
+                                __end_time__=hg.MIN_ST + (start + 1) * hg.MIN_TD)
+
+    limits = Limits(1.001)
+    assert day("one", limits, 0) == [f"0 {hold(Limits(timedelta(seconds=1.001)))!r}"]
+    with pytest.raises(RuntimeError, match="incompatible"):
+        day("changed", changed, 1, "one")
+    assert not store.contains("changed")
+    assert day("two", limits, 1, "one") == [f"1 {hold(Limits(timedelta(seconds=1.001)))!r}"]

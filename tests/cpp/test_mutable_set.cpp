@@ -9,9 +9,11 @@
 #include <stdexcept>
 #include <string>
 
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/value/value.h>
+#include <hgraph/types/value/value_builder.h>
 
 namespace
 {
@@ -158,4 +160,44 @@ TEST_CASE("mutable set: every missing mutation hook fails before invocation")
         require_missing_set_hook(set, [](auto &ops) { ops.clear = nullptr; },
                                  [](auto &view) { view.clear(); });
     }
+}
+
+TEST_CASE("mutable set: an element in another binding of its schema is converted, not copied as bytes (hgraph#2653)")
+{
+    using namespace hgraph;
+    auto       &registry = TypeRegistry::instance();
+    // Long enough that the string owns memory: copying its bytes shares it.
+    const Value name{std::string{"a name that does not fit in the string itself"}};
+    const Value n{std::int32_t{7}};
+    const auto *base = registry.bundle("tests.mutable_set", "Base", {{"name", name.schema()}, {"n", n.schema()}});
+    registry.bundle("tests.mutable_set", "Leaf",
+                    {{"name", name.schema()}, {"n", n.schema()}, {"m", n.schema()}}, {base});
+
+    BundleBuilder builder{ValuePlanFactory::instance().type_for(base)};
+    builder.set("name", name.view());
+    builder.set("n", n.view());
+    const Value exact = builder.build();
+    // Base has a subclass, so outside a canonical container it is a closed union.
+    const auto snapshot = TypeRealizationSnapshot::capture(registry);
+    Value      closed{snapshot->type_for(base)};
+    closed.binding().ops_ref().copy_assign_from(closed.binding(), const_cast<void *>(closed.view().data()),
+                                                exact.binding(), exact.view().data());
+    REQUIRE(closed.schema() == exact.schema());
+    REQUIRE(closed.binding() != exact.binding());
+
+    Value set = make_mutable_set(base);
+    CHECK(set.as_set().begin_mutation().add(closed.view()));
+    REQUIRE(set.as_set().contains(exact.view()));
+    for (const auto element : set.as_set())
+    {
+        CHECK(element.as_bundle().at("n").checked_as<std::int32_t>() == 7);
+        CHECK(element.as_bundle().at("name").equals(name.view()));
+    }
+    // The same element in either binding is one element.
+    CHECK_FALSE(set.as_set().begin_mutation().add(exact.view()));
+    CHECK_FALSE(set.as_set().begin_mutation().add(closed.view()));
+    CHECK(set.as_set().size() == 1);
+    CHECK(set.as_set().begin_mutation().remove(closed.view()));
+    CHECK_FALSE(set.as_set().begin_mutation().remove(closed.view()));
+    CHECK(set.as_set().size() == 0);
 }
