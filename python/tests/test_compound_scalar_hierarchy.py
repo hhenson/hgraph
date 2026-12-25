@@ -2005,3 +2005,122 @@ def test_str_and_format_write_a_derived_leaf_once_inside_a_container():
     with hg.GlobalContext(hg.GlobalState()):
         hg.set_pooled_compound_scalar_storage()
         check()
+
+
+@dataclass(frozen=True)
+class _ScalarArgument(CompoundScalar, namespace="tests.scalar_argument"):
+    period: timedelta = timedelta(seconds=1)
+    n: int = 4
+    name: str = "a name that does not fit in the string itself"
+
+
+@dataclass(frozen=True)
+class _ScalarArgumentChild(_ScalarArgument):
+    m: int = 0
+
+
+@dataclass(frozen=True)
+class _LeafScalarArgument(CompoundScalar, namespace="tests.scalar_argument"):
+    period: timedelta = timedelta(seconds=1)
+    n: int = 4
+
+
+@dataclass(frozen=True)
+class _ScalarHolder(CompoundScalar, namespace="tests.scalar_argument"):
+    """Has no subclass, but its fields hold a class that has one."""
+    item: _ScalarArgument = None
+    row: tuple[_ScalarArgument, ...] = ()
+    by_name: dict[str, _ScalarArgument] = field(default_factory=dict)
+    by_item: dict[_ScalarArgument, int] = field(default_factory=dict)
+    members: frozenset[_ScalarArgument] = frozenset()
+
+    def __hash__(self):
+        return hash((self.item, self.row, self.members))
+
+
+_BASE = _ScalarArgument(timedelta(seconds=3), 7)
+_CHILD = _ScalarArgumentChild(timedelta(seconds=5), 8, "child", 9)
+_LEAF = _LeafScalarArgument(timedelta(seconds=3), 7)
+_HOLDERS = {
+    f"{name}-of-{kind}": _ScalarHolder(**{name: hold(member)})
+    for kind, member in (("base", _BASE), ("child", _CHILD))
+    for name, hold in (
+        ("item", lambda member: member),
+        ("row", lambda member: (member,)),
+        ("by_name", lambda member: {"k": member}),
+        ("by_item", lambda member: {member: 1}),
+        ("members", lambda member: frozenset({member})),
+    )
+}
+
+
+@pytest.mark.parametrize("value, annotation", [
+    pytest.param({"a": _BASE}, object, id="dict-value"),
+    pytest.param({"a": _BASE}, dict[str, _ScalarArgument], id="typed-dict-value"),
+    pytest.param({_BASE: 1}, object, id="dict-key"),
+    pytest.param({_BASE: 1}, dict[_ScalarArgument, int], id="typed-dict-key"),
+    pytest.param({_BASE: _BASE}, object, id="dict-key-and-value"),
+    pytest.param(frozenset({_BASE}), object, id="set"),
+    pytest.param(frozenset({_BASE}), frozenset[_ScalarArgument], id="typed-set"),
+    pytest.param(frozenset({_BASE, _ScalarArgument(n=8)}), object, id="set-of-two"),
+    pytest.param((_BASE,), object, id="tuple"),
+    pytest.param([_BASE], object, id="list"),
+    pytest.param({"a": {"b": _BASE}}, object, id="nested-dict"),
+    pytest.param({"a": (_BASE,)}, object, id="tuple-in-dict"),
+    pytest.param({"a": _CHILD}, object, id="child"),
+    pytest.param({"a": _CHILD}, dict[str, _ScalarArgument], id="typed-child"),
+    pytest.param({"a": _BASE, "b": _CHILD}, object, id="mixed"),
+    pytest.param({"a": _BASE, "b": _CHILD}, dict[str, _ScalarArgument], id="typed-mixed"),
+    pytest.param({"a": _LEAF}, object, id="no-subclass-dict"),
+    pytest.param({_LEAF: 1}, object, id="no-subclass-key"),
+    pytest.param(frozenset({_LEAF}), object, id="no-subclass-set"),
+    pytest.param({_BASE}, object, id="mutable-set"),
+    *(pytest.param(hold(holder), object, id=f"{name}-in-{kind}")
+      for name, holder in _HOLDERS.items()
+      for kind, hold in (
+          ("dict-value", lambda holder: {"a": holder}),
+          ("dict-key", lambda holder: {holder: 1}),
+          ("set", lambda holder: {holder}),
+          ("frozenset", lambda holder: frozenset({holder})),
+          ("list", lambda holder: [holder]),
+          ("dict-value-in-list", lambda holder: [{"a": holder}]),
+          ("dict-key-in-list", lambda holder: [{holder: 1}]),
+          ("set-in-list", lambda holder: [{holder}]),
+          ("frozenset-in-list", lambda holder: [frozenset({holder})]),
+          ("list-in-list", lambda holder: [[holder]]),
+          ("dict-in-list-in-dict", lambda holder: {"outer": [{"a": holder}]}),
+      )),
+])
+def test_a_container_of_a_class_with_a_subclass_reaches_a_node_unchanged(value, annotation):
+    """hgraph#2653: a dict or a set gave the node the bytes of another layout."""
+    received = []
+
+    @compute_node
+    def receive(ts: TS[int], c: annotation) -> TS[int]:
+        received.append(c)
+        return ts.value
+
+    @graph
+    def application(ts: TS[int]) -> TS[int]:
+        return receive(ts, value)
+
+    assert eval_node(application, [1]) == [1]
+    # Two of these dataclasses are equal only if they have the same class.
+    assert received == [value]
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param({"a": _BASE}, id="dict-value"),
+    pytest.param({_BASE: 1}, id="dict-key"),
+    pytest.param({_BASE}, id="set"),
+    pytest.param({"a": _HOLDERS["row-of-child"]}, id="field"),
+    pytest.param([{"a": _BASE}], id="dict-in-list"),
+])
+def test_const_refuses_a_mutable_container_of_a_class_with_a_subclass(value):
+    """A node takes it as a scalar (hgraph#2653), a time-series does not."""
+    @graph
+    def application(ts: TS[int]) -> TS[str]:
+        return hg.str_(const(value))
+
+    with pytest.raises(Exception, match="polymorphic Bundle .* not supported in mutable"):
+        eval_node(application, [1])

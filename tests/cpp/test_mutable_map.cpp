@@ -9,10 +9,14 @@
 #include <cstdint>
 
 #include <hgraph/types/metadata/debug_descriptor.h>
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
+#include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/types/value/value.h>
+#include <hgraph/types/value/value_builder.h>
 
+#include <memory>
 #include <string>
 #include <stdexcept>
 
@@ -36,6 +40,40 @@ namespace
         any.as_any().begin_mutation().set(inner.view());
         return any;
     }
+
+    /** A Bundle with a subclass: its value is a closed union outside a canonical container. */
+    struct ClosedBundle
+    {
+        const ValueTypeMetaData *base{};
+        const ValueTypeMetaData *leaf{};
+        std::shared_ptr<const TypeRealizationSnapshot> snapshot{};
+
+        ClosedBundle()
+        {
+            auto &registry = TypeRegistry::instance();
+            const auto *text    = Value{std::string{}}.schema();
+            const auto *integer = Value{std::int32_t{0}}.schema();
+            base     = registry.bundle("tests.mutable_map", "Base", {{"name", text}, {"n", integer}});
+            leaf     = registry.bundle("tests.mutable_map", "Leaf", {{"name", text}, {"n", integer}, {"m", integer}}, {base});
+            snapshot = TypeRealizationSnapshot::capture(registry);
+        }
+
+        [[nodiscard]] Value exact(const std::string &name, std::int32_t n) const
+        {
+            BundleBuilder builder{ValuePlanFactory::instance().type_for(base)};
+            builder.set("name", Value{name});
+            builder.set("n", Value{n});
+            return builder.build();
+        }
+
+        [[nodiscard]] Value closed(const Value &source) const
+        {
+            Value result{snapshot->type_for(base)};
+            result.binding().ops_ref().copy_assign_from(result.binding(), const_cast<void *>(result.view().data()),
+                                                        source.binding(), source.view().data());
+            return result;
+        }
+    };
 
     template <typename BreakHook, typename Invoke>
     void require_missing_map_hook(Value &map, BreakHook break_hook, Invoke invoke)
@@ -286,4 +324,84 @@ TEST_CASE("mutable map: value() adds a default entry of a compact type and retur
     }
     CHECK(map.as_map().size() == 1);
     CHECK(map.as_map().at(key.view()).equals(empty.view()));
+}
+
+TEST_CASE("mutable map: a key or value in another binding of its schema is converted, not copied as bytes (hgraph#2653)")
+{
+    using namespace hgraph;
+    const ClosedBundle types;
+    // Long enough that the string owns memory: copying its bytes shares it.
+    const std::string name = "a name that does not fit in the string itself";
+    const Value       exact  = types.exact(name, 7);
+    const Value       closed = types.closed(exact);
+    REQUIRE(closed.schema() == exact.schema());
+    REQUIRE(closed.binding() != exact.binding());
+    const auto *int_meta = Value{std::int32_t{1}}.schema();
+
+    SECTION("value")
+    {
+        Value       map = make_mutable_map(int_meta, types.base);
+        const Value key{std::int32_t{1}};
+        map.as_map().begin_mutation().set_item(key.view(), closed.view());
+        CHECK(map.as_map().at(key.view()).equals(exact.view()));
+        CHECK(map.as_map().at(key.view()).as_bundle().at("n").checked_as<std::int32_t>() == 7);
+        // The replacement of a value goes the same way.
+        const Value other = types.closed(types.exact(name, 9));
+        map.as_map().begin_mutation().set_item(key.view(), other.view());
+        CHECK(map.as_map().size() == 1);
+        CHECK(map.as_map().at(key.view()).as_bundle().at("n").checked_as<std::int32_t>() == 9);
+        CHECK(map.as_map().at(key.view()).as_bundle().at("name").checked_as<std::string>() == name);
+    }
+    SECTION("key")
+    {
+        Value map = make_mutable_map(types.base, int_meta);
+        map.as_map().begin_mutation().set_item(closed.view(), Value{std::int32_t{1}}.view());
+        REQUIRE(map.as_map().contains(exact.view()));
+        // The same key in either binding is one entry.
+        map.as_map().begin_mutation().set_item(exact.view(), Value{std::int32_t{2}}.view());
+        CHECK(map.as_map().size() == 1);
+        CHECK(map.as_map().begin_mutation().value(closed.view()).checked_as<std::int32_t>() == 2);
+        CHECK(map.as_map().size() == 1);
+        CHECK(map.as_map().begin_mutation().remove(closed.view()));
+        CHECK_FALSE(map.as_map().begin_mutation().remove(closed.view()));
+        CHECK(map.as_map().size() == 0);
+    }
+    BundleBuilder builder{ValuePlanFactory::instance().type_for(types.leaf)};
+    builder.set("name", Value{name});
+    builder.set("n", Value{std::int32_t{7}});
+    builder.set("m", Value{std::int32_t{8}});
+    const Value leaf = types.closed(builder.build());
+    REQUIRE(leaf.schema() == types.base);
+
+    SECTION("a subclass value is refused, not cut down to its base")
+    {
+        Value       map = make_mutable_map(int_meta, types.base);
+        const Value key{std::int32_t{1}};
+        CHECK_THROWS(map.as_map().begin_mutation().set_item(key.view(), leaf.view()));
+        CHECK(map.as_map().size() == 0);
+        map.as_map().begin_mutation().set_item(key.view(), exact.view());
+        CHECK_THROWS(map.as_map().begin_mutation().set_item(key.view(), leaf.view()));
+        CHECK(map.as_map().size() == 1);
+        CHECK(map.as_map().at(key.view()).equals(exact.view()));
+    }
+    SECTION("a subclass key is refused, not cut down to its base")
+    {
+        Value       map = make_mutable_map(types.base, int_meta);
+        const Value one{std::int32_t{1}};
+        map.as_map().begin_mutation().set_item(exact.view(), one.view());
+        CHECK_THROWS(map.as_map().begin_mutation().set_item(leaf.view(), Value{std::int32_t{2}}.view()));
+        CHECK_THROWS(static_cast<void>(map.as_map().begin_mutation().value(leaf.view())));
+        CHECK_THROWS(static_cast<void>(map.as_map().begin_mutation().remove(leaf.view())));
+        CHECK(map.as_map().size() == 1);
+        CHECK(map.as_map().at(exact.view()).equals(one.view()));
+    }
+    SECTION("a map of closed values keeps the subclass")
+    {
+        Value map{mutable_map_type(leaf.binding(), leaf.binding())};
+        map.as_map().begin_mutation().set_item(leaf.view(), leaf.view());
+        map.as_map().begin_mutation().set_item(exact.view(), exact.view());
+        CHECK(map.as_map().size() == 2);
+        CHECK(map.as_map().at(leaf.view()).equals(leaf.view()));
+        CHECK(map.as_map().at(closed.view()).equals(closed.view()));
+    }
 }

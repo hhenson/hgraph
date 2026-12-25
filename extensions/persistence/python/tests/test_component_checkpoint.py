@@ -1,5 +1,6 @@
 """Completed-day component recovery through the native persistence contract."""
 
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 import hgraph as hg
@@ -588,3 +589,94 @@ def test_fresh_start_replaces_restored_pending_and_due_alarms(tmp_path, initial_
                                 __end_time__=hg.MIN_ST + end * hg.MIN_TD) == expected
         assert store.contains(key)
         previous = key
+
+
+@dataclass(frozen=True)
+class Limits(hg.CompoundScalar):
+    period: timedelta
+    n: int = 4
+
+
+@dataclass(frozen=True)
+class NarrowLimits(Limits):
+    """Makes ``Limits`` a class with a subclass, which is stored in another way."""
+    m: int = 0
+
+
+@dataclass(frozen=True)
+class LimitsHolder(hg.CompoundScalar):
+    item: Limits = None
+    row: tuple[Limits, ...] = ()
+    by_name: dict[str, Limits] = field(default_factory=dict)
+    by_limits: dict[Limits, int] = field(default_factory=dict)
+    members: frozenset[Limits] = frozenset()
+
+    def __hash__(self):
+        return hash((self.item, self.row, self.members))
+
+
+@pytest.mark.parametrize("hold", [
+    pytest.param(lambda limits: {"a": limits}, id="dict-value"),
+    pytest.param(lambda limits: {limits: 1}, id="dict-key"),
+    pytest.param(lambda limits: frozenset({limits}), id="set"),
+    pytest.param(lambda limits: {"a": {"b": limits}}, id="nested-dict"),
+    pytest.param(lambda limits: (limits,), id="tuple"),
+])
+@pytest.mark.parametrize("changed", [
+    pytest.param(Limits(1.009), id="period"),
+    pytest.param(Limits(1.001, 12), id="n"),
+])
+def test_a_changed_field_inside_a_container_scalar_is_refused(tmp_path, hold, changed):
+    """hgraph#2653: the node signed the bytes of another layout, not the fields."""
+    _check_signs_its_fields(tmp_path, hold(Limits(1.001)), hold(Limits(timedelta(seconds=1.001))), hold(changed))
+
+
+@pytest.mark.parametrize("hold", [
+    pytest.param(lambda holder: {"a": holder}, id="dict-value"),
+    pytest.param(lambda holder: {holder: 1}, id="dict-key"),
+    pytest.param(lambda holder: {holder}, id="set"),
+    pytest.param(lambda holder: frozenset({holder}), id="frozenset"),
+    pytest.param(lambda holder: [holder], id="list"),
+    pytest.param(lambda holder: [{"a": holder}], id="dict-value-in-list"),
+    pytest.param(lambda holder: [{holder: 1}], id="dict-key-in-list"),
+    pytest.param(lambda holder: [frozenset({holder})], id="frozenset-in-list"),
+    pytest.param(lambda holder: {"outer": [{"a": holder}]}, id="dict-in-list-in-dict"),
+])
+@pytest.mark.parametrize("field_of", [
+    pytest.param(lambda limits: LimitsHolder(item=limits), id="item"),
+    pytest.param(lambda limits: LimitsHolder(row=(limits,)), id="row"),
+    pytest.param(lambda limits: LimitsHolder(by_name={"k": limits}), id="by-name"),
+    pytest.param(lambda limits: LimitsHolder(by_limits={limits: 1}), id="by-limits"),
+    pytest.param(lambda limits: LimitsHolder(members=frozenset({limits})), id="members"),
+])
+def test_a_changed_child_in_a_field_inside_a_container_scalar_is_refused(tmp_path, hold, field_of):
+    """hgraph#2653: the field is declared with the base, and holds the child."""
+    period = timedelta(seconds=1)
+    scalar = hold(field_of(NarrowLimits(period, 4, 5)))
+    _check_signs_its_fields(tmp_path, scalar, scalar, hold(field_of(NarrowLimits(period, 4, 6))))
+
+
+def _check_signs_its_fields(tmp_path, scalar, read, changed):
+    @hg.compute_node
+    def described(ts: hg.TS[int], c: object) -> hg.TS[str]:
+        return f"{ts.value} {c!r}"
+
+    store = persistence.ComponentCheckpointStore(tmp_path)
+
+    def day(key, scalar, start, previous=None):
+        @hg.component(recordable_id="limits")
+        def component(ts: hg.TS[int]) -> hg.TS[str]:
+            return described(ts, scalar)
+
+        with hg.GlobalState() as state:
+            persistence.configure_component_recovery(store, "limits", key, previous, global_state=state)
+            return hg.eval_node(component, [start], __start_time__=hg.MIN_ST + start * hg.MIN_TD,
+                                __end_time__=hg.MIN_ST + (start + 1) * hg.MIN_TD)
+
+    # A node reads a set scalar as a frozenset.
+    read = frozenset(read) if isinstance(read, set) else read
+    assert day("one", scalar, 0) == [f"0 {read!r}"]
+    with pytest.raises(RuntimeError, match="incompatible"):
+        day("changed", changed, 1, "one")
+    assert not store.contains("changed")
+    assert day("two", scalar, 1, "one") == [f"1 {read!r}"]

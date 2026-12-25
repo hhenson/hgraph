@@ -239,6 +239,10 @@ one microsecond. These cases remain:
 - A case of a `switch_` selects by the present reading of its key. Where the key
   is, or has in it, a duration in float seconds that is read differently, the
   image of 0.9.41 is refused. No result may change silently.
+- Before hgraph#2653 a Python node got wrong field values from a `dict` or `set` of
+  `CompoundScalar` values whose class has a subclass, and signed those.
+  The scalar has its own field values now, so an earlier image with one is
+  refused.
 
 `extensions/persistence/python/tests/test_released_checkpoints.py` holds images
 that 0.9.41 and 0.8.27 wrote and loads them. The latter are in version 1. It has
