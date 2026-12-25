@@ -159,6 +159,45 @@ namespace hgraph
         {
             return view.valid() && expected != nullptr && view.binding() == expected;
         }
+
+        /**
+         * A caller's key or value in the binding a mutable set or map stores.
+         *
+         * The set and map mutation hooks take bare memory, so it must be laid
+         * out as the storage's own binding. One schema has several bindings: a
+         * Bundle with subclasses is a closed union in a conversion or a graph,
+         * and the exact struct in a canonical container. A source in the stored
+         * binding is borrowed; any other is converted by the stored binding's
+         * ops, which refuse a source they cannot hold.
+         */
+        class StoredOperand
+        {
+          public:
+            StoredOperand(ValueTypeRef stored, const ValueView &source, const char *view, const char *operation)
+                : view_{stored, source.data()}
+            {
+                if (source.binding() == stored) { return; }
+                if (!stored || !stored.ops_ref().accepts_source(stored, source.binding()))
+                {
+                    throw std::logic_error(std::string{view} + "::" + operation + ": binding mismatch");
+                }
+                owner_ = Owner{*stored.record()};
+                stored.ops_ref().copy_assign_from(stored, owner_.data(), source.binding(), source.data());
+                view_ = ValueView{stored, static_cast<const void *>(owner_.data())};
+            }
+
+            StoredOperand(const StoredOperand &)            = delete;
+            StoredOperand &operator=(const StoredOperand &) = delete;
+
+            [[nodiscard]] const ValueView &view() const noexcept { return view_; }
+            [[nodiscard]] const void      *data() const noexcept { return view_.data(); }
+
+          private:
+            using Owner = MemoryUtils::ErasedOwner<MemoryUtils::InlineStoragePolicy<>, TypeRecord>;
+
+            Owner     owner_{};
+            ValueView view_;
+        };
     }  // namespace specialized_view_detail
 
     /** Shape-tagged read-only view over an open-ended atomic value. */
@@ -811,17 +850,19 @@ namespace hgraph
         bool add(const ValueView &key) const
         {
             require_element(key, "add");
-            const auto *ops = mutable_ops("add");
+            const auto *ops    = mutable_ops("add");
+            const auto  stored = stored_element(ops, key, "add");
             return specialized_view_detail::require_mutation_hook(ops->add, "MutableSetView", "add", "add")(
-                nullptr, mutable_data(), key.data());
+                nullptr, mutable_data(), stored.data());
         }
         /** Remove ``key`` if present; returns whether the set changed. */
         bool remove(const ValueView &key) const
         {
             require_element(key, "remove");
-            const auto *ops = mutable_ops("remove");
+            const auto *ops    = mutable_ops("remove");
+            const auto  stored = stored_element(ops, key, "remove");
             return specialized_view_detail::require_mutation_hook(ops->remove, "MutableSetView", "remove",
-                                                                   "remove")(nullptr, mutable_data(), key.data());
+                                                                   "remove")(nullptr, mutable_data(), stored.data());
         }
         /** Remove every element. */
         void clear() const
@@ -839,6 +880,12 @@ namespace hgraph
                 throw std::logic_error(std::string{"MutableSetView::"} + what + " requires a mutable set");
             }
             return checked_value_ops<MutableSetValueOps>(binding(), "MutableSetView");
+        }
+        [[nodiscard]] specialized_view_detail::StoredOperand stored_element(const MutableSetValueOps *ops,
+                                                                            const ValueView &key,
+                                                                            const char *what) const
+        {
+            return {ops->element_binding(ops->context, data(), 0), key, "MutableSetView", what};
         }
         void require_element(const ValueView &key, const char *what) const
         {
@@ -963,9 +1010,12 @@ namespace hgraph
         {
             require_key(key, "set_item");
             require_value(value, "set_item");
-            const auto *ops = mutable_ops("set_item");
+            const auto *ops           = mutable_ops("set_item");
+            const auto  converted_key = stored_key(ops, key, "set_item");
+            const specialized_view_detail::StoredOperand converted_value{
+                ops->value_binding(ops->context, data()), value, "MutableMapView", "set_item"};
             specialized_view_detail::require_mutation_hook(ops->insert, "MutableMapView", "set_item", "insert")(
-                nullptr, mutable_data(), key.data(), value.data());
+                nullptr, mutable_data(), converted_key.data(), converted_value.data());
         }
 
         /**
@@ -978,10 +1028,11 @@ namespace hgraph
         [[nodiscard]] ValueView value(const ValueView &key) const
         {
             require_key(key, "value");
-            const auto *ops  = mutable_ops("value");
-            void       *slot = specialized_view_detail::require_mutation_hook(
+            const auto *ops    = mutable_ops("value");
+            const auto  stored = stored_key(ops, key, "value");
+            void       *slot   = specialized_view_detail::require_mutation_hook(
                 ops->value_or_emplace, "MutableMapView", "value", "value_or_emplace")(
-                nullptr, mutable_data(), key.data());
+                nullptr, mutable_data(), stored.data());
             return writable_element(ValueView{ops->value_binding(nullptr, mutable_data()), slot});
         }
 
@@ -989,11 +1040,12 @@ namespace hgraph
         bool remove(const ValueView &key) const
         {
             require_key(key, "remove");
-            const auto *ops = mutable_ops("remove");
+            const auto *ops    = mutable_ops("remove");
+            const auto  stored = stored_key(ops, key, "remove");
             const auto erase = specialized_view_detail::require_mutation_hook(ops->erase, "MutableMapView", "remove",
                                                                                "erase");
-            const bool had = contains(key);
-            erase(nullptr, mutable_data(), key.data());
+            const bool had = contains(stored.view());
+            erase(nullptr, mutable_data(), stored.data());
             return had;
         }
 
@@ -1013,6 +1065,12 @@ namespace hgraph
                 throw std::logic_error(std::string{"MutableMapView::"} + what + " requires a mutable map");
             }
             return checked_value_ops<MutableMapValueOps>(binding(), "MutableMapView");
+        }
+        [[nodiscard]] specialized_view_detail::StoredOperand stored_key(const MutableMapValueOps *ops,
+                                                                        const ValueView &key,
+                                                                        const char *what) const
+        {
+            return {ops->element_binding(ops->context, data(), 0), key, "MutableMapView", what};
         }
         void require_key(const ValueView &key, const char *what) const
         {
