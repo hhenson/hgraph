@@ -6222,3 +6222,165 @@ TEST_CASE("direct deferred switch_node validates callback bindings on activation
         }
     }
 }
+
+namespace
+{
+    // hgraph#2196: a collection, or a bundle or list that holds one, written
+    // through switch_ endpoints and changed back in the same evaluation.
+    using CancelledBundle = TSB<"CancelledSetBundle", Field<"members", TSS<Int>>>;
+    using CancelledList   = TSL<TSS<Int>, 1>;
+
+    template <typename Shape>
+    constexpr bool is_dictionary = std::is_same_v<Shape, TSD<Int, TS<Int>>>;
+
+    // Edits the collection itself: past the link on ``out``, for a bundle or list.
+    template <typename Shape>
+    void edit_holder(const TSOutputView &out, std::initializer_list<Int> added, std::initializer_list<Int> removed)
+    {
+        if constexpr (is_dictionary<Shape>)
+        {
+            for (const Int key : added) { apply_delta(out, dict_delta<Int, TS<Int>>({{key, key}}).view()); }
+            for (const Int key : removed) { apply_delta(out, dict_delta<Int, TS<Int>>({}, {key}).view()); }
+        }
+        else if constexpr (std::is_same_v<Shape, TSS<Int>>) { apply_delta(out, set_delta<Int>(added, removed).view()); }
+        else { apply_delta(out.indexed_child_at(0), set_delta<Int>(added, removed).view()); }
+    }
+
+    struct SetHolderValues
+    {
+        Value start;
+        Value added;
+        Value remove_eight;
+    };
+
+    template <typename Shape>
+    [[nodiscard]] SetHolderValues set_holder_values()
+    {
+        const auto t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+        TSOutput   scratch{ts_type<Shape>()};
+        SetHolderValues result;
+        // A whole dictionary write ticks the values it keeps, so start without any.
+        if constexpr (is_dictionary<Shape>) { apply_delta(scratch.view(t1), dict_delta<Int, TS<Int>>({}).view()); }
+        else { edit_holder<Shape>(scratch.view(t1), {5}, {}); }
+        result.start = Value{scratch.view(t1).value()};
+        edit_holder<Shape>(scratch.view(t2), {8}, {});
+        result.added = Value{scratch.view(t2).value()};
+        edit_holder<Shape>(scratch.view(t3), {}, {8});
+        result.remove_eight = Value{scratch.view(t3).delta_value()};
+        return result;
+    }
+
+    template <typename Shape>
+    struct CancelledHolderWriter
+    {
+        static constexpr auto name = "switch_cancelled_holder_writer";
+        static void eval(In<"step", TS<Int>> step, Out<Shape> out)
+        {
+            const auto values = set_holder_values<Shape>();
+            if (step.value() == 1)
+            {
+                apply_current_value(out.base(), values.start.view());
+                return;
+            }
+            CAPTURE(step.value());
+            const auto prior = out.last_modified_time();
+            const auto now   = out.evaluation_time();
+            if (step.value() == 10)
+            {
+                // A publication without a change: a tick with an empty delta.
+                out.base().begin_mutation(now).mark_modified();
+                CHECK(out.modified());
+                return;
+            }
+            // A whole write stamps every link it passes at once.
+            // A forwarded dictionary takes no whole value by move.
+            const bool moves = !is_dictionary<Shape>;
+            if (step.value() == 7 && moves) { REQUIRE(out.base().begin_mutation(now).move_value_from(Value{values.added})); }
+            else { REQUIRE(out.base().begin_mutation(now).copy_value_from(values.added.view())); }
+            CHECK(out.modified());
+            switch (step.value())
+            {
+            case 2: (void)out.base().begin_mutation(now).copy_value_from(values.start.view()); break;
+            case 3:
+                if (moves) { (void)out.base().begin_mutation(now).move_value_from(Value{values.start}); }
+                else { edit_holder<Shape>(out.base(), {}, {8}); }
+                break;
+            case 4: apply_current_value(out.base(), values.start.view()); break;
+            case 5: apply_delta(out.base(), values.remove_eight.view()); break;
+            case 6: case 7: apply_observed_delta(out.base(), values.remove_eight.view()); break;
+            case 8: edit_holder<Shape>(out.base(), {}, {8}); break;
+            default: return;  // the change stays
+            }
+            CHECK_FALSE(out.modified());
+            CHECK(out.last_modified_time() == prior);
+        }
+    };
+
+    template <typename Shape>
+    struct CancelledHolderObserver
+    {
+        static void eval(In<"step", TS<Int>> step, In<"holder", Shape, InputActivity::Passive> holder)
+        {
+            CAPTURE(step.value());
+            const bool changed = step.value() == 1 || step.value() >= 9;
+            CHECK(holder.modified() == changed);
+            CHECK(holder.base().bound_output().modified() == changed);
+        }
+    };
+
+    template <typename Shape, std::size_t Depth>
+    struct CancelledHolderBranch
+    {
+        static Port<Shape> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto holder = [&] {
+                if constexpr (Depth == 0) { return wire<CancelledHolderWriter<Shape>>(w, step); }
+                else
+                {
+                    return wire<stdlib::switch_>(
+                               w, wire<stdlib::const_>(w, Str{"a"}),
+                               stdlib::switch_cases({{Value{Str{"a"}}, fn<CancelledHolderBranch<Shape, Depth - 1>>()}}),
+                               step)
+                        .template as<Shape>();
+                }
+            }();
+            wire<CancelledHolderObserver<Shape>>(w, step, holder);
+            return holder;
+        }
+    };
+
+    template <typename Shape, std::size_t Depth>
+    void check_cancelled_holder()
+    {
+        stdlib::register_standard_operators();
+        const auto rows = eval_node<CancelledHolderBranch<Shape, Depth>>(values<Int>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+        std::vector<Int> ticked;
+        for (std::size_t row = 0; row < rows.size(); ++row)
+        {
+            if (rows[row].has_value()) { ticked.push_back(static_cast<Int>(row) + 1); }
+        }
+        // The empty publication of step 10 is a row only where the shape has an empty delta.
+        const bool keyed = is_dictionary<Shape> || std::is_same_v<Shape, TSS<Int>>;
+        CHECK(ticked == (keyed ? std::vector<Int>{1, 9, 10} : std::vector<Int>{1, 9}));
+    }
+}  // namespace
+
+TEST_CASE("a write that cancels leaves no tick on any link it passed", "[switch][tsb][tsl][tss][tsd]")
+{
+    using namespace hgraph;
+    SECTION("set, direct") { check_cancelled_holder<TSS<Int>, 0>(); }
+    SECTION("set, switch") { check_cancelled_holder<TSS<Int>, 1>(); }
+    SECTION("set, switch in switch") { check_cancelled_holder<TSS<Int>, 2>(); }
+    SECTION("set, three switches") { check_cancelled_holder<TSS<Int>, 3>(); }
+    SECTION("dictionary, direct") { check_cancelled_holder<TSD<Int, TS<Int>>, 0>(); }
+    SECTION("dictionary, switch") { check_cancelled_holder<TSD<Int, TS<Int>>, 1>(); }
+    SECTION("dictionary, switch in switch") { check_cancelled_holder<TSD<Int, TS<Int>>, 2>(); }
+    SECTION("dictionary, three switches") { check_cancelled_holder<TSD<Int, TS<Int>>, 3>(); }
+    SECTION("bundle, direct") { check_cancelled_holder<CancelledBundle, 0>(); }
+    SECTION("bundle, switch") { check_cancelled_holder<CancelledBundle, 1>(); }
+    SECTION("bundle, switch in switch") { check_cancelled_holder<CancelledBundle, 2>(); }
+    SECTION("list, direct") { check_cancelled_holder<CancelledList, 0>(); }
+    SECTION("list, switch") { check_cancelled_holder<CancelledList, 1>(); }
+    SECTION("list, switch in switch") { check_cancelled_holder<CancelledList, 2>(); }
+    SECTION("list, three switches") { check_cancelled_holder<CancelledList, 3>(); }
+}

@@ -69,13 +69,14 @@ namespace hgraph::ts_input_seams
     /** The target output a delta applied through the link lands on (the
         write-through of ``apply_delta``); throws when the link is unbound. */
     [[nodiscard]] TSOutputView target_link_delta_target(const void *context, const TSOutputView &output);
-    /** Reconcile keyed clocks after a delta or result wrote directly to the producer. */
+    /** Reconcile the clocks of every link between ``output`` and ``target`` after a
+        delta or result wrote directly to the producer. */
     void sync_target_link_after_write(const TSOutputView &output, const TSOutputView &target);
     /** The same for a link's data view: a generic mark or clear written
         through a nested writer's link onto its target (hgraph#2241). */
     void sync_target_link_after_write(const TSDataView &link_view, const TSDataView &target, DateTime modified_time);
-    /** Reconcile a subscribed dictionary link after a nested child cancels. */
-    void sync_cancelled_tsd_link(Notifiable &observer, const TSDataTracking &producer, DateTime modified_time);
+    /** Reconcile a link that follows a dictionary, bundle or list after a nested child cancels. */
+    void sync_cancelled_link(Notifiable &observer, const TSDataTracking &producer, DateTime modified_time);
 }  // namespace hgraph::ts_input_seams
 
 #endif  // HGRAPH_TYPES_TIME_SERIES_DETAIL_TS_INPUT_SEAMS_H

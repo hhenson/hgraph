@@ -948,6 +948,67 @@ namespace
         CHECK_FALSE(writer.as_dict().key_set().modified());
     }
 
+    TEST_CASE("a cancelled write rewinds every link of a forwarding chain", "[keyed-forwarding]")
+    {
+        // A whole write goes link by link, a delta to the producer (hgraph#2196).
+        const auto run = [](const TSValueTypeMetaData *schema, const Value &start, const Value &more, const Value &undo) {
+            const auto next = MIN_ST + MIN_TD;
+            TSOutput   producer{schema}, near{TSEndpointSchema::peered(schema)}, far{TSEndpointSchema::peered(schema)};
+            apply_delta(producer.view(MIN_ST), start.view());
+            near.view(MIN_ST).bind_forwarding_target(producer.view(MIN_ST));
+            far.view(MIN_ST).bind_forwarding_target(near.view(MIN_ST));
+            const auto prior_near = near.view(MIN_ST).last_modified_time();
+            const auto prior_far  = far.view(MIN_ST).last_modified_time();
+            TSOutput   scratch{schema};
+            apply_delta(scratch.view(MIN_ST), start.view());
+            apply_delta(scratch.view(next), more.view());
+            const Value whole{scratch.view(next).value()};
+            auto        now = next;
+            for (const bool observed : {false, true})
+            {
+                CAPTURE(observed);
+                REQUIRE(far.view(now).begin_mutation(now).copy_value_from(whole.view()));
+                REQUIRE(producer.view(now).modified());
+                REQUIRE(near.view(now).modified());
+                REQUIRE(far.view(now).modified());
+                if (observed) { apply_observed_delta(far.view(now), undo.view()); }
+                else { apply_delta(far.view(now), undo.view()); }
+                CHECK_FALSE(producer.view(now).modified());
+                CHECK_FALSE(near.view(now).modified());
+                CHECK_FALSE(far.view(now).modified());
+                CHECK(near.view(now).last_modified_time() == prior_near);
+                CHECK(far.view(now).last_modified_time() == prior_far);
+                now += MIN_TD;
+            }
+            apply_delta(far.view(now), more.view());
+            CHECK(near.view(now).modified());
+            CHECK(far.view(now).modified());
+        };
+        SECTION("set")
+        {
+            run(ts_type<TSS<Int>>(), set_delta<Int>({5}, {}), set_delta<Int>({8}, {}), set_delta<Int>({}, {8}));
+        }
+        SECTION("dictionary")
+        {
+            run(book_schema(), dict_delta<Int, N>({}), dict_delta<Int, N>({{8, 8}}), dict_delta<Int, N>({}, {8}));
+        }
+        SECTION("list")
+        {
+            const auto       *schema = ts_type<TSL<TSS<Int>, 1>>();
+            TSOutput          scratch{schema};
+            std::vector<Value> deltas;
+            auto              now = MIN_ST;
+            for (const auto &delta : {set_delta<Int>({5}, {}), set_delta<Int>({8}, {}), set_delta<Int>({}, {8})})
+            {
+                const auto root = scratch.view(now);
+                apply_delta(root.indexed_child_at(0), delta.view());
+                deltas.emplace_back(root.delta_value());
+                now += MIN_TD;
+            }
+            run(schema, deltas[0], deltas[1], deltas[2]);
+        }
+    }
+
     TEST_CASE("Keyed delta write-through requires a bound producer", "[keyed-forwarding]")
     {
         const auto *schema = book_schema();

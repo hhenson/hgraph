@@ -1677,8 +1677,16 @@ unmodified and never-modified (TS-7). On a ``TSD``, a cancelled first write
 publishes nothing, so its ``invalidate`` in the same deferred evaluation
 leaves the link rewound and wakes no one (TIME-7). A ``TSS`` clear always
 publishes, so the same sequence on a set wakes the target and the link
-once each. These rules implement hgraph#2241 and hgraph#2245. Forwarded
-``TSB`` and ``TSL`` links remain hgraph#2196.
+once each. These rules implement hgraph#2241 and hgraph#2245.
+
+``TSB`` and ``TSL`` links follow their target's clock in the same way, also
+when the cancelled change is in a nested collection. A child's cancel bubbles
+through the bundle or list that owns it, which then rewinds each link that had
+followed it. When writers are chained (a ``switch_`` in a ``switch_``), a whole
+write goes from link to link and stamps each one, while a delta or a key edit
+lands on the producer. Every write therefore reconciles all links between the
+writer and the producer, and every node on the chain defers its notifications
+until the writing node finishes (hgraph#2196).
 
 A TSS instance can be **owning** — a TSS output written by a node — or
 **read-only** — a TSS view exposed by another container (see TSD).

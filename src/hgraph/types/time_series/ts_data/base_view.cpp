@@ -598,15 +598,11 @@ namespace {
 void TSDataMutationView::mark_modified() {
   require_active_mutation();
   const auto &table = ops();
-  // Only the keyed kinds reconcile a link clock here. Forwarded TSB/TSL
-  // links are hgraph#2196.
-  if (table.is_target_link && (table.kind == TSTypeKind::TSD || table.kind == TSTypeKind::TSS)) {
-    if (const auto *link = writing_link(view())) {
-      const auto target = writing_link_target(*link, mutation_time_);
-      target.begin_mutation(mutation_time_).mark_modified();
-      ts_input_seams::sync_target_link_after_write(view(), target.data_view(), mutation_time_);
-      return;
-    }
+  if (const auto *link = writing_link(view())) {
+    const auto target = writing_link_target(*link, mutation_time_);
+    target.begin_mutation(mutation_time_).mark_modified();
+    ts_input_seams::sync_target_link_after_write(view(), target.data_view(), mutation_time_);
+    return;
   }
   prepare_dict_generic_publication(*this, table, mutation_time_);
   mark_modified(table);
