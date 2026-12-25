@@ -4,6 +4,7 @@
 #include <hgraph/python/object_semantics.h>
 #include <hgraph/python/ts_data_conversion.h>
 #include <hgraph/types/metadata/type_realization.h>
+#include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/util/scope.h>
 #include "py_carriers.h"   // PyValueType: the resolver hands back the DSL's ValueType carrier
 
@@ -21,6 +22,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -494,11 +496,20 @@ namespace hgraph::python_bridge
         [[nodiscard]] Value py_container_to_value(nb::handle object)
         {
             auto &registry = TypeRegistry::instance();
-            const auto build = [&](const ValueTypeMetaData *schema, auto &&fill) {
-                const auto type = ValuePlanFactory::instance().type_for(schema);
-                Value      value{type};
+            const auto build = [&](ValueTypeRef type, auto &&fill) {
+                Value value{type};
                 fill(value.begin_mutation());
                 return value;
+            };
+            // A converted value can have another binding than its schema's
+            // canonical one: a Bundle whose fields hold a class with a subclass
+            // keeps the subclass only in its realized binding. A set or a map
+            // stores the binding that its members have (hgraph#2653).
+            const auto shared_binding = [](const auto &values, auto &&member) {
+                const ValueTypeRef first = member(values.front()).binding();
+                return std::ranges::all_of(values, [&](const auto &value) { return member(value).binding() == first; })
+                           ? first
+                           : ValuePlanFactory::instance().type_for(first.schema());
             };
             if (nb::isinstance<nb::frozenset>(object) || nb::isinstance<nb::set>(object))
             {
@@ -511,7 +522,8 @@ namespace hgraph::python_bridge
                 {
                     return box_python_object(object);
                 }
-                return build(registry.mutable_set(elements.front().schema()), [&](ValueView view) {
+                const auto element_binding = shared_binding(elements, std::identity{});
+                return build(mutable_set_type(element_binding), [&](ValueView view) {
                     MutableSetView set{std::move(view)};
                     for (const auto &element : elements) { set.add(element.view()); }
                 });
@@ -531,7 +543,9 @@ namespace hgraph::python_bridge
                 {
                     return box_python_object(object);
                 }
-                return build(registry.mutable_map(entries.front().first.schema(), entries.front().second.schema()),
+                const auto key_binding = shared_binding(entries, [](const auto &entry) -> const Value & { return entry.first; });
+                const auto value_binding = shared_binding(entries, [](const auto &entry) -> const Value & { return entry.second; });
+                return build(mutable_map_type(key_binding, value_binding),
                              [&](ValueView view) {
                                  MutableMapView map{std::move(view)};
                                  for (const auto &[key, item] : entries) { map.set_item(key.view(), item.view()); }
@@ -574,7 +588,8 @@ namespace hgraph::python_bridge
                 {
                     return box_python_object(object);
                 }
-                return build(registry.mutable_list(elements.front().schema()), [&](ValueView view) {
+                const auto list_type = ValuePlanFactory::instance().type_for(registry.mutable_list(elements.front().schema()));
+                return build(list_type, [&](ValueView view) {
                     MutableListView list{std::move(view)};
                     for (const auto &element : elements) { list.push_back(element.view()); }
                 });

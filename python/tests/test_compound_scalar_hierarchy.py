@@ -2102,3 +2102,19 @@ def test_a_container_of_a_class_with_a_subclass_reaches_a_node_unchanged(value, 
     members = received[0].items() if isinstance(value, dict) else enumerate(received[0])
     expected = value.items() if isinstance(value, dict) else enumerate(value)
     assert sorted(repr(member) for _, member in members) == sorted(repr(member) for _, member in expected)
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param({"a": _BASE}, id="dict-value"),
+    pytest.param({_BASE: 1}, id="dict-key"),
+    pytest.param({_BASE}, id="set"),
+    pytest.param({"a": _HOLDERS["row-of-child"]}, id="field"),
+])
+def test_const_refuses_a_mutable_container_of_a_class_with_a_subclass(value):
+    """A node takes it as a scalar (hgraph#2653), a time-series does not."""
+    @graph
+    def application(ts: TS[int]) -> TS[str]:
+        return hg.str_(const(value))
+
+    with pytest.raises(Exception, match="polymorphic Bundle .* not supported in mutable"):
+        eval_node(application, [1])
