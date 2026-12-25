@@ -689,6 +689,7 @@ def _check_signs_its_fields(tmp_path, scalar, read, changed):
     pytest.param(lambda holder: {"a": (holder,)}, id="in-dict-value"),
     pytest.param(lambda holder: {(holder,): 1}, id="in-dict-key"),
     pytest.param(lambda holder: frozenset({(holder,)}), id="in-set"),
+    pytest.param(lambda holder: [(holder,)], id="in-list"),
 ])
 @pytest.mark.parametrize("saved, changed", [
     pytest.param(NarrowLimits(timedelta(1), 4, 2), NarrowLimits(timedelta(1), 4, 9), id="field-of-subclass"),

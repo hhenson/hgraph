@@ -2151,7 +2151,6 @@ def _received_by_a_node(value, annotation):
     return received
 
 
-@pytest.mark.parametrize("pooled", [False, True], ids=["inline", "pooled"])
 @pytest.mark.parametrize("value, annotation", [
     pytest.param(_CHILD_HOLDER, object, id="no-container"),
     pytest.param((_CHILD_HOLDER,), object, id="tuple"),
@@ -2173,38 +2172,72 @@ def _received_by_a_node(value, annotation):
     pytest.param({"a": {"b": (_CHILD_HOLDER,)}}, object, id="in-nested-dict"),
     pytest.param({"a": (_BASE_HOLDER,), "b": (_CHILD_HOLDER,)}, object, id="base-and-child-in-dict"),
     pytest.param({"a": (_BASE_HOLDER,)}, object, id="base-in-dict"),
+    pytest.param([(_CHILD_HOLDER,)], object, id="in-list"),
+    pytest.param([(_CHILD_HOLDER, 1)], object, id="heterogeneous-in-list"),
+    pytest.param([(_BASE_HOLDER,), (_CHILD_HOLDER,)], object, id="base-and-child-in-list"),
+    pytest.param({"a": [(_CHILD_HOLDER,)]}, object, id="in-list-in-dict"),
     pytest.param([(_BASE_HOLDER,)], object, id="base-in-list"),
 ])
-def test_a_tuple_keeps_a_subclass_value_in_a_field(value, annotation, pooled):
+def test_a_tuple_keeps_a_subclass_value_in_a_field(value, annotation):
     """hgraph#2660: a tuple cut the value in the field down to the declared base."""
-    with hg.GlobalContext(hg.GlobalState()):
-        if pooled:
-            hg.set_pooled_compound_scalar_storage()
-        # Compare the text too: it names the class of each value at any depth.
-        received = _received_by_a_node(value, annotation)
-        assert received == [value]
-        assert repr(received) == repr([value])
+    # Two of these dataclasses are equal only if they have the same class.
+    assert _received_by_a_node(value, annotation) == [value]
 
 
 @pytest.mark.parametrize("value", [
-    pytest.param([_CHILD_HOLDER], id="list"),
-    pytest.param([(_CHILD_HOLDER,)], id="tuple-in-list"),
-    pytest.param([(_CHILD_HOLDER, 1)], id="heterogeneous-in-list"),
-    pytest.param(([_CHILD_HOLDER],), id="list-in-tuple"),
-    pytest.param({"a": [(_CHILD_HOLDER,)]}, id="tuple-in-list-in-dict"),
+    pytest.param(([_CHILD_HOLDER],), id="list"),
+    pytest.param(({"a": _CHILD_HOLDER},), id="dict"),
+    pytest.param((frozenset({_CHILD_HOLDER}),), id="set"),
+    pytest.param(([_BASE_HOLDER],), id="base-in-list"),
 ])
-def test_a_list_refuses_a_subclass_value_in_a_field(value):
-    """A list holds the exact declared class: wiring refuses, and cuts nothing down."""
-    with pytest.raises(ValueError, match="requires the same concrete Tuple or Bundle schema"):
+def test_a_tuple_that_holds_a_mutable_container_is_refused(value):
+    """Refused, not cut down (hgraph#2558)."""
+    with pytest.raises(RuntimeError, match="from_python is not available|polymorphic Bundle .* in mutable"):
         _received_by_a_node(value, object)
 
 
-def test_a_constant_tuple_keeps_a_subclass_value_in_a_field():
-    @graph
-    def application() -> TS[tuple[_ScalarHolder, ...]]:
-        return hg.const((_CHILD_HOLDER,), TS[tuple[_ScalarHolder, ...]])
+@dataclass(frozen=True)
+class _PooledItem(CompoundScalar, namespace="tests.scalar_argument"):
+    n: int = 0
 
-    assert repr(eval_node(application)) == repr([(_CHILD_HOLDER,)])
+
+@dataclass(frozen=True)
+class _WidePooledItem(_PooledItem):
+    """More than 32 bytes larger than its base: only then is a value pooled."""
+    a: str = "a"
+    b: str = "b"
+    c: str = "c"
+
+
+@dataclass(frozen=True)
+class _PooledHolder(CompoundScalar, namespace="tests.scalar_argument"):
+    item: _PooledItem = None
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["inline", "pooled"])
+@pytest.mark.parametrize("target", [
+    pytest.param((), id="inferred"),
+    pytest.param((TS[tuple[_PooledHolder, ...]],), id="typed"),
+])
+def test_a_constant_tuple_keeps_a_subclass_value_in_a_field(target, pooled):
+    """The graph stores the constant, so its field is pooled where that is chosen."""
+    value = (_PooledHolder(_PooledItem(1)), _PooledHolder(_WidePooledItem(2, "x" * 40)))
+    received = []
+
+    @compute_node
+    def receive(ts: TS[tuple[_PooledHolder, ...]]) -> TS[tuple[_PooledHolder, ...]]:
+        received.append(ts.value)
+        return ts.value
+
+    @graph
+    def application() -> TS[tuple[_PooledHolder, ...]]:
+        return receive(hg.const(value, *target))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        if pooled:
+            hg.set_pooled_compound_scalar_storage()
+        assert eval_node(application) == [value]
+        assert received == [value]
 
 
 def test_an_object_output_keeps_a_subclass_value_in_a_field_of_a_tuple():
@@ -2213,4 +2246,4 @@ def test_an_object_output_keeps_a_subclass_value_in_a_field_of_a_tuple():
     def give(ts: TS[int]) -> TS[object]:
         return (_CHILD_HOLDER,) if ts.value == 1 else (_CHILD_HOLDER, ts.value)
 
-    assert repr(eval_node(give, [1, 2])) == repr([(_CHILD_HOLDER,), (_CHILD_HOLDER, 2)])
+    assert eval_node(give, [1, 2]) == [(_CHILD_HOLDER,), (_CHILD_HOLDER, 2)]
