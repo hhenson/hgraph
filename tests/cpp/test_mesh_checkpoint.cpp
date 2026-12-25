@@ -86,6 +86,28 @@ struct RecursiveComponent {
   }
 };
 
+// Two links of one instance, which can name the same key.
+struct TwoPeers {
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value, Port<TS<Int>> a, Port<TS<Int>> b) {
+    auto first = wire<AddOptionalPeer>(w, value, stdlib::mesh_ref<TS<Int>>(w, a));
+    return wire<AddOptionalPeer>(w, first, stdlib::mesh_ref<TS<Int>>(w, b));
+  }
+};
+struct TwoPeerMesh {
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, NamedPort<"values", TSD<Int, TS<Int>>> values,
+      NamedPort<"a", TSD<Int, TS<Int>>> a, NamedPort<"b", TSD<Int, TS<Int>>> b,
+      NamedPort<"keys", TSS<Int>> keys) {
+    return wire<stdlib::mesh_>(w, fn<TwoPeers>(), values, a, b, arg<"__keys__">(keys))
+        .as<TSD<Int, TS<Int>>>();
+  }
+};
+struct TwoPeerComponent {
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> values,
+      Port<TSD<Int, TS<Int>>> a, Port<TSD<Int, TS<Int>>> b, Port<TSS<Int>> keys) {
+    return stdlib::component<TwoPeerMesh>(w, "mesh_strategy", values, a, b, keys);
+  }
+};
+
 struct KeyChain {
   static Port<TS<Int>> compose(Wiring &w, NamedPort<"key", TS<Int>> key, Port<TS<Int>> link) {
     return wire<AddOptionalPeer>(w, key, stdlib::mesh_ref<TS<Int>>(w, link));
@@ -243,6 +265,84 @@ TEST_CASE("mesh checkpoint restores generic references to recursive subscription
       REQUIRE(image);
       begin = end;
     }
+  }
+}
+
+TEST_CASE("mesh checkpoint restores every read one instance has of a key", "[checkpoint][mesh][hgraph#2498]") {
+  stdlib::register_standard_operators();
+  using Steps = std::vector<std::optional<Value>>;
+  const auto delta = [](std::initializer_list<std::pair<Int, Int>> modified,
+                        std::initializer_list<Int> removed = {}) {
+    return dict_delta<Int, TS<Int>>(modified, removed);
+  };
+  // Runs the steps with a restart after each number of them in turn, and
+  // after every one.
+  const auto check_every_cut = [](const Steps &inputs, const Steps &a, const Steps &b, const Steps &expected) {
+    const Steps keys{set_delta<Int>({3}, {})};
+    const auto count = expected.size();
+    for (std::size_t cut = 1; cut <= count; ++cut) {
+      CAPTURE(cut);
+      std::optional<ComponentCheckpoint> image;
+      for (std::size_t begin = 0; begin < count;) {
+        const auto end = cut == count ? begin + 1 : begin == 0 ? cut : count;
+        const auto slice = [&](Steps steps) {
+          steps.resize(count);
+          return Steps(steps.begin() + begin, steps.begin() + end);
+        };
+        GlobalContext context;
+        configure(context, image);
+        CHECK_OUTPUT(eval_node_with_options<TwoPeerComponent>(
+            {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
+             .end_time = MIN_ST + MIN_TD * static_cast<Int>(end)},
+            slice(inputs), slice(a), slice(b), slice(keys)), slice(expected));
+        REQUIRE(image);
+        begin = end;
+      }
+    }
+  };
+  const auto first = delta({{1, 10}, {2, 5}, {3, 0}});
+  const auto both_read_1 = delta({{1, 10}, {3, 20}});
+
+  SECTION("the reads move away one at a time") {
+    check_every_cut(
+        values<Value>(first, none, none, delta({{1, 11}}), none, delta({{1, 12}, {2, 6}})),
+        values<Value>(delta({{3, 1}}), none, none, none, delta({{3, 2}}), none),
+        values<Value>(delta({{3, 1}}), none, delta({{3, 2}}), none, none, none),
+        values<Value>(both_read_1, none, delta({{2, 5}, {3, 15}}), delta({{1, 11}, {3, 16}}),
+                      delta({{3, 10}}, {1}), delta({{2, 6}, {3, 12}})));
+  }
+  SECTION("the reads become invalid one at a time") {
+    check_every_cut(
+        values<Value>(first, none, none, delta({{1, 11}}), none, delta({{1, 12}, {3, 1}})),
+        values<Value>(delta({{3, 1}}), none, none, none, delta({}, {3}), none),
+        values<Value>(delta({{3, 1}}), none, delta({}, {3}), none, none, none),
+        values<Value>(both_read_1, none, delta({{3, 10}}), delta({{1, 11}, {3, 11}}),
+                      delta({{3, 0}}, {1}), delta({{3, 1}})));
+  }
+}
+
+TEST_CASE("mesh checkpoint restores both reads of a link that closes a cycle", "[checkpoint][mesh][hgraph#2498]") {
+  stdlib::register_standard_operators();
+  const auto links = [](std::initializer_list<std::pair<Int, Int>> modified) {
+    return values<Value>(dict_delta<Int, TS<Int>>(modified));
+  };
+  // 3 reads 1 twice. After the restore 1 reads 3, and one read of 1 moves.
+  for (const bool first_moves : {false, true}) {
+    CAPTURE(first_moves);
+    GlobalContext context;
+    std::optional<ComponentCheckpoint> image;
+    configure(context, image);
+    const auto second = MIN_ST + MIN_TD;
+    CHECK_OUTPUT(eval_node_with_options<TwoPeerComponent>(
+        {.start_time = MIN_ST, .end_time = second}, links({{1, 10}, {2, 5}, {3, 0}}),
+        links({{3, 1}}), links({{3, 1}}), values<Value>(set_delta<Int>({1, 3}, {}))),
+        links({{1, 10}, {3, 20}}));
+    REQUIRE(image);
+    CHECK_THROWS_WITH(eval_node_with_options<TwoPeerComponent>(
+        {.start_time = second, .end_time = second + MIN_TD}, values<Value>(none),
+        first_moves ? links({{1, 3}, {3, 2}}) : links({{1, 3}}),
+        first_moves ? values<Value>(none) : links({{3, 2}}), values<Value>(none)),
+        Catch::Matchers::ContainsSubstring("mesh_ has a dependency cycle"));
   }
 }
 

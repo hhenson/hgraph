@@ -1,3 +1,5 @@
+import pytest
+
 import hgraph as hg
 
 
@@ -137,3 +139,126 @@ def test_mesh_removes_a_whole_dependency_chain_with_its_last_requester():
         {key: hg.REMOVE for key in range(1, 6)},
         None,
     ]
+
+
+@hg.graph
+def _two_links(spot: hg.TS[int], a: hg.TS[int], b: hg.TS[int]) -> hg.TS[int]:
+    return spot + hg.default(hg.mesh_(_two_links)[a], 0) + hg.default(hg.mesh_(_two_links)[b], 0)
+
+
+@hg.graph
+def _two_link_mesh(
+    spot: hg.TSD[int, hg.TS[int]],
+    a: hg.TSD[int, hg.TS[int]],
+    b: hg.TSD[int, hg.TS[int]],
+    keys: hg.TSS[int],
+) -> hg.TSD[int, hg.TS[int]]:
+    return hg.mesh_(_two_links, spot, a, b, __keys__=keys)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_mesh_keeps_a_key_read_twice_until_its_last_read_moves(swap):
+    # hgraph#2498: 3 reads 1 twice, and its reads move to 2 one at a time.
+    moves_last = [{3: 1}, None, None, {3: 2}, None]
+    moves_first = [{3: 1}, {3: 2}, None, None, None]
+    a, b = (moves_first, moves_last) if swap else (moves_last, moves_first)
+    assert hg.eval_node(
+        _two_link_mesh,
+        [{1: 10, 2: 5, 3: 0}, None, {1: 11}, None, {1: 12, 2: 6}],
+        a,
+        b,
+        [{3}, None, None, None, None],
+    ) == [
+        {1: 10, 3: 20},
+        {2: 5, 3: 15},
+        {1: 11, 3: 16},
+        {1: hg.REMOVE, 3: 10},
+        {2: 6, 3: 12},
+    ]
+
+
+def test_mesh_reader_still_waits_for_a_requested_key_after_one_of_its_reads_moves():
+    # hgraph#2498: in cycle 3 instance 1 has to wait for 4, while 3 has work of its own.
+    assert hg.eval_node(
+        _two_link_mesh,
+        [{1: 10, 2: 5, 3: 0, 4: 7}, None, {3: 100}],
+        [{3: 1}, None, {1: 4}],
+        [{3: 1}, {3: 2}, None],
+        [{1, 3, 4}, None, None],
+    ) == [
+        {1: 10, 3: 20, 4: 7},
+        {2: 5, 3: 15},
+        {1: 17, 3: 122},
+    ]
+
+
+@hg.compute_node(valid=("spot",))
+def _add_peers(spot: hg.TS[int], a: hg.TS[int], b: hg.TS[int]) -> hg.TS[int]:
+    return spot.value + sum(peer.value for peer in (a, b) if peer.valid)
+
+
+@hg.graph
+def _two_peers(spot: hg.TS[int], a: hg.TS[int], b: hg.TS[int]) -> hg.TS[int]:
+    return _add_peers(spot, hg.mesh_(_two_peers)[a], hg.mesh_(_two_peers)[b])
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_mesh_keeps_a_key_read_twice_until_its_last_read_is_invalid(swap):
+    # hgraph#2498
+    @hg.graph
+    def g(
+        spot: hg.TSD[int, hg.TS[int]],
+        a: hg.TSD[int, hg.TS[int]],
+        b: hg.TSD[int, hg.TS[int]],
+        keys: hg.TSS[int],
+    ) -> hg.TSD[int, hg.TS[int]]:
+        return hg.mesh_(_two_peers, spot, a, b, __keys__=keys)
+
+    leaves_first = [{3: 1}, {3: hg.REMOVE}, None, None, None]
+    leaves_last = [{3: 1}, None, None, {3: hg.REMOVE}, None]
+    a, b = (leaves_first, leaves_last) if swap else (leaves_last, leaves_first)
+    assert hg.eval_node(
+        g, [{1: 10, 3: 0}, None, {1: 11}, None, {1: 12, 3: 1}], a, b, [{3}, None, None, None, None]
+    ) == [
+        {1: 10, 3: 20},
+        {3: 10},
+        {1: 11, 3: 11},
+        {1: hg.REMOVE, 3: 0},
+        {3: 1},
+    ]
+
+
+@hg.component(recordable_id="mesh-key-read-twice")
+def _checkpointed_two_peers(
+    spot: hg.TSD[int, hg.TS[int]],
+    a: hg.TSD[int, hg.TS[int]],
+    b: hg.TSD[int, hg.TS[int]],
+    keys: hg.TSS[int],
+) -> hg.TSD[int, hg.TS[int]]:
+    return hg.mesh_(_two_peers, spot, a, b, __keys__=keys)
+
+
+@pytest.mark.parametrize("leave", [2, hg.REMOVE_IF_EXISTS], ids=["moves", "invalid"])
+def test_restored_mesh_keeps_a_key_read_twice_until_its_last_read_goes(tmp_path, leave):
+    # hgraph#2498
+    persistence = pytest.importorskip("hgraph_persistence")
+    store = persistence.ComponentCheckpointStore(tmp_path)
+    left = 5 if leave == 2 else 0
+    steps = [
+        # spot, a, b, keys, expected; the graph restarts after each step
+        ({1: 10, 2: 5, 3: 0}, {3: 1}, {3: 1}, {3}, {1: 10, 3: 20}),
+        (None, None, {3: leave}, None, {3: 10 + left, **({2: 5} if left else {})}),
+        ({1: 11}, None, None, None, {1: 11, 3: 11 + left}),
+        (None, {3: leave}, None, None, {1: hg.REMOVE, 3: 2 * left}),
+        ({1: 12, 3: 1}, None, None, None, {3: 1 + 2 * left}),
+    ]
+    for index, (spot, a, b, keys, expected) in enumerate(steps):
+        start = hg.MIN_ST + index * hg.MIN_TD
+        with hg.GlobalState() as state:
+            persistence.configure_component_recovery(
+                store, "mesh-key-read-twice", f"run-{index}", *([f"run-{index - 1}"] if index else []), global_state=state
+            )
+            assert hg.eval_node(
+                _checkpointed_two_peers, [spot], [a], [b], [keys],
+                __start_time__=start, __end_time__=start + hg.MIN_TD,
+            ) == [expected]
