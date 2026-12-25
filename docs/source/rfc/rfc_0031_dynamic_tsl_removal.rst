@@ -116,7 +116,9 @@ Truncated elements follow the ``TSD`` slot contract:
 * the child's storage is **retained** for the rest of the delta window so
   ``removed_values()`` and ``removed_items()`` can read its last value;
 * growing back into a retained index within the same window **resurrects** the
-  same child with its payload intact, exactly as ``TSD`` reinsertion does; and
+  same child without its old values, exactly as ``TSD`` reinsertion does: the
+  child is withdrawn first, so a position the new write leaves out has no value
+  (hgraph#2448); and
 * the next window roll invalidates observers
   (``invalidate_owned_ts_data_tree``) and only then destroys the retained
   tail.

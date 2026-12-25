@@ -2462,8 +2462,8 @@ TEST_CASE("TSDataPlanFactory: dynamic TSL truncation retains and resurrects with
     auto list = view.as_list();
     const void *child3_data = list.at(3).data();
 
-    // 5 -> 3 -> 4 inside one cycle: index 3 is RESURRECTED with its payload,
-    // so the net structural delta reports only index 4 removed.
+    // 5 -> 3 -> 4 inside one cycle: index 3 comes back in place without its
+    // old value (hgraph#2448). It is live again, so only index 4 is removed.
     list.resize(3, t2);
     list.resize(4, t2);
     {
@@ -2474,7 +2474,8 @@ TEST_CASE("TSDataPlanFactory: dynamic TSL truncation retains and resurrects with
     list = view.as_list();
     REQUIRE(list.size() == 4);
     REQUIRE(list.at(3).data() == child3_data);
-    REQUIRE(list.at(3).value().checked_as<std::int32_t>() == 44);
+    REQUIRE_FALSE(list.at(3).has_current_value());
+    REQUIRE(list.at(3).invalidated(t2));
     REQUIRE(std::vector<std::size_t>(list.removed_indices(t2).begin(), list.removed_indices(t2).end()) ==
             std::vector<std::size_t>{4});
     REQUIRE(list.added_indices(t2).begin() == list.added_indices(t2).end());

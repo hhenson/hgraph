@@ -191,9 +191,8 @@ namespace hgraph
                         case TSTypeKind::TSD:
                         {
                             const auto modified = delta.as_bundle().at("modified").as_map();
-                            if (!step_node.entry_key.has_value()) { return {}; }
-                            const auto key = step_node.entry_key.view();
-                            if (!modified.contains(key)) { return {}; }
+                            const auto key = detail::target_key_at_node(current, step_node);
+                            if (!key.has_value() || !modified.contains(key)) { return {}; }
                             step(modified.at(key));
                             break;
                         }

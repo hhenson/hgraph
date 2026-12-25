@@ -404,10 +404,12 @@ TSData implementation families
     owned child tree and marks the slot not live, but retains the constructed
     key and child for the rest of the engine cycle. Reinsertion during that
     interval resurrects the same slot without allocating or reconstructing its
-    payload. Its delta bookkeeping is re-derived from the resurrected state:
-    the earlier removal is withdrawn, and a child modified in the current
-    window is reported modified again even though its once-per-window
-    modification record was already consumed. Conversely, removing a key that
+    child. The slot comes back and its values do not: a key added again is a
+    new member, so before the insert every part of the retained child that
+    holds a value is withdrawn at the current time (hgraph#2448). The output
+    then holds what the same writes give over two cycles, and a part the new
+    write leaves out reads as invalid and as having lost its value in this
+    cycle. The key set nets to no change. Conversely, removing a key that
     was freshly inserted in the same evaluation reclaims its slot immediately
     instead of retaining it for the cycle, and when all per-cycle changes cancel
     to an empty net delta on an already-valid dictionary (or its key set), the
@@ -428,8 +430,9 @@ TSData implementation families
     size is the current length when it differs from the opening length.
     Truncated children are stopped at removal time and RETAINED for the rest of
     the delta window, so ``removed_values()`` can read their last value and a
-    re-grow inside the same window resurrects the same child, exactly as ``TSD``
-    reinsertion does. The next window roll invalidates their observers and only
+    re-grow inside the same window resurrects the same child without its old
+    values, exactly as ``TSD`` reinsertion does. A position that comes back and
+    is not written is in the delta's ``removed`` set. The next window roll invalidates their observers and only
     then destroys them; there is no separate retired-child side channel. Because
     a new index must be attributed to the delta window, growth needs an
     evaluation time: it goes through the timed ``resize`` /

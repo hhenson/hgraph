@@ -1398,6 +1398,14 @@ namespace hgraph::detail
         return ops.target_child(parent, slot);
     }
 
+    ValueView target_key_at_node(const TSDataView &dictionary, const TSInputTargetActiveNode &node)
+    {
+        if (node.entry_key.has_value()) { return node.entry_key.view(); }
+        const auto entries = dictionary.as_dict();
+        const auto slot    = node.slot & ~TSInputTargetActiveNode::by_slot;
+        return slot < entries.slot_capacity() && entries.slot_live(slot) ? entries.key_at_slot(slot) : ValueView{};
+    }
+
     void TSInputTargetActiveNode::clear_observed() noexcept
     {
         scheduling_subscribed = false;
@@ -2983,6 +2991,15 @@ namespace hgraph::detail
         if (owner == nullptr) { return nullptr; }
         return fallback_on_exception<TSInputTargetActiveNode *>(nullptr,
                                                                 [&] { return find_keyed_child(*owner, key); });
+    }
+
+    TSInputTargetActiveNode *target_link_find_slot_node(const TSDataView &view, TSInputTargetActiveNode *parent,
+                                                        std::size_t slot) noexcept
+    {
+        auto *link = mutable_target_link_storage(view);
+        if (link == nullptr) { return nullptr; }
+        auto *owner = parent != nullptr ? parent : link->state_.active_root();
+        return owner != nullptr ? owner->child_at(TSInputTargetActiveNode::by_slot | slot) : nullptr;
     }
 
     TSInputTargetActiveNode *target_link_child_node(const TSDataView &view,

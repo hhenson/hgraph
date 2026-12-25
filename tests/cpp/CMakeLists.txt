@@ -356,6 +356,7 @@ hgraph_add_test_objects(hgraph_stdlib_test_objects
 )
 
 hgraph_add_test_objects(hgraph_value_test_objects
+    test_collection_membership.cpp
     test_any_value.cpp
     test_bundle_builder.cpp
     test_compact_storage.cpp

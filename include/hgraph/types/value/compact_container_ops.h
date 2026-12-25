@@ -49,6 +49,28 @@ namespace hgraph
             return seed;
         }
 
+        /** The hash of a tuple or bundle, field by field in declared order. An
+            owned composite and every borrowed view that equals one, such as a
+            set or dictionary delta, use this one rule (hgraph#2167). */
+        class CompositeHash
+        {
+          public:
+            void add(std::size_t field_hash) noexcept { seed_ = combine_hash(seed_, field_hash); }
+            void add_unset() noexcept { add(0x9e3779b97f4a7c15ULL); }
+            [[nodiscard]] std::size_t value() const noexcept { return seed_; }
+
+          private:
+            std::size_t seed_{0};
+        };
+
+        template <typename... FieldHashes>
+        [[nodiscard]] std::size_t composite_hash(FieldHashes... field_hashes) noexcept
+        {
+            CompositeHash result;
+            (result.add(field_hashes), ...);
+            return result.value();
+        }
+
         template <typename WriteElement>
         [[nodiscard]] inline std::string format_delimited(char open,
                                                           char close,

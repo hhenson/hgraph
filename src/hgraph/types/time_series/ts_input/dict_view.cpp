@@ -174,6 +174,22 @@ namespace hgraph
         child.make_passive();
     }
 
+    void TSDInputView::make_passive_at_slot(std::size_t slot) const
+    {
+        if (view_.data_.is_target_position())
+        {
+            if (auto *node = detail::target_link_find_slot_node(view_.data_.raw_data,
+                                                                view_.data_.target_path_node(), slot);
+                node != nullptr)
+            {
+                detail::make_target_link_passive(view_.data_.raw_data, node);
+            }
+            return;
+        }
+        // Without a target link every child is the input's own, found by slot.
+        if (slot < slot_capacity() && slot_occupied(slot)) { at_slot(slot).make_passive(); }
+    }
+
     Range<ValueView> TSDInputView::keys() const & { return data_view().keys(); }
 
     Range<TSInputView> TSDInputView::values() const &

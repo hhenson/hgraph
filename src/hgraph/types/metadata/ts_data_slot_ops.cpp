@@ -93,6 +93,17 @@ namespace hgraph::ts_data_plan_factory_detail
                 });
         }
 
+        /** The owner's publication for an insert that ends in an exception:
+            the mutation view gets no result to publish from. The exception in
+            flight is the one the caller sees. */
+        void publish_interrupted_insert(TSDataTracking &owner, DateTime modified_time) noexcept
+        {
+            FirstExceptionRecorder failure;
+            failure.capture([&] {
+                if (owner.record_modified(modified_time)) { owner.parent.notify_child_modified(modified_time); }
+            });
+        }
+
         [[nodiscard]] std::size_t combine_hash(std::size_t seed, std::size_t value) noexcept
         {
             seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
@@ -358,7 +369,9 @@ namespace hgraph::ts_data_plan_factory_detail
                     effective_key = adapted_key->view();
                 }
 
-                const auto result = keys_.insert(effective_key);
+                const auto result = keys_.insert(effective_key, [&](const auto &interrupted) {
+                    record_interrupted_insert(interrupted, modified_time);
+                });
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
 
@@ -375,18 +388,21 @@ namespace hgraph::ts_data_plan_factory_detail
                 // iteration still exposes read-only element views, so the
                 // ownership fact is applied explicitly at this boundary.
                 KeySlotStore::InsertResult result{};
+                const auto on_interrupted = [&](const auto &interrupted) {
+                    record_interrupted_insert(interrupted, modified_time);
+                };
                 if (key.binding() == key_binding_)
                 {
-                    result = keys_.insert_move(const_cast<void *>(key.data()));
+                    result = keys_.insert_move(const_cast<void *>(key.data()), on_interrupted);
                 }
                 else if (key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     Value adapted = materialize_key_as(key_binding_, key, "TSSSlotStorage::insert_key_move");
-                    result = keys_.insert(adapted.view());
+                    result = keys_.insert(adapted.view(), on_interrupted);
                 }
                 else
                 {
-                    result = keys_.insert(key);
+                    result = keys_.insert(key, on_interrupted);
                 }
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
@@ -500,6 +516,16 @@ namespace hgraph::ts_data_plan_factory_detail
                 // the old value held among them (hgraph#2509).
                 if (slot_retired(slot) && !carried_replacement_) { removed_.reset(slot); }
                 else { added_.set(slot); }
+            }
+
+            /** A slot observer threw out of a committed insert. A retry finds
+                the member live and records nothing, so the addition is
+                recorded and published here (hgraph#2175). */
+            void record_interrupted_insert(const KeySlotStore::InsertResult &result, DateTime modified_time)
+            {
+                ensure_delta_capacity();
+                record_inserted(result.slot);
+                publish_interrupted_insert(tracking_, modified_time);
             }
 
             [[nodiscard]] static std::size_t next_delta_slot(const sul::dynamic_bitset<> &slots,
@@ -836,22 +862,12 @@ namespace hgraph::ts_data_plan_factory_detail
 
                 reset_retained_child_before_insert(effective_key, modified_time);
 
-                const auto result = keys_.insert(effective_key);
+                const auto result = keys_.insert(effective_key, [&](const auto &interrupted) {
+                    record_interrupted_insert(interrupted, modified_time);
+                });
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
-                const bool resurrected_membership = membership_removed_.test(result.slot);
-                if (resurrected_membership) membership_removed_.reset(result.slot);
-                else membership_added_.set(result.slot);
-
-                restore_resurrected_publication(result.slot, result.constructed);
-                if (resurrected_membership && key_set_cancelled_at(modified_time))
-                {
-                    rewind_key_set_clock(modified_time);
-                }
-                else
-                {
-                    notify_key_set_change(result.slot, modified_time);
-                }
+                publish_inserted_key(result, modified_time);
                 return mutation_result(result.slot, result.constructed);
             }
 
@@ -863,37 +879,28 @@ namespace hgraph::ts_data_plan_factory_detail
                 // See TSSSlotStorage::insert_key_move: the enclosing TSData
                 // move, rather than the element view, owns the source.
                 KeySlotStore::InsertResult result{};
+                const auto on_interrupted = [&](const auto &interrupted) {
+                    record_interrupted_insert(interrupted, modified_time);
+                };
                 if (key.binding() == key_binding_)
                 {
                     reset_retained_child_before_insert(key, modified_time);
-                    result = keys_.insert_move(const_cast<void *>(key.data()));
+                    result = keys_.insert_move(const_cast<void *>(key.data()), on_interrupted);
                 }
                 else if (key_schema_accepted(key.schema(), key_binding_.schema()))
                 {
                     Value adapted = materialize_key_as(key_binding_, key, "TSDSlotStorage::insert_key_move");
                     reset_retained_child_before_insert(adapted.view(), modified_time);
-                    result = keys_.insert(adapted.view());
+                    result = keys_.insert(adapted.view(), on_interrupted);
                 }
                 else
                 {
                     reset_retained_child_before_insert(key, modified_time);
-                    result = keys_.insert(key);
+                    result = keys_.insert(key, on_interrupted);
                 }
                 ensure_delta_capacity();
                 if (!result.inserted) { return {.slot = result.slot, .changed = false}; }
-                const bool resurrected_membership = membership_removed_.test(result.slot);
-                if (resurrected_membership) membership_removed_.reset(result.slot);
-                else membership_added_.set(result.slot);
-
-                restore_resurrected_publication(result.slot, result.constructed);
-                if (resurrected_membership && key_set_cancelled_at(modified_time))
-                {
-                    rewind_key_set_clock(modified_time);
-                }
-                else
-                {
-                    notify_key_set_change(result.slot, modified_time);
-                }
+                publish_inserted_key(result, modified_time);
                 return mutation_result(result.slot, result.constructed);
             }
 
@@ -1170,6 +1177,39 @@ namespace hgraph::ts_data_plan_factory_detail
                 static_cast<void>(key_set_tracking_.record_modified(modified_time));
             }
 
+            /** Record a key that an insert made live, and relay it. */
+            void publish_inserted_key(const KeySlotStore::InsertResult &result, DateTime modified_time)
+            {
+                const bool resurrected_membership = membership_removed_.test(result.slot);
+                if (resurrected_membership) { membership_removed_.reset(result.slot); }
+                else { membership_added_.set(result.slot); }
+
+                restore_resurrected_publication(result.slot, result.constructed);
+                if (resurrected_membership && key_set_cancelled_at(modified_time))
+                {
+                    rewind_key_set_clock(modified_time);
+                    return;
+                }
+                // The relay is not repeated: a key observer that throws must
+                // leave the key set and the dictionary modified.
+                annotate_on_exception([&] { notify_key_set_change(result.slot, modified_time); }, [&] {
+                    FirstExceptionRecorder failure;
+                    failure.capture([&] { static_cast<void>(key_set_tracking_.record_modified(modified_time)); });
+                    publish_interrupted_insert(tracking_, modified_time);
+                });
+            }
+
+            /** A slot observer threw out of a committed insert. A retry finds
+                the key live and records nothing, so the addition is recorded
+                and relayed here (hgraph#2175). */
+            void record_interrupted_insert(const KeySlotStore::InsertResult &result, DateTime modified_time)
+            {
+                ensure_delta_capacity();
+                FirstExceptionRecorder failure;
+                failure.capture([&] { publish_inserted_key(result, modified_time); });
+                publish_interrupted_insert(tracking_, modified_time);
+            }
+
             [[nodiscard]] SlotTSDataMutationResult remove_live_slot(std::size_t slot, DateTime modified_time)
             {
                 const bool added_this_cycle = slot < membership_added_.size() && membership_added_.test(slot);
@@ -1250,16 +1290,20 @@ namespace hgraph::ts_data_plan_factory_detail
 
             void reset_retained_child_before_insert(const ValueView &key, DateTime now)
             {
-                if (tracking_.last_empty_delta_time != now) { return; }
+                if (!keys_.has_pending_erase()) { return; }
                 const auto slot = keys_.find_stored_slot(key);
-                if (slot == KeySlotStore::npos || slot_live(slot) || !slot_value_published(slot)) { return; }
+                if (slot == KeySlotStore::npos || slot_live(slot)) { return; }
 
+                // The key returns as a new member (hgraph#2448): its slot and
+                // child storage come back, the values the removed child held
+                // do not. They stay readable up to here.
+                //
                 // An ordinary remove clears the published bit. On a retained
                 // slot the bit therefore distinguishes a removal that preceded
-                // a whole-owner reset. The old child stays readable up to here.
+                // a whole-owner reset.
                 detail::invalidate_replaced_value(
                     TSDataView{element_type_, values_.value_memory(slot)}, now,
-                    replacement_pending() && slot_removed(slot));
+                    slot_value_published(slot) && replacement_pending() && slot_removed(slot));
                 value_published_.reset(slot);
             }
 
@@ -2344,8 +2388,8 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] static std::size_t delta_bundle_hash(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
-                return combine_hash(state->added_set_binding.ops_ref().hash(memory),
-                                    state->removed_set_binding.ops_ref().hash(memory));
+                return container_ops_detail::composite_hash(state->added_set_binding.ops_ref().hash(memory),
+                                                            state->removed_set_binding.ops_ref().hash(memory));
             }
 
             [[nodiscard]] static bool delta_bundle_equals(const void *context, const void *lhs,
@@ -3891,8 +3935,8 @@ namespace hgraph::ts_data_plan_factory_detail
             [[nodiscard]] static std::size_t dict_delta_hash(const void *context, const void *memory)
             {
                 const auto *state = ctxd(context);
-                return combine_hash(state->removed_set_binding.ops_ref().hash(memory),
-                                    state->modified_map_binding.ops_ref().hash(memory));
+                return container_ops_detail::composite_hash(state->removed_set_binding.ops_ref().hash(memory),
+                                                            state->modified_map_binding.ops_ref().hash(memory));
             }
 
             [[nodiscard]] static bool dict_delta_equals(const void *context, const void *lhs,

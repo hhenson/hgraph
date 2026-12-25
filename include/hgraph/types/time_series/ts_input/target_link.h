@@ -471,6 +471,14 @@ namespace hgraph::detail
     [[nodiscard]] TSDataView target_child_at_node(const TSValueTypeMetaData *parent_schema,
                                                   const TSDataView &parent,
                                                   const TSInputTargetActiveNode &node);
+    /** The dictionary key ``node`` denotes on the producer in hand: its own,
+        or for a path kept by slot whatever key that slot holds now. No value
+        when the slot is vacant. */
+    [[nodiscard]] ValueView target_key_at_node(const TSDataView &dictionary, const TSInputTargetActiveNode &node);
+    /** The child of ``parent`` kept by slot at ``slot``, or null; creates nothing. */
+    [[nodiscard]] TSInputTargetActiveNode *target_link_find_slot_node(const TSDataView &view,
+                                                                      TSInputTargetActiveNode *parent,
+                                                                      std::size_t slot) noexcept;
     /** The keyed child of ``parent`` for ``key``, or null; creates nothing. */
     [[nodiscard]] TSInputTargetActiveNode *target_link_find_child_node(const TSDataView &view,
                                                                      TSInputTargetActiveNode *parent,

@@ -396,6 +396,17 @@ namespace hgraph
         visit_observers([modified_time](Notifiable *observer) { observer->notify(modified_time); });
     }
 
+    void TSDataObserverSet::notify_each(DateTime modified_time) const
+    {
+        FirstExceptionRecorder failure;
+        const auto tell = [&](Notifiable *observer) {
+            failure.capture([&] { observer->notify(modified_time); });
+        };
+        if (auto *entry = single()) { tell(entry); }
+        else { visit_observers(tell); }
+        failure.rethrow_if_any();
+    }
+
     void TSDataObserverSet::invalidate(const TSDataTracking *source) noexcept
     {
         detail::DeferredTSDNotificationScope::cancel_tracking(source);

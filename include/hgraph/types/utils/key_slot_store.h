@@ -143,6 +143,12 @@ namespace hgraph
             bool   constructed{false};
         };
 
+        /** The default for an insert whose caller keeps no state of its own. */
+        struct IgnoreInterruption
+        {
+            void operator()(const InsertResult &) const noexcept {}
+        };
+
       private:
         using StableStorage = StableSlotStore<StableSlotStateModel::ConstructedAndLive>;
         StableStorage key_storage{};
@@ -492,15 +498,24 @@ namespace hgraph
             return {.slot = slot, .inserted = true, .constructed = true};
         }
 
-        [[nodiscard]] InsertResult insert(const ValueView &key) {
+        [[nodiscard]] InsertResult insert(const ValueView &key) { return insert(key, IgnoreInterruption{}); }
+
+        /**
+         * Insert as above. An observer that throws from ``on_insert`` leaves
+         * the key live, so a retry finds nothing to insert. ``interrupted`` is
+         * then called with the result the insert would have returned, before
+         * the exception goes on: an owner that records inserts records it there.
+         */
+        template <typename Interrupted>
+        [[nodiscard]] InsertResult insert(const ValueView &key, const Interrupted &interrupted) {
             require_value_binding();
             if (!key.has_value()) {
                 throw std::invalid_argument("KeySlotStore insert requires a live key, not an unset element");
             }
             if (const size_t existing = find_stored_slot(key); existing != npos) {
-                return reuse_existing_slot(existing);
+                return reuse_existing_slot(existing, interrupted);
             }
-            return insert_into_new_slot(key, npos);
+            return insert_into_new_slot(key, npos, interrupted);
         }
 
         /**
@@ -648,12 +663,14 @@ namespace hgraph
          * Lookup is performed before the move. If an equivalent key already
          * exists, the source is left untouched and the existing slot is
          * returned. New slots are move-constructed from ``key``.
+         * ``interrupted`` is as for ``insert``.
          */
-        [[nodiscard]] InsertResult insert_move(void *key) {
+        template <typename Interrupted = IgnoreInterruption>
+        [[nodiscard]] InsertResult insert_move(void *key, const Interrupted &interrupted = {}) {
             if (key == nullptr) { throw std::invalid_argument("KeySlotStore move insert requires a non-null key"); }
 
             if (const size_t existing = find_stored_slot(static_cast<const void *>(key)); existing != npos) {
-                return reuse_existing_slot(existing);
+                return reuse_existing_slot(existing, interrupted);
             }
 
             if (!m_key_plan->can_move_construct()) {
@@ -669,7 +686,7 @@ namespace hgraph
             static_cast<void>(key_storage.mark_live(slot));
             ++m_size;
             rollback.release();
-            observers.notify_insert(slot);
+            announce_insert(slot, true, interrupted);
             return {.slot = slot, .inserted = true, .constructed = true};
         }
 
@@ -927,8 +944,18 @@ namespace hgraph
             }
         }
 
+        /** Tell the slot observers about a committed insert. When one of them
+         *  throws, ``interrupted`` runs before the exception goes on. */
+        template <typename Interrupted>
+        void announce_insert(size_t slot, bool constructed, const Interrupted &interrupted) const {
+            ::hgraph::annotate_on_exception([&] { observers.notify_insert(slot); },
+                                            [&] { interrupted(InsertResult{slot, true, constructed}); });
+        }
+
         /** Insert ``key`` into a new slot, taking its index entry from ``replaced`` if that is a slot. */
-        [[nodiscard]] InsertResult insert_into_new_slot(const ValueView &key, size_t replaced) {
+        template <typename Interrupted = IgnoreInterruption>
+        [[nodiscard]] InsertResult insert_into_new_slot(const ValueView &key, size_t replaced,
+                                                        const Interrupted &interrupted = {}) {
             const size_t slot = acquire_free_slot();
             void *destination = key_storage.slot_memory(slot);
             auto rollback_free = ::hgraph::make_scope_exit([&]() noexcept { m_free_slots.push_back(slot); });
@@ -949,16 +976,17 @@ namespace hgraph
             static_cast<void>(key_storage.mark_live(slot));
             ++m_size;
             rollback.release();
-            observers.notify_insert(slot);
+            announce_insert(slot, true, interrupted);
             return {.slot = slot, .inserted = true, .constructed = true};
         }
 
-        [[nodiscard]] InsertResult reuse_existing_slot(size_t slot) {
+        template <typename Interrupted = IgnoreInterruption>
+        [[nodiscard]] InsertResult reuse_existing_slot(size_t slot, const Interrupted &interrupted = {}) {
             if (!key_storage.mark_live(slot)) { return {.slot = slot, .inserted = false, .constructed = false}; }
             --m_pending_erase_count;
             if (m_pending_erase_count == 0) { m_pending_erase_slots.clear(); }
             ++m_size;
-            observers.notify_insert(slot);
+            announce_insert(slot, false, interrupted);
             return {.slot = slot, .inserted = true, .constructed = false};
         }
 
