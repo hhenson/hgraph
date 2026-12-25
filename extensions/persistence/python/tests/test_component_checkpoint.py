@@ -680,3 +680,24 @@ def _check_signs_its_fields(tmp_path, scalar, read, changed):
         day("changed", changed, 1, "one")
     assert not store.contains("changed")
     assert day("two", scalar, 1, "one") == [f"1 {read!r}"]
+
+
+@pytest.mark.parametrize("hold", [
+    pytest.param(lambda holder: (holder,), id="tuple"),
+    pytest.param(lambda holder: (holder, 1), id="heterogeneous"),
+    pytest.param(lambda holder: ((holder,),), id="nested"),
+    pytest.param(lambda holder: {"a": (holder,)}, id="in-dict-value"),
+    pytest.param(lambda holder: {(holder,): 1}, id="in-dict-key"),
+    pytest.param(lambda holder: frozenset({(holder,)}), id="in-set"),
+    pytest.param(lambda holder: [(holder,)], id="in-list"),
+])
+@pytest.mark.parametrize("saved, changed", [
+    pytest.param(NarrowLimits(timedelta(1), 4, 2), NarrowLimits(timedelta(1), 4, 9), id="field-of-subclass"),
+    pytest.param(NarrowLimits(timedelta(1), 4, 2), Limits(timedelta(1), 4), id="subclass-to-base"),
+    pytest.param(Limits(timedelta(1), 4), NarrowLimits(timedelta(1), 4, 0), id="base-to-subclass"),
+    pytest.param(Limits(timedelta(1), 4), Limits(timedelta(1), 5), id="field-of-base"),
+])
+def test_a_changed_subclass_value_in_a_field_inside_a_tuple_is_refused(tmp_path, hold, saved, changed):
+    """hgraph#2660: the node signed the value cut down to the declared base."""
+    scalar = hold(LimitsHolder(item=saved))
+    _check_signs_its_fields(tmp_path, scalar, scalar, hold(LimitsHolder(item=changed)))

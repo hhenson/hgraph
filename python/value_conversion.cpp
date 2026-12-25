@@ -565,17 +565,11 @@ namespace hgraph::python_bridge
                     elements, [&](const Value &element) {
                         return element.schema() == elements.front().schema();
                     });
-                if (homogeneous)
-                {
-                    Value value{ValuePlanFactory::instance().type_for(
-                        registry.list(elements.front().schema(), 0, true))};
-                    python_bridge::assign_from_python(value.view(), object);
-                    return value;
-                }
-                Value value{ValuePlanFactory::instance().type_for(
-                    registry.tuple(schemas))};
-                python_bridge::assign_from_python(value.view(), object);
-                return value;
+                // The realized type, not the canonical one: a field declared as a
+                // base class has to hold a subclass value (hgraph#2660).
+                return py_to_value_as(object, homogeneous
+                                                  ? registry.list(elements.front().schema(), 0, true)
+                                                  : registry.tuple(schemas));
             }
             if (nb::isinstance<nb::list>(object))
             {
