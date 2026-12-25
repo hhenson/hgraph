@@ -2025,9 +2025,33 @@ class _LeafScalarArgument(CompoundScalar, namespace="tests.scalar_argument"):
     n: int = 4
 
 
+@dataclass(frozen=True)
+class _ScalarHolder(CompoundScalar, namespace="tests.scalar_argument"):
+    """Has no subclass, but its fields hold a class that has one."""
+    item: _ScalarArgument = None
+    row: tuple[_ScalarArgument, ...] = ()
+    by_name: dict[str, _ScalarArgument] = field(default_factory=dict)
+    by_item: dict[_ScalarArgument, int] = field(default_factory=dict)
+    members: frozenset[_ScalarArgument] = frozenset()
+
+    def __hash__(self):
+        return hash((self.item, self.row, self.members))
+
+
 _BASE = _ScalarArgument(timedelta(seconds=3), 7)
 _CHILD = _ScalarArgumentChild(timedelta(seconds=5), 8, "child", 9)
 _LEAF = _LeafScalarArgument(timedelta(seconds=3), 7)
+_HOLDERS = {
+    f"{name}-of-{kind}": _ScalarHolder(**{name: hold(member)})
+    for kind, member in (("base", _BASE), ("child", _CHILD))
+    for name, hold in (
+        ("item", lambda member: member),
+        ("row", lambda member: (member,)),
+        ("by_name", lambda member: {"k": member}),
+        ("by_item", lambda member: {member: 1}),
+        ("members", lambda member: frozenset({member})),
+    )
+}
 
 
 @pytest.mark.parametrize("value, annotation", [
@@ -2050,6 +2074,15 @@ _LEAF = _LeafScalarArgument(timedelta(seconds=3), 7)
     pytest.param({"a": _LEAF}, object, id="no-subclass-dict"),
     pytest.param({_LEAF: 1}, object, id="no-subclass-key"),
     pytest.param(frozenset({_LEAF}), object, id="no-subclass-set"),
+    pytest.param({_BASE}, object, id="mutable-set"),
+    *(pytest.param(hold(holder), object, id=f"{name}-in-{kind}")
+      for name, holder in _HOLDERS.items()
+      for kind, hold in (
+          ("dict-value", lambda holder: {"a": holder}),
+          ("dict-key", lambda holder: {holder: 1}),
+          ("set", lambda holder: {holder}),
+          ("frozenset", lambda holder: frozenset({holder})),
+      )),
 ])
 def test_a_container_of_a_class_with_a_subclass_reaches_a_node_unchanged(value, annotation):
     """hgraph#2653: a dict or a set gave the node the bytes of another layout."""
