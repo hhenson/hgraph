@@ -1896,8 +1896,10 @@ TEST_CASE("TimeSeriesReference: same-time resurrected REF identity reconciles be
         Value reference{TimeSeriesReference{target_a.view(t6)}};
         REQUIRE(child.begin_mutation(t6).copy_value_from(reference.view()));
     }
-    // Two independently saved reference guards and the forwarding subscription.
-    REQUIRE(target_a.data_view().observer_count() == 3);
+    // Each key holds its reference guard and its forwarding subscription. The
+    // new key's reference followed the root wake and is bound without a read
+    // (hgraph#2619).
+    REQUIRE(target_a.data_view().observer_count() == 4);
     REQUIRE(target_b.data_view().observer_count() == 0);
     auto after_rollover_view = handle.view(t6);
     REQUIRE(after_rollover_view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 12);

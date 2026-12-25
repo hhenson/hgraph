@@ -1633,19 +1633,37 @@ namespace hgraph
         }
         ~SourceChildNotifier() override
         {
+            if (alive != nullptr) { *alive = false; }
             if (observed.has_value()) { TSDataView{observed}.unsubscribe(this); }
         }
         void notify(DateTime time) override
         {
             if (!owner.subscribed_ || owner.source_suspended_) { return; }
-            // Wake only lookups for this reference position. Their later read
-            // reconciles the binding after all publications for the cycle.
+            // An observer can remove this slot or release the proxy; only the
+            // stack record then says whether this notifier survived.
+            bool  survived = true;
+            auto *outer    = std::exchange(alive, &survived);
+            auto  restore  = make_scope_exit([&]() noexcept {
+                if (survived) { alive = outer; }
+                else if (outer != nullptr) { *outer = false; }
+            });
+            // Wake the lookups for this reference position.
             owner.notify_key(owner.source_dict().key_at_slot(slot), time);
+            // The root pass of this time binds this write, unless it already
+            // ran: map_ inserts a key before its branch publishes the
+            // reference. Bind the new target here then, because an input that
+            // never reads the child would never hear from it (hgraph#2619).
+            if (survived && owner.subscribed_ && !owner.source_suspended_ && owner.source_time_ == time)
+            {
+                owner.refresh_stale_child(slot);
+            }
         }
         void source_invalidated(const TSDataTracking *) noexcept override { observed.reset(); }
         TSDProxy &owner;
         std::size_t slot;
         TSDataStorageRef<> observed;
+        /// The running notify's survival flag, when one is running.
+        bool *alive{nullptr};
     };
 
     void TSDProxy::subscribe_source_child(std::size_t slot)

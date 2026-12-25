@@ -786,12 +786,17 @@ TEST_CASE("TSDProxy sparse value ticks do not check unrelated child identities")
         REQUIRE(counts.builds == 0);
         REQUIRE(counts.matches <= 1);
     }
-    SECTION("later writes in the same cycle are reconciled during delta traversal")
+    SECTION("later writes in the same cycle are bound when they are published")
     {
         Value second_key{key_count - 1};
         const auto second_slot = source_view.as_dict().find_slot(second_key.view());
         Value second_value{901};
+        counts = {};
         REQUIRE(source_view.as_dict().at(second_key.view()).begin_mutation(t2).copy_value_from(second_value.view()));
+        // The root wake was spent on the first write. A consumer that never
+        // reads the child still has to hear from it (hgraph#2619).
+        REQUIRE(counts.builds == 1);
+        REQUIRE(counts.matches == 0);
         counts = {};
         auto dict = proxy_view.as_dict();
         const auto first = std::min(slot, second_slot);
@@ -799,8 +804,8 @@ TEST_CASE("TSDProxy sparse value ticks do not check unrelated child identities")
         REQUIRE(dict.next_modified_slot() == first);
         REQUIRE(dict.next_modified_slot(first) == last);
         REQUIRE(dict.next_modified_slot(last) == TS_DATA_NO_CHILD_ID);
-        REQUIRE(counts.builds == 1);
-        REQUIRE(counts.matches <= 1);
+        REQUIRE(counts.builds == 0);
+        REQUIRE(counts.matches <= 2);
         REQUIRE(dict.at(second_key.view()).value().checked_as<std::int32_t>() == 901);
     }
     SECTION("modified-value ranges do not reconcile unrelated bindings")
