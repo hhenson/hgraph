@@ -608,7 +608,8 @@ TEST_CASE("TSDProxy cache-style resync never rebuilds a pending removed child")
         auto mutation_source = source.view();
         auto mutation = mutation_source.as_dict().begin_mutation(t2);
         auto retained = mutation.at(key.view());
-        REQUIRE(retained.has_current_value());
+        // The key returns as a new member, without its old value (hgraph#2448).
+        REQUIRE_FALSE(retained.has_current_value());
     }
     auto resurrected_view = proxy.view();
     auto resurrected = resurrected_view.as_dict();
