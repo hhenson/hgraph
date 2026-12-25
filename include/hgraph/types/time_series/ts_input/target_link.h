@@ -328,6 +328,10 @@ namespace hgraph::detail
         void unbind(DateTime evaluation_time = MIN_DT);
         void unbind_structural(DateTime modified_time, bool sampled_input = false);
         void unbind_noexcept() noexcept;
+        /** Unbind a link whose graph stops at ``time``. What it showed stays on
+            record for the rest of that cycle, so a consumer that moved away
+            from it reports its change against that. */
+        void retire(DateTime time) noexcept;
         void expire_followers() noexcept;
         void source_invalidated(const TSDataTracking *source) noexcept;
         void record_target_modified(DateTime modified_time);

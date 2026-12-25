@@ -249,6 +249,10 @@ stay in its follower list and keep the producer they show, with their own
 subscription to it, for the rest of that cycle (`GRF-25`_). No owner has to
 move downstream links before stopping an endpoint, which it cannot do across
 a ``REF`` boundary or for a consumer of higher rank (`GRF-27`_).
+A link inside a from-``REF`` alternative of the stopped graph is unbound at
+the stop. It records what it showed for the rest of that cycle
+(``TSInputTargetLinkStorage::retire``), so a consumer that moved to another
+branch still reports a nested set or dictionary against it (P4; hgraph#2482).
 
 A follower holds two things that can each go away, and each has one owner of
 its lifetime:

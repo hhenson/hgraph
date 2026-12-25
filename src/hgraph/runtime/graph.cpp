@@ -763,7 +763,7 @@ void unbind_checkpoint_input(TSInputView input) {
 void discard_checkpoint_output(TSOutputView output, DateTime time) noexcept {
   static_cast<void>(fallback_on_exception(false, [&] {
     if (!output.bound()) { return true; }
-    if (output.output() != nullptr) { output.output()->release_alternative_subscriptions(time); }
+    if (output.output() != nullptr) { output.output()->release_alternative_subscriptions(MIN_DT); }
     if (output.forwarding()) {
       output.clear_forwarding_target();
       return true;
@@ -1609,8 +1609,12 @@ void stop_impl(const void *context, const GraphView &graph,
   if (graph.schema() != nullptr) {
     unbind_edges(runtime, graph.data(), graph.schema()->edges);
   }
-  release_alternative_subscriptions(runtime, graph.data(),
-                                    state.evaluation_time);
+  // A nested graph can stop while its consumers still have to evaluate, and
+  // they report their change against what it showed. Nothing evaluates after
+  // the root stops.
+  release_alternative_subscriptions(
+      runtime, graph.data(),
+      std::is_same_v<Storage, NestedGraphRuntimeStorage> ? state.evaluation_time : MIN_DT);
   state.started = false;
   if constexpr (std::is_same_v<Storage, NestedGraphRuntimeStorage>) {
       // TS-23 separates logical removal from lazy storage reclamation. Keep

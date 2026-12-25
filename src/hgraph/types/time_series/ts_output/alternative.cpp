@@ -466,7 +466,7 @@ namespace hgraph::detail
             {
                 throw std::logic_error("TSOutput from-REF target unbinding requires TargetLink storage");
             }
-            if (teardown) { link->unbind_noexcept(); }
+            if (teardown) { link->retire(modified_time); }
             else if (link->tracks_producer() && modified_time != MIN_DT &&
                      !link->tracking.parent.has_ts_data_parent())
             {

@@ -698,7 +698,13 @@ namespace hgraph::detail
         bool structural_sampled_transition(const TSInputTargetLinkStorage &owner) noexcept
         {
             const auto &transition = structural_storage(owner).structural_transition;
-            return structural_transition_active(owner) && transition->sampled_current;
+            if (!structural_transition_active(owner)) { return false; }
+            // A new switch_ branch is bound before it runs, so the producer can
+            // publish its first value after the move in the same cycle. The link
+            // then shows a moved value, not a withdrawal (hgraph#2482).
+            if (transition->sampled_current) { return true; }
+            const auto producer = owner.producer_view();
+            return producer.valid() && producer.has_current_value();
         }
 
         DateTime structural_transition_time(const TSInputTargetLinkStorage &owner) noexcept
@@ -2501,6 +2507,17 @@ namespace hgraph::detail
         state_.tracks_structure = false;
         state_.tracks_key = false;
         state_.target_is_reference = false;
+    }
+
+    void TSInputTargetLinkStorage::retire(DateTime time) noexcept
+    {
+        const bool recorded = time != MIN_DT && tracks_producer() && producer_output().bound() &&
+                              fallback_on_exception(false, [&] {
+                                  detach_target(true, time);
+                                  return true;
+                              });
+        if (recorded) { clear_declared_source_view(); }
+        else { unbind_noexcept(); }
     }
 
     void TSInputTargetLinkStorage::expire_followers() noexcept
