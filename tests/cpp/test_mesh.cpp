@@ -634,6 +634,36 @@ struct TwoLinkFn {
   }
 };
 
+// ``TwoLinkFn`` that leaves out a link which is not valid.
+struct AddValidPeers {
+  static constexpr auto name = "mesh_add_valid_peers";
+  static void eval(In<"value", TS<Int>> value, In<"a", TS<Int>, InputValidity::Unchecked> a,
+                   In<"b", TS<Int>, InputValidity::Unchecked> b, Out<TS<Int>> out) {
+    out.set(value.value() + (a.valid() ? a.value() : 0) + (b.valid() ? b.value() : 0));
+  }
+};
+struct TwoOptionalLinkFn {
+  static constexpr auto name = "mesh_two_optional_link_fn";
+  static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> val, Port<TS<Int>> a,
+                               Port<TS<Int>> b) {
+    return wire<AddValidPeers>(w, val, stdlib::mesh_ref<TS<Int>>(w, a),
+                               stdlib::mesh_ref<TS<Int>>(w, b));
+  }
+};
+
+// Either of them over explicit keys, so what the links name can be on demand.
+template <typename Fn> struct KeyedTwoLinkG {
+  static constexpr auto name = "mesh_keyed_two_link_g";
+  static Port<TSD<Int, TS<Int>>> compose(Wiring &w, Port<TSD<Int, TS<Int>>> val,
+                                         Port<TSD<Int, TS<Int>>> a,
+                                         Port<TSD<Int, TS<Int>>> b,
+                                         Port<TSS<Int>> keys) {
+    return wire<stdlib::mesh_>(w, fn<Fn>(), val, a, b,
+                               arg<"__keys__">(keys))
+        .template as<TSD<Int, TS<Int>>>();
+  }
+};
+
 // ``ExprFn`` whose output does not tick when the result is unchanged.
 struct DedupExprFn {
   static constexpr auto name = "mesh_dedup_expr_fn";
@@ -2025,6 +2055,126 @@ TEST_CASE(
       values<Value>(dict_delta<Int, TS<Int>>({{1, 10}, {2, 12}}), none));
 }
 
+TEST_CASE("mesh_: a key read twice by one instance stays until its last read moves",
+          "[hgraph#2498]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  using Delta = std::optional<Value>;
+  const auto delta = [](std::initializer_list<std::pair<Int, Int>> modified,
+                        std::initializer_list<Int> removed = {}) {
+    return dict_delta<Int, TS<Int>>(modified, removed);
+  };
+  const auto run = [](std::vector<Delta> val, std::vector<Delta> a,
+                      std::vector<Delta> b, std::initializer_list<Int> keys) {
+    return eval_node<KeyedTwoLinkG<TwoLinkFn>>(val, a, b,
+                                               values<Value>(set_delta<Int>(keys, {})));
+  };
+  const auto first = delta({{1, 10}, {2, 5}, {3, 0}});
+  const auto both_read_1 = delta({{1, 10}, {3, 20}});
+
+  SECTION("one read moves, and the other still follows the key") {
+    const auto val = values<Value>(first, none, delta({{1, 11}}));
+    const auto stays = values<Value>(delta({{3, 1}}));
+    const auto moves = values<Value>(delta({{3, 1}}), delta({{3, 2}}));
+    const auto expected = values<Value>(both_read_1, delta({{2, 5}, {3, 15}}),
+                                        delta({{1, 11}, {3, 16}}));
+    CHECK_OUTPUT(run(val, stays, moves, {3}), expected);
+    CHECK_OUTPUT(run(val, moves, stays, {3}), expected);
+  }
+  SECTION("the key goes when the second read moves too") {
+    CHECK_OUTPUT(run(values<Value>(first, none, none, delta({{1, 11}, {2, 6}})),
+                     values<Value>(delta({{3, 1}}), none, delta({{3, 2}})),
+                     values<Value>(delta({{3, 1}}), delta({{3, 2}})), {3}),
+                 values<Value>(both_read_1, delta({{2, 5}, {3, 15}}),
+                               delta({{3, 10}}, {1}), delta({{2, 6}, {3, 12}})));
+  }
+  SECTION("the key goes when both reads move at once") {
+    CHECK_OUTPUT(run(values<Value>(first, none), values<Value>(delta({{3, 1}}), delta({{3, 2}})),
+                     values<Value>(delta({{3, 1}}), delta({{3, 2}})), {3}),
+                 values<Value>(both_read_1, delta({{2, 5}, {3, 10}}, {1})));
+  }
+  SECTION("one read moves away and back") {
+    CHECK_OUTPUT(run(values<Value>(first, none, none, delta({{1, 11}})),
+                     values<Value>(delta({{3, 1}})),
+                     values<Value>(delta({{3, 1}}), delta({{3, 2}}), delta({{3, 1}})), {3}),
+                 values<Value>(both_read_1, delta({{2, 5}, {3, 15}}),
+                               delta({{3, 20}}, {2}), delta({{1, 11}, {3, 22}})));
+  }
+  SECTION("the reader still waits for a requested key") {
+    // In cycle 3 instance 1 has to wait for 4, while 3 has work of its own.
+    CHECK_OUTPUT(run(values<Value>(delta({{1, 10}, {2, 5}, {3, 0}, {4, 7}}), none,
+                                   delta({{3, 100}})),
+                     values<Value>(delta({{3, 1}}), none, delta({{1, 4}})),
+                     values<Value>(delta({{3, 1}}), delta({{3, 2}})), {1, 3, 4}),
+                 values<Value>(delta({{1, 10}, {3, 20}, {4, 7}}), delta({{2, 5}, {3, 15}}),
+                               delta({{1, 17}, {3, 122}})));
+  }
+}
+
+TEST_CASE("mesh_: a key read twice by one instance stays until its last read is invalid",
+          "[hgraph#2498]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  const auto delta = [](std::initializer_list<std::pair<Int, Int>> modified,
+                        std::initializer_list<Int> removed = {}) {
+    return dict_delta<Int, TS<Int>>(modified, removed);
+  };
+  const auto val = values<Value>(delta({{1, 10}, {3, 0}}), none, delta({{1, 11}}), none,
+                                 delta({{1, 12}, {3, 1}}));
+  const auto leaves_first = values<Value>(delta({{3, 1}}), delta({}, {3}));
+  const auto leaves_last = values<Value>(delta({{3, 1}}), none, none, delta({}, {3}));
+  const auto keys = values<Value>(set_delta<Int>({3}, {}));
+  const auto expected = values<Value>(delta({{1, 10}, {3, 20}}), delta({{3, 10}}),
+                                      delta({{1, 11}, {3, 11}}), delta({{3, 0}}, {1}),
+                                      delta({{3, 1}}));
+  using Mesh = KeyedTwoLinkG<TwoOptionalLinkFn>;
+  CHECK_OUTPUT(eval_node<Mesh>(val, leaves_first, leaves_last, keys), expected);
+  CHECK_OUTPUT(eval_node<Mesh>(val, leaves_last, leaves_first, keys), expected);
+}
+
+TEST_CASE("mesh_: a key read by two map_ children of one instance outlives one of them",
+          "[hgraph#2498]") {
+  using namespace hgraph;
+  stdlib::register_standard_operators();
+  using Group = TSD<Str, TS<Int>>;
+  const auto delta = [](std::initializer_list<std::pair<Int, Int>> modified,
+                        std::initializer_list<Int> removed = {}) {
+    return dict_delta<Int, TS<Int>>(modified, removed);
+  };
+  const auto group = [](std::initializer_list<std::pair<Str, Int>> modified,
+                        std::initializer_list<Str> removed = {}) {
+    return dict_delta<Int, Group>({{1, dict_delta<Str, TS<Int>>(modified, removed)}});
+  };
+  CHECK_OUTPUT(eval_node<KeyedMapInMeshG>(
+                   values<Value>(delta({{1, 1}, {5, 50}, {6, 6}}), none, none, delta({{5, 60}}), none),
+                   values<Value>(group({{"a"s, 5}, {"b"s, 5}, {"c"s, 5}}), group({{"b"s, 6}}),
+                                 group({}, {"c"s}), none, group({{"a"s, 6}})),
+                   values<Value>(set_delta<Int>({1}, {}))),
+               values<Value>(delta({{1, 151}, {5, 50}}), delta({{1, 107}, {6, 6}}),
+                             delta({{1, 57}}), delta({{1, 67}, {5, 60}}), delta({{1, 13}}, {5})));
+}
+
+TEST_CASE("mesh_: every read of a key must move before its link stops closing a cycle",
+          "[hgraph#2498]") {
+  using namespace hgraph;
+  using Catch::Matchers::ContainsSubstring;
+  stdlib::register_standard_operators();
+  // 1 reads 2 twice, then 2 reads 1.
+  const auto run = [](std::initializer_list<std::pair<Int, Int>> a,
+                      std::initializer_list<std::pair<Int, Int>> b) {
+    return eval_node<stdlib::mesh_, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>, TSD<Int, TS<Int>>>(
+        fn<TwoLinkFn>(),
+        values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 1}, {2, 2}})),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 2}}), dict_delta<Int, TS<Int>>(a)),
+        values<Value>(dict_delta<Int, TS<Int>>({{1, 2}}), dict_delta<Int, TS<Int>>(b)));
+  };
+  CHECK_THROWS_WITH(run({{2, 1}}, {{1, 0}}), ContainsSubstring("mesh_ has a dependency cycle"));
+  CHECK_THROWS_WITH(run({{1, 0}, {2, 1}}, {}), ContainsSubstring("mesh_ has a dependency cycle"));
+  CHECK_OUTPUT(run({{1, 0}, {2, 1}}, {{1, 0}}),
+               values<Value>(dict_delta<Int, TS<Int>>({{0, 0}, {1, 5}, {2, 2}}),
+                             dict_delta<Int, TS<Int>>({{1, 1}, {2, 3}})));
+}
+
 TEST_CASE("mesh_: a changed input re-propagates through the dependency graph") {
   using namespace hgraph;
   stdlib::register_standard_operators();
@@ -2693,6 +2843,15 @@ TEST_CASE("mesh_: an instance that reads many others settles in linear time",
           return std::optional<Value>{
               static_node_detail::build_dict_delta<Int, TS<Int>>(ticks, {})};
         });
+  }
+  SECTION("its links all read one key, and move to another") {
+    const auto links = [](Int width, Int target) {
+      std::map<Str, Int> items;
+      for (Int key = 1; key <= width; ++key) { items[std::to_string(1'000'000 + key)] = target; }
+      return static_node_detail::build_dict_delta<Str, TS<Int>>(items, {});
+    };
+    run("shares_key", true, [&](Int width) { return one(wide, links(width, 1)); },
+        [&](Int width) { return one(wide, links(width, 2)); }, no_base);
   }
   SECTION("it creates them on demand") {
     run("creates", false,
