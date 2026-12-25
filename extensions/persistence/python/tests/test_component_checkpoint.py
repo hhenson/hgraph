@@ -636,6 +636,11 @@ def test_a_changed_field_inside_a_container_scalar_is_refused(tmp_path, hold, ch
     pytest.param(lambda holder: {holder: 1}, id="dict-key"),
     pytest.param(lambda holder: {holder}, id="set"),
     pytest.param(lambda holder: frozenset({holder}), id="frozenset"),
+    pytest.param(lambda holder: [holder], id="list"),
+    pytest.param(lambda holder: [{"a": holder}], id="dict-value-in-list"),
+    pytest.param(lambda holder: [{holder: 1}], id="dict-key-in-list"),
+    pytest.param(lambda holder: [frozenset({holder})], id="frozenset-in-list"),
+    pytest.param(lambda holder: {"outer": [{"a": holder}]}, id="dict-in-list-in-dict"),
 ])
 @pytest.mark.parametrize("field_of", [
     pytest.param(lambda limits: LimitsHolder(item=limits), id="item"),

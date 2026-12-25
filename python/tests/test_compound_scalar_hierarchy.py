@@ -2082,6 +2082,13 @@ _HOLDERS = {
           ("dict-key", lambda holder: {holder: 1}),
           ("set", lambda holder: {holder}),
           ("frozenset", lambda holder: frozenset({holder})),
+          ("list", lambda holder: [holder]),
+          ("dict-value-in-list", lambda holder: [{"a": holder}]),
+          ("dict-key-in-list", lambda holder: [{holder: 1}]),
+          ("set-in-list", lambda holder: [{holder}]),
+          ("frozenset-in-list", lambda holder: [frozenset({holder})]),
+          ("list-in-list", lambda holder: [[holder]]),
+          ("dict-in-list-in-dict", lambda holder: {"outer": [{"a": holder}]}),
       )),
 ])
 def test_a_container_of_a_class_with_a_subclass_reaches_a_node_unchanged(value, annotation):
@@ -2098,10 +2105,8 @@ def test_a_container_of_a_class_with_a_subclass_reaches_a_node_unchanged(value, 
         return receive(ts, value)
 
     assert eval_node(application, [1]) == [1]
+    # Two of these dataclasses are equal only if they have the same class.
     assert received == [value]
-    members = received[0].items() if isinstance(value, dict) else enumerate(received[0])
-    expected = value.items() if isinstance(value, dict) else enumerate(value)
-    assert sorted(repr(member) for _, member in members) == sorted(repr(member) for _, member in expected)
 
 
 @pytest.mark.parametrize("value", [
@@ -2109,6 +2114,7 @@ def test_a_container_of_a_class_with_a_subclass_reaches_a_node_unchanged(value, 
     pytest.param({_BASE: 1}, id="dict-key"),
     pytest.param({_BASE}, id="set"),
     pytest.param({"a": _HOLDERS["row-of-child"]}, id="field"),
+    pytest.param([{"a": _BASE}], id="dict-in-list"),
 ])
 def test_const_refuses_a_mutable_container_of_a_class_with_a_subclass(value):
     """A node takes it as a scalar (hgraph#2653), a time-series does not."""
