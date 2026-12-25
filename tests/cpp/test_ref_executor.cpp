@@ -1732,12 +1732,12 @@ namespace
     using StartList = TSL<TS<Int>, 2>;
     using StartPair = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
 
-    [[nodiscard]] Str describe_start_reference(bool valid, const auto &ref)
+    [[nodiscard]] Str describe_start_reference(bool valid, const auto &ref, DateTime now)
     {
         if (!valid) { return "none"; }
         const auto &reference = ref.value();
         Str text = reference.is_empty() ? "empty" : reference.is_non_peered() ? "separate" : "output";
-        return text + (reference.is_valid() ? " valid" : " unset");
+        return text + (reference.is_valid(now) ? " valid" : " unset");
     }
 
     template <typename S> struct ReadPassiveReference
@@ -1746,7 +1746,7 @@ namespace
                          In<"ref", REF<S>, InputActivity::Passive, InputValidity::Unchecked> ref, Out<TS<Str>> out)
         {
             static_cast<void>(clock);
-            out.set(describe_start_reference(ref.valid(), ref));
+            out.set(describe_start_reference(ref.valid(), ref, out.evaluation_time()));
         }
     };
 
@@ -1754,7 +1754,7 @@ namespace
     {
         static void eval(In<"ref", REF<S>, InputValidity::Unchecked> ref, Out<TS<Str>> out)
         {
-            out.set(describe_start_reference(ref.valid(), ref));
+            out.set(describe_start_reference(ref.valid(), ref, out.evaluation_time()));
         }
     };
 
@@ -1778,7 +1778,7 @@ namespace
 
     template <typename S> Port<S> separate_ports(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
     {
-        if constexpr (std::same_as<S, StartList>) { return stdlib::to_tsl<S>(w, a, b); }
+        if constexpr (std::same_as<S, StartList>) { return stdlib::to_tsl(w, a, b).template as<S>(); }
         else { return stdlib::to_tsb<S>(w, a, b); }
     }
 
