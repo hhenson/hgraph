@@ -1725,3 +1725,125 @@ TEST_CASE("REF rebinding: a key removed and re-added in one cycle ticks its refe
     CHECK_OUTPUT(eval_node<ResurrectWrittenValueGraph>(values<Int>(0, none, 1)),
                  values<Str>("1=ref", none, ""));
 }
+
+namespace
+{
+    // A reference to a TSL or TSB made of separate ports (hgraph#2578).
+    using StartList = TSL<TS<Int>, 2>;
+    using StartPair = UnNamedTSB<Field<"a", TS<Int>>, Field<"b", TS<Int>>>;
+
+    [[nodiscard]] Str describe_start_reference(bool valid, const auto &ref)
+    {
+        if (!valid) { return "none"; }
+        const auto &reference = ref.value();
+        Str text = reference.is_empty() ? "empty" : reference.is_non_peered() ? "separate" : "output";
+        return text + (reference.is_valid() ? " valid" : " unset");
+    }
+
+    template <typename S> struct ReadPassiveReference
+    {
+        static void eval(In<"clock", TS<Int>> clock,
+                         In<"ref", REF<S>, InputActivity::Passive, InputValidity::Unchecked> ref, Out<TS<Str>> out)
+        {
+            static_cast<void>(clock);
+            out.set(describe_start_reference(ref.valid(), ref));
+        }
+    };
+
+    template <typename S> struct ReadActiveReference
+    {
+        static void eval(In<"ref", REF<S>, InputValidity::Unchecked> ref, Out<TS<Str>> out)
+        {
+            out.set(describe_start_reference(ref.valid(), ref));
+        }
+    };
+
+    template <typename S> struct SingleOutput
+    {
+        static void eval(In<"a", TS<Int>, InputValidity::Unchecked> a, In<"b", TS<Int>, InputValidity::Unchecked> b,
+                         Out<S> out)
+        {
+            if constexpr (std::same_as<S, StartList>)
+            {
+                if (a.modified()) { out[0].set(a.value()); }
+                if (b.modified()) { out[1].set(b.value()); }
+            }
+            else
+            {
+                if (a.modified()) { out.template field<"a">().set(a.value()); }
+                if (b.modified()) { out.template field<"b">().set(b.value()); }
+            }
+        }
+    };
+
+    template <typename S> Port<S> separate_ports(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+    {
+        if constexpr (std::same_as<S, StartList>) { return stdlib::to_tsl<S>(w, a, b); }
+        else { return stdlib::to_tsb<S>(w, a, b); }
+    }
+
+    template <typename S> struct PassiveSeparate
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> clock, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            return wire<ReadPassiveReference<S>>(w, clock, separate_ports<S>(w, a, b));
+        }
+    };
+
+    template <typename S> struct PassiveSingle
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> clock, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            return wire<ReadPassiveReference<S>>(w, clock, wire<SingleOutput<S>>(w, a, b));
+        }
+    };
+
+    template <typename S> struct ActiveSeparate
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            return wire<ReadActiveReference<S>>(w, separate_ports<S>(w, a, b));
+        }
+    };
+
+    template <typename S> struct PassiveSeparateInBranch
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> clock, Port<TS<Int>> a, Port<TS<Int>> b)
+        {
+            return wire<stdlib::switch_>(
+                       w, key,
+                       stdlib::switch_cases(
+                           {{Value{Int{1}}, fn<PassiveSeparate<S>>()}, {Value{Int{2}}, fn<PassiveSeparate<S>>()}}),
+                       clock, a, b)
+                .template as<TS<Str>>();
+        }
+    };
+
+    template <typename S> void check_reference_from_the_start()
+    {
+        stdlib::register_standard_operators();
+        const auto clock = values<Int>(1, 2, 3, 4);
+        const auto a = values<Int>(none, 5, 6, none);
+        const auto b = values<Int>(none, none, none, 7);
+
+        CHECK_OUTPUT(eval_node<PassiveSeparate<S>>(clock, a, b),
+                     values<Str>("separate unset", "separate valid", "separate valid", "separate valid"));
+        CHECK_OUTPUT(eval_node<PassiveSingle<S>>(clock, a, b),
+                     values<Str>("output unset", "output valid", "output valid", "output valid"));
+        // One evaluation at the start; a part that ticks does not change the reference.
+        CHECK_OUTPUT(eval_node<ActiveSeparate<S>>(a, b), values<Str>("separate unset", none, none, none));
+        CHECK_OUTPUT(eval_node<PassiveSeparateInBranch<S>>(values<Int>(1, none, 2, none), clock,
+                                                           values<Int>(none, none, none, 5), values<Int>()),
+                     values<Str>("separate unset", "separate unset", "separate unset", "separate valid"));
+    }
+}
+
+TEST_CASE("REF executor: a list made of separate ports has its reference from the start")
+{
+    check_reference_from_the_start<StartList>();
+}
+
+TEST_CASE("REF executor: a bundle made of separate ports has its reference from the start")
+{
+    check_reference_from_the_start<StartPair>();
+}
