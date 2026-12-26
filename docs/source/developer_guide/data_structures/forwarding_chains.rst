@@ -148,13 +148,16 @@ lost. ``[dict-key-scaling]`` measures the per-element cost of activation,
 retarget, first navigation, arrival and erase, the cost of a tick while a key
 is awaited, and the cost and retained bytes of a fresh key per retarget.
 
-A repoint of an interior forwarding link, one below the root, does not
-resubscribe the outer input (hgraph#2264): the path keeps its subscription on
-the previous producer, which can still wake the consumer, and the new
-producer's ticks do not. Values are not affected for a dictionary key. An
-active path that reads a key through such a link does not use its observed
-handle; every read resolves the key against the producer the link follows,
-at the cost of one path walk per read. Other active paths keep the handle.
+An active path can cross a forwarding link below the root, such as one field
+of an assembled bundle. That link moves on its own, without the input's own
+link moving. The path therefore registers with it as a follower does (P3): the
+trie node at the link holds one ``TSInputTargetLinkWatch`` for all active paths
+below it. When the link's producer changes, those paths are projected again
+onto the new producer, and the consumer wakes if one of them showed a value
+before the move or shows one after it. A path below several links holds a watch
+at each. The watch ends with the link, or when the input's trie is
+unsubscribed. An ordinary tick costs nothing extra, and a read uses the path's
+observed handle (hgraph#2264).
 
 For a growing list,
 the link also marks the branches waiting for a position, including when

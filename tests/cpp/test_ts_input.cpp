@@ -6417,7 +6417,7 @@ TEST_CASE("an active dictionary key reads the producer an interior forwarding li
     held.make_active();
 
     // A held view and a fresh lookup must agree on what the bound producer
-    // holds; nothing resubscribes the outer trie for this link (hgraph#2264).
+    // holds; the outer trie follows this link through a watch (hgraph#2264).
     const auto require_value = [&](int step, std::optional<int> expected) {
         auto current        = input.view(&recorder, at(step));
         auto current_fields = current.as_bundle();
@@ -6450,6 +6450,325 @@ TEST_CASE("an active dictionary key reads the producer an interior forwarding li
     require_value(3, std::nullopt);
     repoint(first, 4, false);
     require_value(4, 70);
+}
+
+namespace
+{
+    // hgraph#2264: inputs bound to an assembled output, one part of which is a
+    // forwarding link that moves on its own.
+    struct InteriorMoveFixture
+    {
+        hgraph::TypeRegistry               &registry{hgraph::TypeRegistry::instance()};
+        const hgraph::TSValueTypeMetaData *integer{registry.ts(registry.register_scalar<int>("int32"))};
+        const hgraph::TSValueTypeMetaData *dict{registry.tsd(registry.register_scalar<int>("int32"), integer)};
+        hgraph::Value                       seven{7}, eight{8};
+        RecordingNotifiable                 recorder{};
+
+        static hgraph::DateTime at(int step) { return hgraph::MIN_ST + step * hgraph::MIN_TD; }
+
+        static void put(hgraph::TSOutput &out, int step, const hgraph::Value &key, int value)
+        {
+            const hgraph::Value stored{value};
+            auto                view = out.view(at(step));
+            view.as_dict().begin_mutation(at(step)).set(key.view(), stored.view());
+        }
+
+        static hgraph::TSOutputView field(hgraph::TSOutput &out, const char *name, int step)
+        {
+            const auto view   = out.view(at(step));
+            const auto fields = view.as_bundle();
+            return fields.field(name);
+        }
+
+        // The steps of the wakes since the last call, without repeats.
+        std::vector<int> wakes()
+        {
+            std::vector<int> steps;
+            for (const auto time : std::exchange(recorder.notified, {}))
+            {
+                const int step = static_cast<int>((time - hgraph::MIN_ST) / hgraph::MIN_TD);
+                if (steps.empty() || steps.back() != step) { steps.push_back(step); }
+            }
+            return steps;
+        }
+    };
+}  // namespace
+
+TEST_CASE("a move of an interior forwarding dictionary reaches the outer input's active paths",
+          "[ts][input][interior-move]")
+{
+    using namespace hgraph;
+    using Steps = std::vector<int>;
+    InteriorMoveFixture f;
+    const auto          at     = InteriorMoveFixture::at;
+    const auto         *holder = f.registry.tsb("InteriorMoveHolder", {{"book", f.dict}, {"other", f.integer}});
+
+    TSOutput a{f.dict}, b{f.dict}, lacking{f.dict};
+    TSOutput assembled{TSEndpointSchema::non_peered(
+        holder, {TSEndpointSchema::peered(f.dict), TSEndpointSchema::local(f.integer)})};
+    f.put(a, 0, f.seven, 70);
+    f.put(a, 0, f.eight, 80);
+    f.put(b, 0, f.eight, 81);
+    f.put(b, 0, f.seven, 71);
+    f.put(lacking, 0, f.eight, 85);
+    const auto repoint = [&](TSOutput &target, int step) {
+        InteriorMoveFixture::field(assembled, "book", step).bind_forwarding_target_sampled(target.view(at(step)));
+    };
+    InteriorMoveFixture::field(assembled, "book", 0).bind_forwarding_target(a.view(at(0)));
+
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*holder, TSEndpointSchema::peered(holder))};
+    input.view().bind_output(assembled.view());
+    auto root   = input.view(&f.recorder, at(0));
+    auto fields = root.as_bundle();
+    auto book   = fields.field("book");
+
+    SECTION("an active key")
+    {
+        auto items = book.as_dict();
+        auto held  = items.at(f.seven.view());
+        held.make_active();
+        const auto value = [&](int step) -> std::optional<int> {
+            auto view = held.borrowed_ref(at(step));
+            return view.valid() ? std::optional{view.value().checked_as<int>()} : std::nullopt;
+        };
+        f.put(a, 1, f.seven, 72);
+        CHECK(f.wakes() == Steps{1});
+
+        repoint(b, 2);
+        CHECK(f.wakes() == Steps{2});
+        CHECK(held.borrowed_ref(at(2)).modified());
+        CHECK(value(2) == 71);
+        f.put(a, 3, f.seven, 73);
+        CHECK(f.wakes().empty());
+        f.put(b, 4, f.eight, 82);
+        CHECK(f.wakes().empty());
+        f.put(b, 5, f.seven, 74);
+        CHECK(f.wakes() == Steps{5});
+        CHECK(value(5) == 74);
+
+        // The key is gone, so the path reads invalid until it arrives.
+        repoint(lacking, 6);
+        CHECK(f.wakes() == Steps{6});
+        CHECK(value(6) == std::nullopt);
+        f.put(b, 7, f.seven, 75);
+        CHECK(f.wakes().empty());
+        f.put(lacking, 8, f.seven, 90);
+        CHECK(f.wakes() == Steps{8});
+        CHECK(value(8) == 90);
+        f.put(lacking, 9, f.seven, 91);
+        CHECK(f.wakes() == Steps{9});
+
+        // No producer, then one again.
+        InteriorMoveFixture::field(assembled, "book", 10).clear_forwarding_target_sampled();
+        CHECK(f.wakes() == Steps{10});
+        CHECK(value(10) == std::nullopt);
+        f.put(lacking, 11, f.seven, 92);
+        CHECK(f.wakes().empty());
+        repoint(a, 12);
+        CHECK(f.wakes() == Steps{12});
+        CHECK(value(12) == 73);
+
+        held.make_passive();
+        repoint(b, 13);
+        CHECK(f.wakes().empty());
+    }
+    SECTION("a move back in the same cycle")
+    {
+        auto items = book.as_dict();
+        auto held  = items.at(f.seven.view());
+        held.make_active();
+        repoint(b, 1);
+        repoint(a, 1);
+        static_cast<void>(f.wakes());
+        CHECK_FALSE(held.borrowed_ref(at(1)).modified());
+        f.put(b, 2, f.seven, 74);
+        CHECK(f.wakes().empty());
+        f.put(a, 3, f.seven, 75);
+        CHECK(f.wakes() == Steps{3});
+    }
+    SECTION("every active key moves, a passive one does not wake")
+    {
+        auto items = book.as_dict();
+        auto held7 = items.at(f.seven.view());
+        auto held8 = items.at(f.eight.view());
+        held7.make_active();
+        held8.make_active();
+        repoint(b, 1);
+        CHECK(f.wakes() == Steps{1});
+        held7.make_passive();
+        f.put(b, 2, f.seven, 74);
+        CHECK(f.wakes().empty());
+        f.put(b, 3, f.eight, 84);
+        CHECK(f.wakes() == Steps{3});
+        f.put(a, 4, f.eight, 85);
+        CHECK(f.wakes().empty());
+    }
+    SECTION("the key set")
+    {
+        book.make_structural_active();
+        repoint(lacking, 1);
+        CHECK(f.wakes() == Steps{1});
+        f.put(a, 2, Value{9}, 90);
+        CHECK(f.wakes().empty());
+        f.put(lacking, 3, f.seven, 91);
+        CHECK(f.wakes() == Steps{3});
+    }
+}
+
+TEST_CASE("a move of nested interior links reaches a path below both", "[ts][input][interior-move]")
+{
+    using namespace hgraph;
+    using Steps = std::vector<int>;
+    InteriorMoveFixture f;
+    const auto          at    = InteriorMoveFixture::at;
+    const auto         *inner = f.registry.tsb("InteriorMoveInner", {{"price", f.integer}, {"book", f.dict}});
+    const auto         *outer = f.registry.tsb("InteriorMoveOuter", {{"inner", inner}});
+    const auto          set   = [&](TSOutput &out, int step, int value) {
+        const Value stored{value};
+        REQUIRE(out.view(at(step)).begin_mutation(at(step)).copy_value_from(stored.view()));
+    };
+
+    const auto inner_links =
+        TSEndpointSchema::non_peered(inner, {TSEndpointSchema::peered(f.integer), TSEndpointSchema::peered(f.dict)});
+    TSOutput price_a{f.integer}, price_b{f.integer}, book_a{f.dict}, book_b{f.dict};
+    TSOutput part_a{inner_links}, part_b{inner_links};
+    TSOutput assembled{TSEndpointSchema::non_peered(outer, {TSEndpointSchema::peered(inner)})};
+    set(price_a, 0, 1);
+    set(price_b, 0, 2);
+    f.put(book_a, 0, f.seven, 70);
+    f.put(book_b, 0, f.seven, 71);
+    const auto field = &InteriorMoveFixture::field;
+    field(part_a, "price", 0).bind_forwarding_target(price_a.view(at(0)));
+    field(part_a, "book", 0).bind_forwarding_target(book_a.view(at(0)));
+    field(part_b, "price", 0).bind_forwarding_target(price_b.view(at(0)));
+    field(part_b, "book", 0).bind_forwarding_target(book_b.view(at(0)));
+    field(assembled, "inner", 0).bind_forwarding_target(part_a.view(at(0)));
+
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*outer, TSEndpointSchema::peered(outer))};
+    input.view().bind_output(assembled.view());
+    auto root   = input.view(&f.recorder, at(0));
+    auto fields = root.as_bundle();
+    auto part   = fields.field("inner");
+    auto parts  = part.as_bundle();
+    auto price  = parts.field("price");
+    auto book   = parts.field("book");
+    auto items  = book.as_dict();
+    auto held   = items.at(f.seven.view());
+
+    SECTION("a bundle field")
+    {
+        price.make_active();
+        field(assembled, "inner", 1).bind_forwarding_target_sampled(part_b.view(at(1)));
+        CHECK(f.wakes() == Steps{1});
+        CHECK(price.borrowed_ref(at(1)).value().checked_as<int>() == 2);
+        set(price_a, 2, 3);
+        CHECK(f.wakes().empty());
+        set(price_b, 3, 4);
+        CHECK(f.wakes() == Steps{3});
+        CHECK(price.borrowed_ref(at(3)).value().checked_as<int>() == 4);
+    }
+    SECTION("a key below two links")
+    {
+        held.make_active();
+        field(part_a, "book", 1).bind_forwarding_target_sampled(book_b.view(at(1)));
+        CHECK(f.wakes() == Steps{1});
+        CHECK(held.borrowed_ref(at(1)).value().checked_as<int>() == 71);
+        field(part_a, "book", 2).bind_forwarding_target_sampled(book_a.view(at(2)));
+        CHECK(f.wakes() == Steps{2});
+        field(assembled, "inner", 3).bind_forwarding_target_sampled(part_b.view(at(3)));
+        CHECK(f.wakes() == Steps{3});
+        CHECK(held.borrowed_ref(at(3)).value().checked_as<int>() == 71);
+        // The old part's link is no longer on the path; the new one's is.
+        field(part_a, "book", 4).bind_forwarding_target_sampled(book_b.view(at(4)));
+        CHECK(f.wakes().empty());
+        field(part_b, "book", 5).bind_forwarding_target_sampled(book_a.view(at(5)));
+        CHECK(f.wakes() == Steps{5});
+        f.put(book_a, 6, f.seven, 76);
+        CHECK(f.wakes() == Steps{6});
+        CHECK(held.borrowed_ref(at(6)).value().checked_as<int>() == 76);
+        f.put(book_b, 7, f.seven, 77);
+        CHECK(f.wakes().empty());
+    }
+}
+
+TEST_CASE("an interior link and the input that watches it can end in either order", "[ts][input][interior-move]")
+{
+    using namespace hgraph;
+    using Steps = std::vector<int>;
+    InteriorMoveFixture f;
+    const auto          at       = InteriorMoveFixture::at;
+    const auto         *holder   = f.registry.tsb("InteriorMoveLifetime", {{"book", f.dict}});
+    const auto          endpoint = TSEndpointSchema::non_peered(holder, {TSEndpointSchema::peered(f.dict)});
+    TSOutput            a{f.dict}, b{f.dict};
+    f.put(a, 0, f.seven, 70);
+    f.put(b, 0, f.seven, 71);
+    auto assembled = std::make_unique<TSOutput>(endpoint);
+    InteriorMoveFixture::field(*assembled, "book", 0).bind_forwarding_target(a.view(at(0)));
+    const auto repoint = [&](TSOutput &target, int step) {
+        InteriorMoveFixture::field(*assembled, "book", step).bind_forwarding_target_sampled(target.view(at(step)));
+    };
+    auto input = std::make_unique<TSInput>(
+        TSInputBuilderFactory::checked_builder_for(*holder, TSEndpointSchema::peered(holder)));
+    input->view().bind_output(assembled->view());
+    const auto activate = [&](TSInput &in) {
+        auto root   = in.view(&f.recorder, at(0));
+        auto fields = root.as_bundle();
+        auto book   = fields.field("book");
+        auto items  = book.as_dict();
+        items.at(f.seven.view()).make_active();
+    };
+    activate(*input);
+
+    SECTION("the assembled output first")
+    {
+        assembled.reset();
+        static_cast<void>(f.wakes());
+        f.put(a, 1, f.seven, 72);
+        CHECK(f.wakes().empty());
+        CHECK(a.data_view().observer_count() == 0);
+    }
+    SECTION("the input first")
+    {
+        input.reset();
+        repoint(b, 1);
+        f.put(b, 2, f.seven, 72);
+        CHECK(f.wakes().empty());
+    }
+    SECTION("the producer first")
+    {
+        auto brief = std::make_unique<TSOutput>(f.dict);
+        f.put(*brief, 1, f.seven, 73);
+        repoint(*brief, 1);
+        CHECK(f.wakes() == Steps{1});
+        brief.reset();
+        static_cast<void>(f.wakes());
+        repoint(b, 2);
+        CHECK(f.wakes() == Steps{2});
+        f.put(b, 3, f.seven, 74);
+        CHECK(f.wakes() == Steps{3});
+    }
+    SECTION("the input rebinds to another assembled output")
+    {
+        TSOutput other{endpoint};
+        InteriorMoveFixture::field(other, "book", 1).bind_forwarding_target(b.view(at(1)));
+        input->view(&f.recorder, at(1)).bind_output(other.view(at(1)));
+        static_cast<void>(f.wakes());
+        repoint(b, 2);
+        CHECK(f.wakes().empty());
+        InteriorMoveFixture::field(other, "book", 3).bind_forwarding_target_sampled(a.view(at(3)));
+        CHECK(f.wakes() == Steps{3});
+        f.put(a, 4, f.seven, 75);
+        CHECK(f.wakes() == Steps{4});
+    }
+    SECTION("the input moves")
+    {
+        TSInput moved{std::move(*input)};
+        input.reset();
+        repoint(b, 1);
+        CHECK(f.wakes() == Steps{1});
+        f.put(b, 2, f.seven, 72);
+        CHECK(f.wakes() == Steps{2});
+    }
 }
 
 TEST_CASE("an awaited dictionary key is delivered when another key is written first in its cycle",

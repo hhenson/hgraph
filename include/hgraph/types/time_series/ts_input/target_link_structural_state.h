@@ -27,19 +27,41 @@ namespace hgraph::detail
     };
 
     /**
+     * An entry of an endpoint's follower list: what the endpoint tells the
+     * links and paths that read through it when its producer changes (P3).
+     */
+    struct HGRAPH_CLASS_EXPORT TSInputTargetEndpointFollower : SlotObserver
+    {
+        void on_capacity(std::size_t, std::size_t) final {}
+        void on_insert(std::size_t) final {}
+        void on_remove(std::size_t) final {}
+        void on_erase(std::size_t) final {}
+        void on_clear() final {}
+
+        virtual void producer_changed(TSInputTargetLinkProducerMove &move) = 0;
+        /** The endpoint ends, or its content is replaced; the follower leaves its list. */
+        virtual void endpoint_expired() noexcept = 0;
+        /** The endpoint's storage moved; the registration moved with its list. */
+        virtual void endpoint_relocated(const TSInputTargetLinkStorage &previous,
+                                        TSInputTargetLinkStorage &endpoint) noexcept = 0;
+        /** The link that follows, or null for a path that crosses the endpoint. */
+        [[nodiscard]] virtual TSInputTargetLinkStorage *link() noexcept { return nullptr; }
+    };
+
+    /**
      * Registration of one link in the follower list of the endpoint it
      * follows. Both keyed and non-keyed links embed one of these, so a
      * followed endpoint of either kind re-points a follower of either kind
      * through the follower's structural-ops ``adopt_producer``.
      */
-    struct TSInputTargetLinkFollower final : SlotObserver
+    struct HGRAPH_CLASS_EXPORT TSInputTargetLinkFollower final : TSInputTargetEndpointFollower
     {
         explicit TSInputTargetLinkFollower(TSInputTargetLinkStorage &link) noexcept : owner(link) {}
-        void on_capacity(std::size_t, std::size_t) override {}
-        void on_insert(std::size_t) override {}
-        void on_remove(std::size_t) override {}
-        void on_erase(std::size_t) override {}
-        void on_clear() override {}
+        void producer_changed(TSInputTargetLinkProducerMove &move) override;
+        void endpoint_expired() noexcept override;
+        void endpoint_relocated(const TSInputTargetLinkStorage &previous,
+                                TSInputTargetLinkStorage &endpoint) noexcept override;
+        [[nodiscard]] TSInputTargetLinkStorage *link() noexcept override { return &owner; }
 
         TSInputTargetLinkStorage &owner;
     };
