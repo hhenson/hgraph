@@ -468,6 +468,13 @@ namespace
 
     struct SwitchSetRefs
     {
+        struct CopyDelta
+        {
+            static void eval(In<"items", SetBook> items, Out<SetBook> out) {
+                apply_delta(out.base(), capture_delta(items.base()).view());
+            }
+        };
+
         template <bool First> struct Branch
         {
             static Port<SetBook> compose(Wiring &w, Port<SetBook> a, Port<SetBook> b) {
@@ -478,7 +485,7 @@ namespace
             const auto selected = wire<stdlib::switch_>(
                 w, choice, stdlib::switch_cases({{Value{Int{0}}, fn<Branch<true>>()},
                                                  {Value{Int{1}}, fn<Branch<false>>()}}), a, b);
-            return wire<stdlib::pass_through_node>(w, selected.as<SetBook>()).as<SetBook>();
+            return wire<CopyDelta>(w, selected.as<SetBook>());
         }
     };
 
