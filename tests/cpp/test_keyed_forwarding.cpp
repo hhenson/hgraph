@@ -453,6 +453,46 @@ namespace
         }
     }
 
+    using SetBook = TSD<Int, TSS<Int>>;
+    using SetRefs = TSD<Int, REF<TSS<Int>>>;
+
+    struct PublishSetRefs
+    {
+        static void eval(In<"items", SetRefs> items, Out<SetRefs> out) {
+            const auto dict = items.base().as_dict();
+            for (const auto &key : dict.keys()) {
+                out.at(key.checked_as<Int>()).set(dict.at(key).value().checked_as<TimeSeriesReference>());
+            }
+        }
+    };
+
+    struct SwitchSetRefs
+    {
+        template <bool First> struct Branch
+        {
+            static Port<SetBook> compose(Wiring &w, Port<SetBook> a, Port<SetBook> b) {
+                return wire<PublishSetRefs>(w, First ? a : b).as<SetBook>();
+            }
+        };
+        static Port<SetBook> compose(Wiring &w, Port<N> choice, Port<SetBook> a, Port<SetBook> b) {
+            const auto selected = wire<stdlib::switch_>(
+                w, choice, stdlib::switch_cases({{Value{Int{0}}, fn<Branch<true>>()},
+                                                 {Value{Int{1}}, fn<Branch<false>>()}}), a, b);
+            return wire<stdlib::pass_through_node>(w, selected.as<SetBook>()).as<SetBook>();
+        }
+    };
+
+    TEST_CASE("A copy of a switched reference dictionary sees the initial and replacement sets (#2482)",
+              "[keyed-forwarding]")
+    {
+        stdlib::register_standard_operators();
+        const auto first = dict_delta<Int, TSS<Int>>({{7, set_delta<Int>({1, 2}, {})}});
+        const auto second = dict_delta<Int, TSS<Int>>({{7, set_delta<Int>({2, 3}, {})}});
+        const auto change = dict_delta<Int, TSS<Int>>({{7, set_delta<Int>({3}, {1})}});
+        CHECK_OUTPUT(eval_node<SwitchSetRefs>(values<Int>(0, 1), values<Value>(first), values<Value>(second)),
+                     values<Value>(first, change));
+    }
+
     struct MappedForwardingRefChild
     {
         static Port<REF<Book>> compose(Wiring &w, Port<Book> item) {
