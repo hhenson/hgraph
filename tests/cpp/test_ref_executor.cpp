@@ -1627,7 +1627,8 @@ namespace
 
     // Command 0 publishes key 1 -> lhs. Command 1 retargets key 1 to rhs, then
     // removes and re-adds it in the same evaluation: the retained slot comes
-    // back holding the rhs reference (GitHub issue #2066).
+    // back holding nothing (hgraph#2448). Command 2 also writes the returned
+    // key, which then holds the rhs reference (GitHub issue #2066).
     struct ResurrectRetargetedRef
     {
         static void eval(In<"command", TS<Int>> command,
@@ -1642,7 +1643,8 @@ namespace
             }
             out.at(Int{1}).set(rhs.value());
             REQUIRE(out.erase(Int{1}));
-            static_cast<void>(out.at(Int{1}));
+            auto returned = out.at(Int{1});
+            if (command.value() == 2) { returned.set(rhs.value()); }
         }
     };
 
@@ -1672,10 +1674,19 @@ namespace
 TEST_CASE("REF rebinding: a key retargeted, removed and re-added in one cycle reports the new target")
 {
     stdlib::register_standard_operators();
-    CHECK_OUTPUT(eval_node<ResurrectRetargetedRefGraph>(values<Int>(0, none, 1),
+    CHECK_OUTPUT(eval_node<ResurrectRetargetedRefGraph>(values<Int>(0, none, 2),
                                                         values<Int>(10),
                                                         values<Int>(20)),
                  values<Str>("1=10", none, "1=20"));
+}
+
+TEST_CASE("REF rebinding: a key removed and re-added without a write shows no target (hgraph#2448)")
+{
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<ResurrectRetargetedRefGraph>(values<Int>(0, none, 1),
+                                                        values<Int>(10),
+                                                        values<Int>(20)),
+                 values<Str>("1=10", none, ""));
 }
 
 namespace
