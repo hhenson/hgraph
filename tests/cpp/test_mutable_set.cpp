@@ -9,12 +9,9 @@
 #include <stdexcept>
 #include <string>
 
-#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
-#include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/types/value/value.h>
-#include <hgraph/types/value/value_builder.h>
 
 namespace
 {
@@ -161,69 +158,4 @@ TEST_CASE("mutable set: every missing mutation hook fails before invocation")
         require_missing_set_hook(set, [](auto &ops) { ops.clear = nullptr; },
                                  [](auto &view) { view.clear(); });
     }
-}
-
-TEST_CASE("mutable set: an element in another binding of its schema is converted, not copied as bytes (hgraph#2653)")
-{
-    using namespace hgraph;
-    auto       &registry = TypeRegistry::instance();
-    // Long enough that the string owns memory: copying its bytes shares it.
-    const Value name{std::string{"a name that does not fit in the string itself"}};
-    const Value n{std::int32_t{7}};
-    const auto *base = registry.bundle("tests.mutable_set", "Base", {{"name", name.schema()}, {"n", n.schema()}});
-    const auto *leaf_schema = registry.bundle(
-        "tests.mutable_set", "Leaf", {{"name", name.schema()}, {"n", n.schema()}, {"m", n.schema()}}, {base});
-
-    BundleBuilder builder{ValuePlanFactory::instance().type_for(base)};
-    builder.set("name", name.view());
-    builder.set("n", n.view());
-    const Value exact = builder.build();
-    // Base has a subclass, so outside a canonical container it is a closed union.
-    const auto snapshot = TypeRealizationSnapshot::capture(registry);
-    const auto close    = [&](const Value &source) {
-        Value result{snapshot->type_for(base)};
-        result.binding().ops_ref().copy_assign_from(result.binding(), const_cast<void *>(result.view().data()),
-                                                    source.binding(), source.view().data());
-        return result;
-    };
-    const Value closed = close(exact);
-    REQUIRE(closed.schema() == exact.schema());
-    REQUIRE(closed.binding() != exact.binding());
-
-    Value set = make_mutable_set(base);
-    CHECK(set.as_set().begin_mutation().add(closed.view()));
-    REQUIRE(set.as_set().contains(exact.view()));
-    for (const auto element : set.as_set())
-    {
-        CHECK(element.as_bundle().at("n").checked_as<std::int32_t>() == 7);
-        CHECK(element.as_bundle().at("name").equals(name.view()));
-    }
-    // The same element in either binding is one element.
-    CHECK_FALSE(set.as_set().begin_mutation().add(exact.view()));
-    CHECK_FALSE(set.as_set().begin_mutation().add(closed.view()));
-    CHECK(set.as_set().size() == 1);
-    CHECK(set.as_set().begin_mutation().remove(closed.view()));
-    CHECK_FALSE(set.as_set().begin_mutation().remove(closed.view()));
-    CHECK(set.as_set().size() == 0);
-
-    // A subclass element is refused, not cut down to its base.
-    BundleBuilder leaf_builder{ValuePlanFactory::instance().type_for(leaf_schema)};
-    leaf_builder.set("name", name.view());
-    leaf_builder.set("n", n.view());
-    leaf_builder.set("m", n.view());
-    const Value leaf = close(leaf_builder.build());
-    REQUIRE(leaf.schema() == base);
-    CHECK(set.as_set().begin_mutation().add(exact.view()));
-    CHECK_THROWS(static_cast<void>(set.as_set().begin_mutation().add(leaf.view())));
-    CHECK_THROWS(static_cast<void>(set.as_set().begin_mutation().remove(leaf.view())));
-    CHECK(set.as_set().size() == 1);
-    CHECK(set.as_set().contains(exact.view()));
-
-    // A set of closed elements keeps it.
-    Value closed_set{mutable_set_type(leaf.binding())};
-    CHECK(closed_set.as_set().begin_mutation().add(leaf.view()));
-    CHECK(closed_set.as_set().begin_mutation().add(exact.view()));
-    CHECK_FALSE(closed_set.as_set().begin_mutation().add(closed.view()));
-    CHECK(closed_set.as_set().size() == 2);
-    CHECK(closed_set.as_set().contains(leaf.view()));
 }

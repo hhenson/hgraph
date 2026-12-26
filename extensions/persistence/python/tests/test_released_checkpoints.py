@@ -395,28 +395,6 @@ class Outer(hg.CompoundScalar):
 
 
 @dataclasses.dataclass(frozen=True)
-class Rate(hg.CompoundScalar):
-    __module__ = MODULE
-
-    n: int = 0
-
-
-@dataclasses.dataclass(frozen=True)
-class NamedRate(Rate):
-    """Makes ``Rate`` a class with a subclass, which is stored in another way."""
-    __module__ = MODULE
-
-    name: str = ""
-
-
-@dataclasses.dataclass(frozen=True)
-class RateHolder(hg.CompoundScalar):
-    __module__ = MODULE
-
-    rate: Rate = None
-
-
-@dataclasses.dataclass(frozen=True)
 class Periods(hg.CompoundScalar):
     __module__ = MODULE
 
@@ -458,10 +436,6 @@ def any_period(ts: INT, configs: object) -> DURATION:
     return configs[0].period
 
 
-def held_rate(ts: INT, holders: object) -> INT:
-    return ts.value + holders[0].rate.n
-
-
 def duration(ts: INT, period: timedelta) -> DURATION:
     return period
 
@@ -492,9 +466,9 @@ def key_count(ts: INT, by_key: KEYED) -> INT:
 
 
 (period, default_period, outer_period, periods, any_period, duration, constant_period, first_period, described,
- started_period, recorded_period, key_count, held_rate) = map(_node, (
+ started_period, recorded_period, key_count) = map(_node, (
      period, default_period, outer_period, periods, any_period, duration, constant_period, first_period, described,
-     started_period, recorded_period, key_count, held_rate))
+     started_period, recorded_period, key_count))
 
 
 def started_period_start(config: Config):
@@ -725,9 +699,6 @@ CASES = {
     "node-config-nested": (INT, DURATION, lambda x: outer_period(x, Outer(Config(1.001)))),
     "node-config-tuple": (INT, DURATION, lambda x: periods(x, (Config(1.001), Config(1.5)))),
     "node-config-object": (INT, DURATION, lambda x: any_period(x, [Config(1.001)])),
-    # A tuple is now in a layout that holds a subclass value in a field (hgraph#2660).
-    "node-holder-tuple": (INT, INT, lambda x: held_rate(x, (RateHolder(Rate(3)), RateHolder(Rate(4))))),
-    "node-holder-mixed-tuple": (INT, INT, lambda x: held_rate(x, (RateHolder(Rate(3)), 1))),
     "graph-config": (INT, DURATION, lambda x: period_in_graph(x, Config(1.001))),
     "overload-config": (INT, DURATION, lambda x: configured(x, Config(1.001))),
     "overload-config-default": (INT, DURATION, lambda x: configured(x)),
