@@ -29,9 +29,11 @@ token holds an expired peer, including one nested in a composite, so such a
 write records a tick even when the new designation compares equal
 (hgraph#2124). ``TimeSeriesReference::release_expired_peers`` replaces each
 expired peer with a typed empty after storing, so one withdrawal ticks once and
-later repeats stay quiet. REF storage does this, and so do the two publishers
-that write native memory: the prepared REF child projection and the structural
-REF publication.
+later repeats stay quiet. REF storage does this, and so do the three publishers
+that write native memory: the prepared REF child projection, the structural
+REF publication and the prepared output route of a Python node. A Python node
+can return ``TimeSeriesReference.make()``, which has no target schema. It takes
+the declared one before the comparison, so it repeats a retained typed empty.
 
 Terminology: TSOutput, TSInput, and TSData
 ------------------------------------------

@@ -70,9 +70,13 @@ void apply_py_result(nb::handle result, Out<TsVar<"O">> &out) {
         declared != nullptr) {
       // The reference can name a bundle whose fields are in another order
       // than declared: pair them by name before it is stored (hgraph#2557).
-      *MemoryUtils::cast<TimeSeriesReference>(route->native_value) =
-          python_conversion_traits<TimeSeriesReference>::from_python(result)
-              .with_fields_paired_by_name(declared, time);
+      auto reference = python_conversion_traits<TimeSeriesReference>::from_python(result)
+                           .with_fields_paired_by_name(declared, time);
+      auto &stored = *MemoryUtils::cast<TimeSeriesReference>(route->native_value);
+      // TS-16: only a changed designation ticks, as in native REF storage.
+      if (route->published() && stored.repeats(reference)) { return; }
+      stored = std::move(reference);
+      static_cast<void>(stored.release_expired_peers());
       route->commit(time);
       return;
     }
