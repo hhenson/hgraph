@@ -1664,8 +1664,8 @@ namespace hgraph::stdlib
                                     auto  element   = mutation.at(tuple_key.view());
                                     Value reference{child.reference()};
                                     if (!(element.has_current_value() &&
-                                          element.value().checked_as<TimeSeriesReference>() ==
-                                              reference.view().checked_as<TimeSeriesReference>()))
+                                          element.value().checked_as<TimeSeriesReference>().repeats(
+                                              reference.view().checked_as<TimeSeriesReference>())))
                                     {
                                         auto element_mutation =
                                             TSOutputView{erased.output(), element, evaluation_time}
@@ -1771,8 +1771,8 @@ namespace hgraph::stdlib
                         auto element = group.at(leaf_key);
                         Value reference{child.reference()};
                         if (element.has_current_value() &&
-                            element.value().checked_as<TimeSeriesReference>() ==
-                                reference.view().checked_as<TimeSeriesReference>())
+                            element.value().checked_as<TimeSeriesReference>().repeats(
+                                reference.view().checked_as<TimeSeriesReference>()))
                         {
                             return;
                         }
@@ -1927,8 +1927,8 @@ namespace hgraph::stdlib
                             if (!current_dict.contains(member_key.view())) { changes = true; break; }
                             auto element = current_dict.at(member_key.view());
                             if (!element.valid() || !element.has_current_value() ||
-                                !(element.value().checked_as<TimeSeriesReference>() ==
-                                  reference.view().checked_as<TimeSeriesReference>()))
+                                !element.value().checked_as<TimeSeriesReference>().repeats(
+                                    reference.view().checked_as<TimeSeriesReference>()))
                             {
                                 changes = true;
                                 break;
@@ -1946,8 +1946,8 @@ namespace hgraph::stdlib
                     {
                         auto element = group_mutation.at(member_key.view());
                         if (element.has_current_value() &&
-                            element.value().checked_as<TimeSeriesReference>() ==
-                                reference.view().checked_as<TimeSeriesReference>())
+                            element.value().checked_as<TimeSeriesReference>().repeats(
+                                reference.view().checked_as<TimeSeriesReference>()))
                         {
                             continue;
                         }
@@ -2462,8 +2462,8 @@ namespace hgraph::stdlib
                         Value reference{child.reference()};
                         auto  element = out_mutation.at(inner_key);
                         if (!(element.has_current_value() &&
-                              element.value().checked_as<TimeSeriesReference>() ==
-                                  reference.view().checked_as<TimeSeriesReference>()))
+                              element.value().checked_as<TimeSeriesReference>().repeats(
+                                  reference.view().checked_as<TimeSeriesReference>())))
                         {
                             auto element_mutation =
                                 TSOutputView{erased.output(), element, evaluation_time}.begin_mutation(evaluation_time);
@@ -3568,8 +3568,8 @@ namespace hgraph::stdlib
                 // SAME-REFERENCE dedup (the getitem_ lesson): re-applying an
                 // unchanged reference must not record modified.
                 if (element.has_current_value() &&
-                    element.value().checked_as<TimeSeriesReference>() ==
-                        reference.view().checked_as<TimeSeriesReference>())
+                    element.value().checked_as<TimeSeriesReference>().repeats(
+                        reference.view().checked_as<TimeSeriesReference>()))
                 {
                     continue;
                 }

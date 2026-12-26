@@ -1697,13 +1697,16 @@ namespace hgraph
         bool PreparedReferencePublication::noop(const PreparedReferencePublication &, DateTime) { return false; }
         bool PreparedReferencePublication::prepared(const PreparedReferencePublication &publisher, DateTime time)
         {
-            bool changed = false;
+            // This writes the native token itself, so it does what REF storage
+            // does for an expired peer: withdraw it, and only once.
+            bool changed = publisher.destination_->release_expired_peers();
             if (publisher.primed_pending_) {
-                changed = !(*publisher.destination_ == publisher.primed_);
+                changed = !(*publisher.destination_ == publisher.primed_) || changed;
                 *publisher.destination_ = std::move(publisher.primed_);
                 publisher.primed_pending_ = false;
             }
             changed = publisher.update_.apply(publisher.route_, *publisher.destination_, time) || changed;
+            if (changed) { publisher.destination_->release_expired_peers(); }
             if (!changed && publisher.current_(publisher.output_context_, publisher.output_memory_)) { return false; }
             if (!publisher.tracking_->record_modified(time)) { return false; }
             publisher.tracking_->parent.notify_child_modified(time);

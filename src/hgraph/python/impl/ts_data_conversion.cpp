@@ -177,8 +177,7 @@ namespace hgraph::python_bridge
                 raw.view().checked_as<TimeSeriesReference>().with_fields_paired_by_name(
                     schema.referenced_ts(), output.evaluation_time());
             if (output.data_view().has_current_value() &&
-                output.data_view().value().checked_as<TimeSeriesReference>() ==
-                    reference)
+                output.data_view().value().checked_as<TimeSeriesReference>().repeats(reference))
             {
                 return;
             }

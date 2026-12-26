@@ -379,6 +379,18 @@ namespace hgraph
         return released;
     }
 
+    bool TimeSeriesReference::holds_expired_peer() const noexcept
+    {
+        if (kind_ == Kind::PEERED) { return !has_output(); }
+        return kind_ == Kind::NON_PEERED &&
+               std::ranges::any_of(storage_.items, [](const auto &item) { return item.holds_expired_peer(); });
+    }
+
+    bool TimeSeriesReference::repeats(const TimeSeriesReference &written) const noexcept
+    {
+        return *this == written && !holds_expired_peer();
+    }
+
     bool TimeSeriesReference::operator==(const TimeSeriesReference &other) const noexcept
     {
         if (target_schema_ != other.target_schema_) { return false; }

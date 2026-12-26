@@ -1963,7 +1963,7 @@ namespace hgraph::detail
             // re-populate every refresh; an unchanged reference must not
             // record modified, or every rebind wakes downstream consumers.
             if (target.has_current_value() &&
-                target.value().checked_as<TimeSeriesReference>() == reference)
+                target.value().checked_as<TimeSeriesReference>().repeats(reference))
             {
                 return;
             }

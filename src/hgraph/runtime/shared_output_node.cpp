@@ -176,7 +176,7 @@ namespace hgraph
 
             const auto  state = source_node.state();
             const auto &previous = state.checked_as<TimeSeriesReference>();
-            if (previous == reference) { return; }
+            if (previous.repeats(reference)) { return; }
 
             source_node.replace_state(Value{std::move(reference)});
 

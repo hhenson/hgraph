@@ -231,21 +231,17 @@ namespace hgraph::ts_data_plan_factory_detail
                 atomic_value_memory(context, memory));
         }
 
-        /** REF storage only. True when the release found an expired peer. */
-        static bool release_expired_designation_peers(const void *context, void *memory) noexcept
+        /** REF storage only: the withdrawal of an expired peer ticks once. */
+        static void release_expired_designation_peers(const void *context, void *memory) noexcept
         {
-            return static_cast<TimeSeriesReference *>(atomic_mutable_value_memory(context, memory))
-                ->release_expired_peers();
+            static_cast<TimeSeriesReference *>(atomic_mutable_value_memory(context, memory))->release_expired_peers();
         }
 
-        /** REF storage only: the retained designation already is ``source``
-            (TS-16). A retained peer that has expired since its publication
-            compares as empty, but writing over it is still a change. */
-        [[nodiscard]] static bool repeats_designation(const void *context, void *memory, const void *source)
+        /** REF storage only: the retained designation already is ``source`` (TS-16). */
+        [[nodiscard]] static bool repeats_designation(const void *context, const void *memory, const void *source)
         {
-            return !release_expired_designation_peers(context, memory) &&
-                   atomic_layout(context)->value_binding.ops_ref().equals(
-                       atomic_value_memory(context, memory), source);
+            return static_cast<const TimeSeriesReference *>(atomic_value_memory(context, memory))
+                ->repeats(*static_cast<const TimeSeriesReference *>(source));
         }
 
         template <bool InvalidatePythonCache, bool SuppressEqualDesignation = false>

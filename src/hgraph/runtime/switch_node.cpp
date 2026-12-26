@@ -257,7 +257,7 @@ bool bind_branch_output(const NodeView &view, const SwitchNodeContext &context,
             ? branch_terminal.value().checked_as<TimeSeriesReference>()
             : TimeSeriesReference::peered(branch_terminal);
     if (switch_output.valid() &&
-        switch_output.value().checked_as<TimeSeriesReference>() == reference) {
+        switch_output.value().checked_as<TimeSeriesReference>().repeats(reference)) {
       return true;
     }
 
@@ -330,8 +330,14 @@ void reset_switch_output(const NodeView &view, const SwitchNodeContext &context,
   }
 
   if (context.spec.output_mode == SwitchOutputMode::RefCopy) {
-    // With no token published there is nothing to withdraw.
-    if (!output.valid() || output.value().checked_as<TimeSeriesReference>().is_empty()) {
+    // With no token published there is nothing to withdraw. A token whose peer
+    // has expired reads as empty, and its withdrawal is still to be published.
+    if (!output.valid()) {
+      return;
+    }
+    const auto value = output.value();
+    const auto &published = value.checked_as<TimeSeriesReference>();
+    if (published.is_empty() && !published.holds_expired_peer()) {
       return;
     }
     Value empty{TimeSeriesReference{}};

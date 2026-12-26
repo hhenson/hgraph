@@ -380,6 +380,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_specialized_views.cpp
     test_static_schema.cpp
     test_temporal.cpp
+    test_reference_withdrawal.cpp
     test_time_series_reference.cpp
     test_table_recorder.cpp
     test_ts_delta.cpp

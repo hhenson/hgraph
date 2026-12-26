@@ -22,14 +22,16 @@ application performs no schema-kind dispatch. ``Out<REF<S>>`` treats the
 mutation's false newly-modified result as a successful equal-designation no-op.
 
 A retained peer can expire without the REF being written (TS-23). The token
-then compares as empty, so equality alone would hide its withdrawal. A REF
-publisher calls ``TimeSeriesReference::release_expired_peers`` on the retained
-token before comparing. The call replaces each expired peer, including one
-nested in a composite, with a typed empty and reports that it did so; such a
-write records a tick even when the new designation compares equal. The
-publisher releases again after storing, so one withdrawal ticks once and later
-repeats stay quiet. Atomic REF storage and the prepared REF child projection's
-native route both do this.
+then compares as empty, so equality alone would hide its withdrawal. Atomic
+REF storage, and every publisher that suppresses a repeat before it writes, ask
+the retained token ``TimeSeriesReference::repeats``. It answers false while the
+token holds an expired peer, including one nested in a composite, so such a
+write records a tick even when the new designation compares equal
+(hgraph#2124). ``TimeSeriesReference::release_expired_peers`` replaces each
+expired peer with a typed empty after storing, so one withdrawal ticks once and
+later repeats stay quiet. REF storage does this, and so do the two publishers
+that write native memory: the prepared REF child projection and the structural
+REF publication.
 
 Terminology: TSOutput, TSInput, and TSData
 ------------------------------------------
