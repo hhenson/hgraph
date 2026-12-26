@@ -107,14 +107,6 @@ namespace hgraph
             return native_value != nullptr && tracking != nullptr && (link_target_ref == nullptr || link_native());
         }
 
-        /** The slot, and the link of a link-routed terminal, have ticked
-            before: a writer that suppresses a repeat asks this first. */
-        [[nodiscard]] bool published() const noexcept
-        {
-            return tracking->last_modified_time != MIN_DT &&
-                   (link_tracking == nullptr || link_tracking->last_modified_time != MIN_DT);
-        }
-
         /** The ``mark_modified`` commit of a native store: record the slot's
             modification and bubble it once; for a link-routed terminal the
             link's own record follows, in the order the erased write-through

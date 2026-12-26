@@ -310,7 +310,6 @@ namespace hgraph
         while (declared != nullptr && declared->kind == TSTypeKind::REF) { declared = declared->referenced_ts(); }
         if (declared == nullptr) { return *this; }
 
-        if (is_empty()) { return target_schema_ != nullptr ? *this : empty(declared); }
         if (is_peered())
         {
             // The peer's own type decides: a relabelled reference still names

@@ -170,9 +170,8 @@ namespace hgraph
          * reference by their positions in the declared type. So a peer that
          * holds a bundle in another field order is replaced by its adapter to
          * the declared value type, and the children of a composite are put in
-         * the declared order. An empty reference without a target schema takes
-         * the declared one, so it equals the empty that storage retains. Any
-         * other reference in the declared order is returned as it is. Throws when a field is not in its declared position and the
+         * the declared order. A reference in the declared order is returned as
+         * it is. Throws when a field is not in its declared position and the
          * fields cannot be paired. Only fields are paired: no other difference
          * between the two types is checked here.
          */
