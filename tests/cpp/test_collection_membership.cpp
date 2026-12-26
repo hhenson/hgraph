@@ -13,6 +13,7 @@
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/time_series/ts_input.h>
 #include <hgraph/types/time_series/ts_output.h>
+#include <hgraph/types/time_series_reference.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/util/scope.h>
 
@@ -269,6 +270,18 @@ TEST_CASE("clearing or replacing a collection drops a NaN member", "[membership]
     SECTION("dictionary clear")
     {
         run(dict, fill_dict, [&](TSOutputView view) { view.as_dict().begin_mutation(at(1)).clear(); }, 0);
+    }
+    SECTION("dictionary clear with a live reference")
+    {
+        TSOutput target{ts_type<TS<Int>>()};
+        REQUIRE(target.view(at(0)).begin_mutation(at(0)).copy_value_from(Value{Int{5}}.view()));
+        const Value reference{TimeSeriesReference{target.view(at(0))}};
+        run(ts_type<TSD<Float, REF<TS<Int>>>>(),
+            [&](TSOutputView view) {
+                view.as_dict().begin_mutation(at(0)).set(nan.view(), reference.view());
+                REQUIRE(view.as_dict().size() == 1);
+            },
+            [&](TSOutputView view) { view.as_dict().begin_mutation(at(1)).clear(); }, 0);
     }
     SECTION("dictionary copy")
     {
