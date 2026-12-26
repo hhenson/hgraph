@@ -12,6 +12,7 @@
 #include <hgraph/types/time_series/ts_input.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/value/bundle_builder.h>
+#include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/value.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -206,6 +207,38 @@ TEST_CASE("A window takes an authored subclass arrival and refuses an unrelated 
     const auto samples = output.data_view().value().as_indexed_view();
     REQUIRE(samples.size() == 1);
     CHECK(samples.at(0).concrete().equals(held.view()));
+}
+
+TEST_CASE("Whole window writes stage other plans and accepted Bundle alternatives", "[tsw][hgraph#2430]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+    const auto *base = registry.bundle("tests.hgraph2430", "Base", {{"id", integer}});
+    const auto samples = [](const ValueTypeMetaData *type, Int id) {
+        ListBuilder list{ValuePlanFactory::instance().type_for(type)};
+        list.push_back(make(type, id));
+        return list.build();
+    };
+    auto original = samples(base, 1);
+    const auto *leaf = registry.bundle("tests.hgraph2430", "Leaf", {{"id", integer}, {"extra", integer}}, {base});
+    auto alternative = samples(leaf, 2);
+    const auto snapshot = TypeRealizationSnapshot::capture(registry);
+    TypeRealizationScope scope{snapshot.get()};
+
+    TSOutput output{registry.tsw(base, 2, 1)};
+    const auto root = output.data_view();
+    const auto sample = original.view().as_indexed_view().at(0);
+    REQUIRE(sample.schema() == base);
+    REQUIRE(sample.binding().plan() != root.as_window().layout().element_binding.plan());
+    REQUIRE(root.begin_mutation(MIN_ST).copy_value_from(original.view()));
+    require_samples(shapes.front(), root.value(), {make(base, 1)});
+    REQUIRE(root.begin_mutation(MIN_ST + MIN_TD).copy_value_from(alternative.view()));
+    require_samples(shapes.front(), root.value(), {make(leaf, 2)});
+    CHECK_THROWS_AS(root.begin_mutation(MIN_ST + 2 * MIN_TD).move_value_from(std::move(alternative)),
+                    std::invalid_argument);
+    require_samples(shapes.front(), root.value(), {make(leaf, 2)});
+    REQUIRE(root.begin_mutation(MIN_ST + 2 * MIN_TD).move_value_from(std::move(original)));
+    require_samples(shapes.front(), root.value(), {make(base, 1)});
 }
 
 TEST_CASE("A window over a struct outside its graph's snapshot refuses the subclass", "[tsw][hgraph#2323]")

@@ -1,10 +1,12 @@
 #include "whole_value_write.h"
 
 #include <hgraph/types/time_series/ts_data/key_adapter.h>
+#include <hgraph/types/time_series/ts_input/detail.h>
 #include <hgraph/types/time_series/ts_input/target_link.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/value/specialized_views.h>
 
+#include "../../metadata/detail/window_change.h"
 #include "collection_materialization.h"
 
 #include <stdexcept>
@@ -69,11 +71,15 @@ namespace hgraph::detail
 
         // The value schema of a window names neither its period nor whether
         // every sample is set, so both are properties of the source value.
-        void require_window(const Target &target, const ValueView &source)
+        void require_window(const Target &target, const ValueView &source, Mode mode)
         {
             if (source.schema()->try_value_kind() != ValueTypeKind::List)
             {
                 refuse(target, "requires a list-shaped source value");
+            }
+            if (mode == Mode::Move && source.schema()->element_type != target.schema().value_type)
+            {
+                refuse(target, "requires a list of the window element type for a move");
             }
             const auto samples = source.as_indexed_view();
             const auto period  = target.schema().period();
@@ -86,9 +92,9 @@ namespace hgraph::detail
             {
                 const auto sample = samples.at(index);
                 if (!sample.has_value()) { refuse(target, "requires every window sample to be set"); }
-                if (sample.schema() != element.schema() || sample.binding().plan() != element.plan())
+                if (!ts_data_detail::window_accepts_sample(element, sample))
                 {
-                    refuse(target, "requires the window element schema and storage plan");
+                    refuse(target, "requires a compatible window sample");
                 }
             }
         }
@@ -96,20 +102,6 @@ namespace hgraph::detail
         void require_indexed(const Target &target, const ValueView &source, Mode mode)
         {
             const auto &ops = target.ops();
-            if (ops.is_target_link)
-            {
-                // The children of a forwarding link are those of its target. A
-                // link that does not exist yet has no target to ask.
-                if (target.data == nullptr) { return; }
-                const auto *link = mutable_target_link_storage(target.view());
-                if (link == nullptr || !link->target_output().bound())
-                {
-                    throw std::logic_error("TSInput target-link write-through requires a bound target output");
-                }
-                require(target_of(link->target_output().data_view()), source, mode);
-                return;
-            }
-
             if (source.schema() != target.schema().value_schema) { refuse(target, "requires the parent value schema"); }
             const auto        values   = source.as_indexed_view();
             const std::size_t existing = target.data != nullptr ? ops.indexed_child_count_impl(ops.context, target.data) : 0;
@@ -122,9 +114,23 @@ namespace hgraph::detail
                 // An unset source child is skipped by the write.
                 const auto value = values.at(index);
                 if (!value.has_value()) { continue; }
+                // Indexed reads of an assembled output may already have
+                // projected through a link, hiding an unbound endpoint.
+                if (ops.is_input_binding && index < existing)
+                {
+                    require(target_of(target_child_from_input_storage(target.view(), index)), value, mode);
+                    continue;
+                }
                 require(Target{ops.indexed_child_binding_impl(ops.context, target.data, index),
                                index < existing ? ops.indexed_child_memory_impl(ops.context, target.data, index) : nullptr},
                         value, mode);
+            }
+            // An assembled endpoint can expose writable fields without
+            // implementing a whole write of its own.
+            if ((mode == Mode::Copy && ops.copy_value_from_impl == &ts_data_detail::missing_copy_value_from) ||
+                (mode == Mode::Move && ops.move_value_from_impl == &ts_data_detail::missing_move_value_from))
+            {
+                throw std::logic_error("indexed target does not support the requested whole-value write");
             }
         }
 
@@ -135,7 +141,10 @@ namespace hgraph::detail
             // Only a forwarding link inside an existing child needs its
             // memory, so every other child is checked without a lookup.
             const auto kind = by_type.schema().kind;
-            if (dict.data == nullptr || (kind != TSTypeKind::TSB && kind != TSTypeKind::TSL)) { return by_type; }
+            if (dict.data == nullptr || (!by_type.ops().is_target_link && kind != TSTypeKind::TSB && kind != TSTypeKind::TSL))
+            {
+                return by_type;
+            }
             const auto view    = dict.view();
             const auto entries = view.as_dict();
             const auto slot    = entries.find_slot(key);
@@ -185,12 +194,23 @@ namespace hgraph::detail
         void require(const Target &target, const ValueView &source, Mode mode)
         {
             if (!source.has_value()) { refuse(target, "requires a live source value"); }
+            if (target.ops().is_target_link)
+            {
+                // A newly created child has no bound output to write through.
+                const auto *link = target.data != nullptr ? mutable_target_link_storage(target.view()) : nullptr;
+                if (link == nullptr || !link->target_output().bound())
+                {
+                    throw std::logic_error("TSInput target-link write-through requires a bound target output");
+                }
+                require(target_of(link->target_output().data_view()), source, mode);
+                return;
+            }
             switch (target.schema().kind)
             {
             case TSTypeKind::TSB:
             case TSTypeKind::TSL: require_indexed(target, source, mode); return;
             case TSTypeKind::TSD: require_dict(target, source, mode); return;
-            case TSTypeKind::TSW: require_window(target, source); return;
+            case TSTypeKind::TSW: require_window(target, source, mode); return;
             case TSTypeKind::TSS: require_set(target, source); return;
             case TSTypeKind::TS:
             case TSTypeKind::REF:

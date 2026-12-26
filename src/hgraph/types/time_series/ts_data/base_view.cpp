@@ -673,7 +673,8 @@ bool TSDataMutationView::write_accepted(const ValueView &source, bool move) {
   // erased contract is what nodes are written against, so the dispatch
   // belongs here and nowhere else (review, PR #950).
   const auto &table = ops();
-  if (table.kind == TSTypeKind::TSD) {
+  // A forwarding link delegates the whole operation to its bound output.
+  if (table.kind == TSTypeKind::TSD && !table.is_target_link) {
     TSDDataMutationView dict{view(), mutation_time_};
     return move ? dict.move_accepted(source) : dict.copy_accepted(source);
   }

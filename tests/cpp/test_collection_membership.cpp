@@ -295,8 +295,6 @@ TEST_CASE("clearing or replacing a collection drops a NaN member", "[membership]
     }
     SECTION("dictionary move")
     {
-        // A link has no move of a whole dictionary.
-        if (forwarded) { return; }
         Value replacement = map_of_one();
         run(dict, fill_dict,
             [&](TSOutputView view) {

@@ -30,6 +30,7 @@
 #include <hgraph/types/value/binary_codec.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
@@ -3359,6 +3360,79 @@ TEST_CASE("a whole move reaches a dictionary at any depth (hgraph#2430)") {
     CHECK(to.begin_mutation(t2).move_value_from(Value{from.value()}));
     CHECK(to.modified(t2));
     CHECK(to.value().equals(from.value()));
+  }
+}
+
+TEST_CASE("a bundle checks an unbound scalar link before ticking its first field (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *number = schema_descriptor<TS<Int>>::ts_meta();
+  const auto *row = TypeRegistry::instance().un_named_tsb({{"a", number}, {"b", number}});
+  TSData source = write_data(row);
+  const auto from = source.view();
+  write_put(from.indexed_child_at(0), 2, t1);
+  write_put(from.indexed_child_at(1), 3, t1);
+  TSOutput target{TSEndpointSchema::non_peered(
+      row, {TSEndpointSchema::local(number), TSEndpointSchema::peered(number)})};
+  const auto to = target.data_view();
+  const auto first = to.indexed_child_at(0);
+  write_put(first, 1, t1);
+  const auto unbound = Catch::Matchers::ContainsSubstring("requires a bound target output");
+  CHECK_THROWS_WITH(to.begin_mutation(t2).copy_value_from(from.value()), unbound);
+  CHECK_THROWS_WITH(to.begin_mutation(t2).move_value_from(Value{from.value()}), unbound);
+  CHECK(first.last_modified_time() == t1);
+  CHECK(first.value().checked_as<Int>() == 1);
+  CHECK_FALSE(to.modified(t2));
+}
+
+TEST_CASE("a whole list write checks forwarding dictionaries before writing or resizing (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *dict = schema_descriptor<CopyInner>::ts_meta();
+  const auto *deep = schema_descriptor<TSD<Int, CopyInner>>::ts_meta();
+  for (const auto *child : {dict, deep}) {
+    CAPTURE(child->name());
+    const auto *schema = TypeRegistry::instance().tsl(child);
+    const auto fill = [&](const TSDataView &data, Int value) {
+      if (child == dict) { copy_put(data, 7, value, t1); }
+      else { copy_put(copy_entry(data, 1, t1), 7, value, t1); }
+    };
+    TSData source = write_data(schema);
+    const auto from = source.view();
+    from.as_list().resize(2, t1);
+    fill(from.indexed_child_at(0), 2);
+    fill(from.indexed_child_at(1), 3);
+    TSOutput first{child}, second{child};
+    fill(first.data_view(), 1);
+    TSOutput target{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(child))};
+    auto output = target.view(t1);
+    auto list = output.as_list();
+    list.resize(1);
+    list.at(0).bind_forwarding_target(first.view(t1));
+    const auto to = target.data_view();
+    const Value before{first.data_view().value()};
+    const auto unchanged = [&] {
+      CHECK(first.data_view().value().equals(before.view()));
+      CHECK_FALSE(first.data_view().modified(t2));
+      CHECK_FALSE(to.modified(t2));
+    };
+    // A position created by the write would start with no bound producer.
+    CHECK_THROWS_AS(to.begin_mutation(t2).copy_value_from(from.value()), std::logic_error);
+    CHECK(to.indexed_child_count() == 1);
+    unchanged();
+    list.resize(2);
+    CHECK_THROWS_AS(to.begin_mutation(t2).copy_value_from(from.value()), std::logic_error);
+    CHECK_THROWS_AS(to.begin_mutation(t2).move_value_from(Value{from.value()}), std::logic_error);
+    unchanged();
+    list.at(1).bind_forwarding_target(second.view(t1));
+    if (child == deep) {
+      CHECK_THROWS_WITH(to.begin_mutation(t2).move_value_from(Value{from.value()}),
+                        Catch::Matchers::ContainsSubstring("cannot relocate non-movable child"));
+      unchanged();
+      CHECK_FALSE(second.data_view().modified(t2));
+    } else {
+      REQUIRE(to.begin_mutation(t2).move_value_from(Value{from.value()}));
+      CHECK(first.data_view().value().equals(from.indexed_child_at(0).value()));
+      CHECK(second.data_view().value().equals(from.indexed_child_at(1).value()));
+    }
   }
 }
 
