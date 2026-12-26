@@ -493,6 +493,37 @@ namespace
                      values<Value>(first, change));
     }
 
+    struct LookupSet
+    {
+        static Port<REF<TSS<Int>>> compose(Wiring &w, NamedPort<"key", N>, Port<SetBook> source) {
+            return wire<stdlib::getitem_>(w, source, wire<stdlib::const_, N>(w, Int{0})).as<REF<TSS<Int>>>();
+        }
+    };
+
+    template <bool Slice> struct SkipFirstMappedSet
+    {
+        static Port<SetBook> compose(Wiring &w, Port<SetBook> keys, Port<SetBook> source) {
+            const auto mapped = wire<stdlib::map_>(w, fn<LookupSet>(), stdlib::pass_through(source),
+                                                   arg<"__keys__">(wire<stdlib::keys_>(w, keys).as<TSS<Int>>()))
+                                    .as<SetBook>();
+            if constexpr (Slice) { return wire<stdlib::slice_>(w, mapped, Int{1}, Int{-1}, Int{1}).as<SetBook>(); }
+            else { return wire<stdlib::drop>(w, mapped, Int{1}).as<SetBook>(); }
+        }
+    };
+
+    TEST_CASE("Skipping the first mapped set still subscribes to its reference (#2619)", "[keyed-forwarding]")
+    {
+        stdlib::register_standard_operators();
+        const auto add = [](Int key, std::initializer_list<Int> members) {
+            return dict_delta<Int, TSS<Int>>({{key, set_delta<Int>(members, {})}});
+        };
+        const auto keys = values<Value>(add(7, {0}));
+        const auto source = values<Value>(add(0, {1}), add(0, {2}), add(0, {4}), add(0, {5}));
+        const auto expected = values<Value>(none, add(7, {1, 2}), add(7, {4}), add(7, {5}));
+        CHECK_OUTPUT(eval_node<SkipFirstMappedSet<false>>(keys, source), expected);
+        CHECK_OUTPUT(eval_node<SkipFirstMappedSet<true>>(keys, source), expected);
+    }
+
     struct MappedForwardingRefChild
     {
         static Port<REF<Book>> compose(Wiring &w, Port<Book> item) {
