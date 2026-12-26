@@ -451,19 +451,19 @@ TEST_CASE("an incremental membership delta hashes like its detached copy", "[mem
         REQUIRE(detached.view().equals(borrowed));
         CHECK(borrowed.hash() == detached.hash());
     };
-    SECTION("set")
-    {
-        TSOutput out{ts_type<TSS<Int>>()};
-        auto     view = out.view(at(0));
-        REQUIRE(view.as_set().begin_mutation(at(0)).add(Value{Int{1}}.view()));
-        check(out.data_view().delta_value(at(0)));
-    }
-    SECTION("dictionary, its key set and its key projections")
+    SECTION("set, dictionary, dictionary key set and their key projections")
     {
         const auto keyed = [&]<typename Stored, typename Read>(const Value &plain) {
-            TSOutput    out{ts_type<TSD<Stored, TS<Int>>>()};
             const Value key{ValuePlanFactory::instance().type_for(scalar_descriptor<Stored>::value_meta()), plain.view()};
-            auto        view = out.view(at(0));
+            TSOutput    set{ts_type<TSS<Stored>>()};
+            auto        members = set.view(at(0));
+            REQUIRE(members.as_set().begin_mutation(at(0)).add(key.view()));
+            check(set.data_view().delta_value(at(0)));
+            const auto projected_set = members.binding_for(*ts_type<TSS<Read>>());
+            check(projected_set.data_view().delta_value(at(0)));
+
+            TSOutput out{ts_type<TSD<Stored, TS<Int>>>()};
+            auto     view = out.view(at(0));
             view.as_dict().begin_mutation(at(0)).set(key.view(), Value{Int{4}}.view());
             check(out.data_view().delta_value(at(0)));
             check(dict_of(out.data_view()).key_set().base().delta_value(at(0)));
