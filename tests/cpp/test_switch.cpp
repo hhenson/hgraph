@@ -3596,6 +3596,23 @@ namespace
         }
     };
 
+    struct CountLiveBranches
+    {
+        static void eval(In<"key", TS<Int>>,
+                         In<"result", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, Out<TS<Int>> out)
+        {
+            out.set(static_cast<Int>(NestedLifecycleCounters::snapshot().live));
+        }
+    };
+
+    struct LiveBranchesWithLostKey
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            return wire<CountLiveBranches>(w, key, LifecycleSwitchWithLostKey::compose(w, key, value));
+        }
+    };
+
     // The inner switch passes its key through, so the outer one is selected by
     // a reference that the inner switch withdraws.
     struct ChainedSwitchWithLostKey
@@ -6383,4 +6400,14 @@ TEST_CASE("a write that cancels leaves no tick on any link it passed", "[switch]
     SECTION("list, switch") { check_cancelled_holder<CancelledList, 1>(); }
     SECTION("list, switch in switch") { check_cancelled_holder<CancelledList, 2>(); }
     SECTION("list, three switches") { check_cancelled_holder<CancelledList, 3>(); }
+}
+
+TEST_CASE("compiled switch: key loss releases the graph retired on the previous switch", "[switch]")
+{
+    using namespace hgraph;
+    NestedLifecycleCounters::reset();
+    CHECK_OUTPUT(eval_node<LiveBranchesWithLostKey>(values<Int>(1, 2, -1, 1, 2, -1, 2),
+                                                   values<Int>(7, none, none, none, none, none, none)),
+                 values<Int>(1, 2, 1, 1, 2, 1, 1));
+    CHECK(NestedLifecycleCounters::snapshot().live == 0);
 }

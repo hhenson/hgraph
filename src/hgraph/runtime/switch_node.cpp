@@ -645,6 +645,14 @@ bool switch_evaluate(const NodeView &view, DateTime evaluation_time) {
   if (!key_input.valid()) {
     // A key with no value selects no branch: stop the active one and withdraw
     // its result. The next value selects afresh, even if it is the old one.
+    // Key loss can retire a second branch without an intervening activation
+    // to reclaim the first one. Only the most recent branch must stay alive.
+    if (storage.active_slot.has_value() && storage.previous_slot.has_value()) {
+      const auto retired = *storage.previous_slot;
+      storage.graphs[retired] = GraphValue{};
+      storage.specs[retired] = {};
+      storage.composition_states[retired] = Value{};
+    }
     switch_teardown(view, context, storage, evaluation_time);
     storage.output_token_pending = false;
     return true;
