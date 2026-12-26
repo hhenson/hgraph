@@ -83,16 +83,25 @@ private:
         if (left.type().ops()->concrete_type_impl || right.type().ops()->concrete_type_impl) {
             const auto a = left.concrete(), b = right.concrete();
             if (a.binding() != left.binding() || b.binding() != right.binding()) {
-                if (a.binding() != b.binding()) {
+                // The classes, not the bindings: one class has another layout
+                // in each generation of its hierarchy (hgraph#2665).
+                if (a.schema() != b.schema()) {
                     return ((details(a.schema()) | details(b.schema())) & selected) == None;
                 }
                 return equal_details(a, b, selected);
             }
         }
-        if (left.is_any()) { return equal_details(left.as_any().get(), right.as_any().get(), selected); }
+        if (left.is_any()) {
+            const auto a = left.as_any().get(), b = right.as_any().get();
+            // A node sees the class of an object, so two classes are two values.
+            return a.schema() == b.schema() && equal_details(a, b, selected);
+        }
         if (left.is_optional()) { return equal_details(left.as_optional().value(), right.as_optional().value(), selected); }
         if (left.is_map()) {
             const auto a = left.as_map(), b = right.as_map();
+            // Maps and sets with keys of two schemas are not equal, and a
+            // lookup would not find a key of the other one.
+            if (a.key_schema() != b.key_schema()) { return false; }
             if ((details(a.key_schema()) & selected) && !equal_details(a.key_set(), b.key_set(), selected)) { return false; }
             if (details(a.value_schema()) & selected) {
                 for (const auto &[key, member] : a) {
@@ -101,6 +110,7 @@ private:
             }
         } else if (left.is_set()) {
             const auto source = left.as_set(), other = right.as_set();
+            if (source.element_schema() != other.element_schema()) { return false; }
             if (is_floating(source.element_schema())) {
                 // Each set can contain only one value equal to zero.
                 const auto has_negative_zero = [](const SetView &set) {

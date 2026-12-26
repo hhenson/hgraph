@@ -1000,6 +1000,9 @@ inline std::string map_to_string(const void *, const void *m)
         }
         inline std::partial_ordering map_key_set_compare(const void *ctx, const void *lhs, const void *rhs) noexcept
         {
+            const auto order = static_cast<const MutableMapStorage *>(lhs)->size() <=>
+                               static_cast<const MutableMapStorage *>(rhs)->size();
+            if (order != 0) { return order; }
             return map_key_set_equals(ctx, lhs, rhs) ? std::partial_ordering::equivalent
                                                      : std::partial_ordering::unordered;
         }
@@ -1388,6 +1391,9 @@ inline std::string map_key_set_to_string(const void *, const void *m)
         }
         inline std::partial_ordering set_compare(const void *ctx, const void *lhs, const void *rhs) noexcept
         {
+            const auto order = static_cast<const MutableSetStorage *>(lhs)->size() <=>
+                               static_cast<const MutableSetStorage *>(rhs)->size();
+            if (order != 0) { return order; }
             return set_equals(ctx, lhs, rhs) ? std::partial_ordering::equivalent : std::partial_ordering::unordered;
         }
 

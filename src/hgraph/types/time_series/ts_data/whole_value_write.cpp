@@ -182,7 +182,7 @@ namespace hgraph::detail
                 {
                     // The write converts a wrapped payload, or invalidates the child.
                     ConvertedKeyView converted;
-                    if (try_convert_key_for_lookup(converted, child_value, value))
+                    if (convert_key(converted, child_value, value))
                     {
                         require(entry_target(target, key), converted.view, Mode::Copy);
                     }

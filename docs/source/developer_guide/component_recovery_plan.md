@@ -246,6 +246,40 @@ one for each way that a scalar can reach a signature. There is none for a plain
 value that a native operator takes by position, such as one in the tail of
 `print_`: 0.9.41 refuses to checkpoint its `operator_auto_const` node.
 
+### Equal scalar arguments in 0.9.45
+
+A class registers when hgraph first sees it. In 0.9.43 and 0.9.44, registering
+a class between two calls with equal scalar arguments could cause the calls to
+produce two nodes. As of 0.9.45 those calls share one node. The graph signature
+then changes, so recovery refuses a checkpoint that contains the extra node
+(hgraph#2665). This applies to the following arguments when `Rate` has a subclass.
+
+- A typed set or dictionary keyed by `Rate`, or by a holder or tuple containing
+  it, including `const(..., TS[frozenset[RateHolder]])` and
+  `const(..., TS[dict[RateHolder, int]])`.
+- An object with a `frozenset[Rate]` or `dict[Rate, int]` field.
+- A nested value such as `Env(Holder(Rate(3)))` where `Holder` also has a subclass.
+- A dictionary or set directly containing an object whose container field holds
+  a polymorphic class. Examples include `{"a": Row((Rate(3),))}` and an object
+  with a `dict[str, Rate]` field.
+- A plain dataclass with a polymorphic field, when two instances differ only in
+  fields excluded by `compare=False` or ignored by the class's own `__eq__`.
+  Python equality now applies across layouts as well. Distinct unhashable
+  objects still retain separate identities.
+
+The check runs before restore. The error names the saved and target components
+and points to the scalar class and relevant field, such as `Row.row` or
+`Plain.note`. A custom equality method need not declare which fields it ignores,
+so the message can name just the class. To continue from empty state, start
+without a previous checkpoint. This change leaves the image format, schema
+descriptors, recordings and value stores unchanged.
+
+`extensions/persistence/python/tests/test_released_class_checkpoints.py` checks
+31 images written by the published 0.9.43 wheels, including 18 that still load.
+The adjacent `compare_released_scalars.py` compares 7,476 scalar arguments
+against a release. It runs each write, standalone execution and restore in a
+fresh process so the intervening class registers on every trial.
+
 Recovery uses these phases:
 
 1. Load the explicitly selected predecessor and validate version, component,

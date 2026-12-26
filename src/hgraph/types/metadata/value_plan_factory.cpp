@@ -438,8 +438,8 @@ void composite_assign_from(const void *context, void *dst, ValueTypeRef source,
   const auto *actual_memory = source.ops_ref().concrete_memory(src);
   if (!actual_type || actual_type.schema() != state->schema ||
       actual_memory == nullptr) {
-    throw std::invalid_argument("composite assignment requires the same "
-                                "concrete Tuple or Bundle schema");
+    throw UnrepresentableValue("composite assignment requires the same "
+                               "concrete Tuple or Bundle schema");
   }
   const auto *source_ops = checked_value_ops<IndexedValueOps>(
       actual_type, "composite assignment source");
@@ -749,7 +749,7 @@ void array_assign_from(const void *context, void *dst, ValueTypeRef source,
   const auto *actual_memory = source.ops_ref().concrete_memory(src);
   if (!actual_type || actual_type.schema() != state->schema ||
       actual_memory == nullptr) {
-    throw std::invalid_argument(
+    throw UnrepresentableValue(
         "fixed List assignment requires the same concrete schema");
   }
   const auto *source_ops = checked_value_ops<IndexedValueOps>(

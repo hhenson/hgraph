@@ -214,9 +214,7 @@ struct PythonBundleBindingEntry {
     ops.allows_mutation = false;
     ops.hash_impl = schema->is_hashable() ? &hash : nullptr;
     ops.equals_impl = &equals;
-    // Python objects do not gain ordering merely because their declared
-    // fields are ordered.
-    ops.compare_impl = nullptr;
+    ops.compare_impl = &compare;
     ops.to_string_impl = &to_string;
     ops.to_python_impl = &python_bridge::to_python_slot<&to_python>;
     ops.from_python_impl = &python_bridge::from_python_slot<&from_python>;
@@ -311,6 +309,16 @@ struct PythonBundleBindingEntry {
   static bool equals(const void *, const void *lhs, const void *rhs) {
     return object_equals(static_cast<const PythonBundleValue *>(lhs)->object,
                          static_cast<const PythonBundleValue *>(rhs)->object);
+  }
+
+  // Python objects do not gain ordering merely because their declared
+  // fields are ordered: two of them are equal, or have no order.
+  static std::partial_ordering compare(const void *context, const void *lhs,
+                                       const void *rhs) noexcept {
+    return fallback_on_exception(std::partial_ordering::unordered, [&] {
+      return equals(context, lhs, rhs) ? std::partial_ordering::equivalent
+                                       : std::partial_ordering::unordered;
+    });
   }
 
   static std::string to_string(const void *, const void *memory) {
@@ -821,6 +829,10 @@ void register_python_bundle_binding(const ValueTypeMetaData *schema) {
     throw std::logic_error("failed to create Python-owned Bundle binding");
   }
   ValuePlanFactory::instance().register_type(binding);
+}
+
+bool is_python_bundle_storage(ValueTypeRef type) noexcept {
+  return type && type.plan() == &MemoryUtils::plan_for<PythonBundleValue>();
 }
 
 bool is_python_bundle_schema(const ValueTypeMetaData *schema) noexcept {

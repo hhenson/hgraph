@@ -213,7 +213,7 @@ struct PooledUnionEntry {
     const auto type = value_impl::shared_value_type(*allocation);
     const auto target = alternative_for_schema(type.schema());
     if (!target) {
-      throw std::invalid_argument(
+      throw UnrepresentableValue(
           "pooled closed Bundle source is outside this graph snapshot");
     }
     return make_copy(target, type, payload(allocation));
@@ -301,7 +301,7 @@ struct PooledUnionEntry {
     const auto [actual_type, actual_memory] = self.copy_source(source, src);
     const auto target = self.alternative_for_schema(actual_type.schema());
     if (!target || actual_memory == nullptr) {
-      throw std::invalid_argument(
+      throw UnrepresentableValue(
           "pooled closed Bundle source is outside this graph snapshot");
     }
     replace_allocation(dst, make_copy(target, actual_type, actual_memory));
@@ -317,7 +317,7 @@ struct PooledUnionEntry {
     const auto [actual_type, actual_memory] = self.move_source(source, src);
     const auto target = self.alternative_for_schema(actual_type.schema());
     if (!target || actual_memory == nullptr) {
-      throw std::invalid_argument(
+      throw UnrepresentableValue(
           "pooled closed Bundle source is outside this graph snapshot");
     }
     replace_allocation(dst, make_move(target, actual_type, actual_memory));

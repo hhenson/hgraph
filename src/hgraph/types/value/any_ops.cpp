@@ -24,7 +24,7 @@ namespace hgraph
             return value.has_value() ? value.hash() : std::size_t{0};
         }
 
-        bool any_equals(const void *, const void *lhs, const void *rhs) noexcept
+        bool any_equals(const void *, const void *lhs, const void *rhs)
         {
             const Value &a = *static_cast<const Value *>(lhs);
             const Value &b = *static_cast<const Value *>(rhs);

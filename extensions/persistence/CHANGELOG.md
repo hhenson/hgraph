@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Component recovery with hgraph 0.9.45
+
+Equal scalar arguments now share a node across class registrations. A 0.9.43
+or 0.9.44 checkpoint can contain an extra node if hgraph first saw a class
+between two otherwise identical calls. Recovery refuses these images before
+loading state. The affected arguments are
+
+- typed sets or dictionaries keyed by a class with subclasses, or by a holder
+  or tuple containing one,
+- objects with a set or dictionary field keyed by such a class,
+- nested objects such as `Env(Holder(Rate(3)))` when both inner classes have
+  subclasses,
+- dictionaries or sets directly holding objects with polymorphic container
+  fields, such as `tuple[Rate, ...]` or `dict[str, Rate]`, and
+- plain dataclasses with polymorphic fields whose instances differ only in
+  fields ignored by `compare=False` or a custom `__eq__`.
+
+The error identifies the two components and the scalar class and field where
+available. Start without the previous checkpoint to continue from empty state.
+
+### Other changes
+
 - `replay_const` returns the right value for a recording that its store returns
   in more than one Arrow chunk. It could return a value recorded after the
   requested time. A null value time in any row is now an error, and so is a null

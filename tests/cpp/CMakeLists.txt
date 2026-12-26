@@ -409,6 +409,7 @@ hgraph_add_test_objects(hgraph_value_test_objects
     test_value.cpp
     test_writable_elements.cpp
     test_value_builder.cpp
+    test_value_layouts.cpp
     test_value_visitor.cpp
     test_value_types.cpp
 )
