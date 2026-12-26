@@ -253,7 +253,7 @@ fingerprinted.
   Released hgraph removes each old target just before it writes the new one,
   source by source, so it can remove an entry that an earlier source has just
   written: ``{a: 1, b: 2}`` with keys going from ``{a: x, b: y}`` to
-  ``{a: y, b: x}`` leaves ``{x: 2}``. This runtime removes every old target
+  ``{a: y, b: x}`` leaves ``{x: 2}``. This runtime settles every old target
   first and publishes ``{x: 2, y: 1}`` (issue #2345). Losing a live entry is a
   defect of the released version. The generator keeps ``rekey`` targets
   constant and ``flip`` values disjoint, so no campaign reaches it. Pinned by

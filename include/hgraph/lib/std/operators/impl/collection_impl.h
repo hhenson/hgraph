@@ -1322,6 +1322,63 @@ namespace hgraph::stdlib
             }
         }
 
+        /** The targets that sources of ``rekey`` give up in this cycle. A key
+            one source leaves may be the key another source takes: such a
+            target stays and takes the state of its new source, because a
+            target removed and added again starts empty and would publish
+            unchanged inner children again (hgraph#2448). So they are
+            collected first, ``keep`` takes out those that have a new source,
+            and ``erase_rest`` removes the others. */
+        class ReleasedTargets
+        {
+          public:
+            void release(const ValueView &target) { targets_.emplace(target); }
+
+            /** True when ``target`` was given up and is kept now. */
+            bool keep(const ValueView &target) { return !targets_.empty() && targets_.erase(Value{target}) != 0; }
+
+            void erase_rest(TSDDataMutationView &mutation) const
+            {
+                for (const Value &target : targets_) { (void)mutation.erase(target.view()); }
+            }
+
+          private:
+            ankerl::unordered_dense::set<Value, ValueHash, ValueEqual> targets_;
+        };
+
+        /** Write what a changed mapping moved, for both forms of ``rekey``.
+            ``each_target(source_key, visit)`` visits the targets that the
+            recorded mapping, already renewed, gives a source. A source that
+            ticks may join ``ts`` under a mapping recorded before, and so take a
+            released target without a change of its mapping: it is reconciled in
+            full here, before the caller forwards its tick. */
+        template <typename EachTarget>
+        inline void move_rekeyed_targets(ReleasedTargets &released, TSDDataMutationView &mutation,
+                                         const TSDOutputView &out, const TSDInputView &ts,
+                                         const TSDInputView &new_keys, EachTarget each_target)
+        {
+            for (const auto [source_key, mapping] : new_keys.modified_items())
+            {
+                if (!mapping.valid() || !ts.at(source_key).valid()) { continue; }
+                each_target(source_key, [&](const ValueView &target) { (void)released.keep(target); });
+            }
+            for (const auto [source_key, source] : ts.modified_items())
+            {
+                if (!source.valid()) { continue; }
+                each_target(source_key, [&](const ValueView &target) {
+                    if (released.keep(target)) { adopt_tsd_child(mutation, out, target, source); }
+                });
+            }
+            released.erase_rest(mutation);
+            for (const auto [source_key, mapping] : new_keys.modified_items())
+            {
+                if (!mapping.valid()) { continue; }
+                const TSInputView source = ts.at(source_key);
+                each_target(source_key,
+                            [&](const ValueView &target) { adopt_tsd_child(mutation, out, target, source); });
+            }
+        }
+
         /** Rebuild the output of ``rekey`` from what ``ts`` and the recorded
             mapping hold now: a target that no source has is erased, and each
             other one takes the current state of its source, of several the one
@@ -1390,8 +1447,7 @@ namespace hgraph::stdlib
                 {
                     renew_mapping(prev, prev_mutation, new_keys);
                     rebuild_rekeyed(out_mutation, out_dict, ts, [&](const ValueView &source_key, auto &&visit) {
-                        TSOutputView mapped_key = prev.at(source_key);
-                        if (mapped_key.valid()) { visit(mapped_key.value()); }
+                        each_target(prev, source_key, visit);
                     });
                 }
                 else { follow_changes(ts, new_keys, prev, prev_mutation, out_dict, out_mutation); }
@@ -1408,48 +1464,52 @@ namespace hgraph::stdlib
             }
 
           private:
+            /** Visit the target that the recorded mapping gives ``source_key``. */
+            template <typename Visit>
+            static void each_target(const TSDOutputView &prev, const ValueView &source_key, Visit &&visit)
+            {
+                TSOutputView mapped_key = prev.at(source_key);
+                if (mapped_key.valid()) { visit(mapped_key.value()); }
+            }
+
             /** Apply what this cycle removed from ``ts`` and changed in the mapping. */
             static void follow_changes(const TSDInputView &ts, const TSDInputView &new_keys, const TSDOutputView &prev,
                                        TSDDataMutationView &prev_mutation, const TSDOutputView &out_dict,
                                        TSDDataMutationView &out_mutation)
             {
+                const auto each_mapped = [&](const ValueView &source_key, auto &&visit) {
+                    each_target(prev, source_key, visit);
+                };
+                ReleasedTargets released;
+
                 for (const ValueView &source_key : ts.removed_keys())
                 {
-                    TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid()) { (void)out_mutation.erase(mapped_key.value()); }
+                    each_mapped(source_key, [&](const ValueView &target) { released.release(target); });
                 }
 
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
-                    TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid() && rekey_source_owns_target(ts, source_key))
+                    if (rekey_source_owns_target(ts, source_key))
                     {
-                        (void)out_mutation.erase(mapped_key.value());
+                        each_mapped(source_key, [&](const ValueView &target) { released.release(target); });
                     }
                     (void)prev_mutation.erase(source_key);
                 }
 
-                // Every old target goes before any new one is written: a key
-                // one source leaves may be the key another source takes.
                 for (const auto [source_key, new_key] : new_keys.modified_items())
                 {
-                    TSOutputView mapped_key = prev.at(source_key);
-                    if (mapped_key.valid() &&
-                        (!new_key.valid() || !mapped_key.value().equals(new_key.value())) &&
-                        rekey_source_owns_target(ts, source_key))
-                    {
-                        (void)out_mutation.erase(mapped_key.value());
-                    }
-                    if (!new_key.valid()) { (void)prev_mutation.erase(source_key); }
+                    each_mapped(source_key, [&](const ValueView &target) {
+                        if ((!new_key.valid() || !target.equals(new_key.value())) &&
+                            rekey_source_owns_target(ts, source_key))
+                        {
+                            released.release(target);
+                        }
+                    });
+                    if (new_key.valid()) { prev_mutation.set(source_key, new_key.value()); }
+                    else { (void)prev_mutation.erase(source_key); }
                 }
 
-                for (const auto [source_key, new_key] : new_keys.modified_items())
-                {
-                    if (!new_key.valid()) { continue; }
-
-                    prev_mutation.set(source_key, new_key.value());
-                    adopt_tsd_child(out_mutation, out_dict, new_key.value(), ts.at(source_key));
-                }
+                move_rekeyed_targets(released, out_mutation, out_dict, ts, new_keys, each_mapped);
             }
         };
 
@@ -2027,54 +2087,46 @@ namespace hgraph::stdlib
                 const auto each_mapped = [&](const ValueView &source_key, auto &&visit) {
                     each_target(prev, source_key, visit);
                 };
-                const auto drop_target = [&](const ValueView &source_key, const ValueView &target) {
-                    if (rekey_source_owns_target(ts, source_key)) { (void)out_mutation.erase(target); }
-                };
+                ReleasedTargets released;
 
                 for (const ValueView &source_key : ts.removed_keys())
                 {
-                    each_mapped(source_key, [&](const ValueView &target) { (void)out_mutation.erase(target); });
+                    each_mapped(source_key, [&](const ValueView &target) { released.release(target); });
                 }
 
                 for (const ValueView &source_key : new_keys.removed_keys())
                 {
-                    each_mapped(source_key, [&](const ValueView &target) { drop_target(source_key, target); });
+                    if (rekey_source_owns_target(ts, source_key))
+                    {
+                        each_mapped(source_key, [&](const ValueView &target) { released.release(target); });
+                    }
                     (void)prev_mutation.erase(source_key);
                 }
 
-                // Every key a mapping drops goes before any new one is written,
-                // as in rekey_tsd_scalar.
                 for (const auto [source_key, mapping] : new_keys.modified_items())
                 {
                     if (!mapping.valid())
                     {
-                        each_mapped(source_key, [&](const ValueView &target) { drop_target(source_key, target); });
+                        if (rekey_source_owns_target(ts, source_key))
+                        {
+                            each_mapped(source_key, [&](const ValueView &target) { released.release(target); });
+                        }
                         (void)prev_mutation.erase(source_key);
                         continue;
                     }
 
                     const auto new_set  = mapping.value();
                     auto       new_view = new_set.as_set();
-
-                    each_mapped(source_key, [&](const ValueView &old_key) {
-                        if (!new_view.contains(old_key)) { drop_target(source_key, old_key); }
-                    });
-                }
-
-                for (const auto [source_key, mapping] : new_keys.modified_items())
-                {
-                    if (!mapping.valid()) { continue; }
-
-                    const auto new_set  = mapping.value();
-                    auto       new_view = new_set.as_set();
-
-                    prev_mutation.set(source_key, new_set);
-                    TSInputView source = ts.at(source_key);
-                    for (const ValueView &new_key : new_view.values())
+                    if (rekey_source_owns_target(ts, source_key))
                     {
-                        adopt_tsd_child(out_mutation, out_dict, new_key, source);
+                        each_mapped(source_key, [&](const ValueView &target) {
+                            if (!new_view.contains(target)) { released.release(target); }
+                        });
                     }
+                    prev_mutation.set(source_key, new_set);
                 }
+
+                move_rekeyed_targets(released, out_mutation, out_dict, ts, new_keys, each_mapped);
             }
         };
 

@@ -413,7 +413,10 @@ TSData implementation families
     holds a value is withdrawn at the current time (hgraph#2448). The output
     then holds what the same writes give over two cycles, and a part the new
     write leaves out reads as invalid and as having lost its value in this
-    cycle. The key set nets to no change. Conversely, removing a key that
+    cycle. The key set nets to no change. An operator must therefore not remove
+    a member that it means to keep: ``rekey`` first collects the targets its
+    sources give up and erases only those that no source takes in the same
+    cycle. Conversely, removing a key that
     was freshly inserted in the same evaluation reclaims its slot immediately
     instead of retaining it for the cycle, and when all per-cycle changes cancel
     to an empty net delta on an already-valid dictionary (or its key set), the

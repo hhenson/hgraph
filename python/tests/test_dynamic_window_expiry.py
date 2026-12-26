@@ -69,24 +69,28 @@ def test_removing_a_slot_cancels_its_wake_and_reusing_it_starts_a_new_history(re
     assert hg.MIN_ST + 3 * hg.MIN_TD not in root_times
 
 
-@pytest.mark.parametrize("revive", ["revive key", "revive lane"])
-def test_same_cycle_slot_revival_keeps_the_original_window_deadline(revive):
-    departures = []
+@pytest.mark.parametrize("revive, size", [("revive key", -1), ("revive lane", 0)])
+def test_same_cycle_slot_revival_starts_empty_and_cancels_the_old_deadline(revive, size):
+    # The key or position returns as a new member (hgraph#2448): the sample of
+    # t0 is gone at once, and nothing wakes at its deadline.
+    root_times = []
+
+    class ObserveRoot(hg.EvaluationLifeCycleObserver):
+        def on_before_graph_evaluation(self, graph):
+            if graph.graph_id == ():
+                root_times.append(graph.evaluation_clock.evaluation_time)
 
     @hg.compute_node
     def read(groups: Groups) -> hg.TS[int]:
-        window = groups["desk"][0]
-        if window.modified:
-            departures.extend(window.window_delta["removed"])
-        return len(window)
+        lanes = groups["desk"]
+        return len(lanes[0]) if len(lanes) else -1
 
     @hg.graph
     def app(command: hg.TS[str]) -> hg.TS[int]:
         return read(write_group(command))
 
-    trace = hg.eval_node(app, ["4", revive])
-    assert trace == [1, 1, None, 0]
-    assert departures == [{"value": 4, "time": hg.MIN_ST}]
+    assert hg.eval_node(app, ["4", revive], __observers__=[ObserveRoot()]) == [1, size]
+    assert hg.MIN_ST + 3 * hg.MIN_TD not in root_times
 
 
 def test_nested_window_arrival_at_its_deadline_publishes_one_ordered_edit():
