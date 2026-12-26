@@ -858,6 +858,8 @@ namespace hgraph::detail
             if (!project_target_path(current, current_schema, node->parent, missing_position, missing_nested_position,
                                      watcher))
             {
+                // This step no longer reaches the link it used to cross.
+                if (watcher != nullptr) { node->parent->link_watch.reset(); }
                 return false;
             }
             // The root link's own moves resubscribe the trie. A link below it
@@ -1048,6 +1050,10 @@ namespace hgraph::detail
             node.key_watch = std::move(watch);
         }
 
+        bool resubscribe_children(TSInputTargetLinkStorage &link, const TSValueTypeMetaData &schema,
+                                  TSInputTargetActiveNode &node, bool retry_missing = false,
+                                  bool *missing_nested_position = nullptr);
+
         bool resubscribe_tree(TSInputTargetLinkStorage &link,
                               const TSValueTypeMetaData &schema,
                               TSInputTargetActiveNode &node, bool retry_missing = false,
@@ -1072,6 +1078,18 @@ namespace hgraph::detail
                 }
             }
 
+            if (resubscribe_children(link, schema, node, retry_missing, missing_nested_position)) { appeared = true; }
+            if (node.entry_key.has_value())
+            {
+                sync_key_watch(link, state, schema, node, node.has_any_active());
+            }
+            return appeared;
+        }
+
+        bool resubscribe_children(TSInputTargetLinkStorage &link, const TSValueTypeMetaData &schema,
+                                  TSInputTargetActiveNode &node, bool retry_missing, bool *missing_nested_position)
+        {
+            bool appeared = false;
             std::size_t awaiting_children = 0;
             node.children.for_each([&](std::size_t, TSInputTargetActiveNode &child) {
                 if (retry_missing && !child.awaiting_position) { return; }
@@ -1080,10 +1098,6 @@ namespace hgraph::detail
             });
             node.awaiting_child_count = awaiting_children;
             node.awaiting_position = node.awaiting_leaf || awaiting_children != 0;
-            if (node.entry_key.has_value())
-            {
-                sync_key_watch(link, state, schema, node, node.has_any_active());
-            }
             return appeared;
         }
     }  // namespace
@@ -1310,10 +1324,7 @@ namespace hgraph::detail
 
     bool TSInputTargetActiveNode::has_any_active() const noexcept
     {
-        if (locally_active) { return true; }
-        return children.any_of([](std::size_t, const TSInputTargetActiveNode &child) {
-            return child.has_any_active();
-        });
+        return locally_active || active_descendants != 0;
     }
 
     DynamicStorageMetrics TSInputTargetActiveNode::dynamic_storage_metrics() const noexcept
@@ -1628,9 +1639,12 @@ namespace hgraph::detail
             return step.children.any_of(
                 [&](std::size_t, const TSInputTargetActiveNode &child) { return self(self, child); });
         };
-        const bool was_shown = shows_value(shows_value, node);
+        // A local observation is already subscribed to the link itself.
+        // Its watch only serves paths that cross the link.
+        const bool was_shown = node.children.any_of(
+            [&](std::size_t, const TSInputTargetActiveNode &child) { return shows_value(shows_value, child); });
         const bool was_awaiting = node.awaiting_position;
-        const bool appeared = resubscribe_tree(*owner, *target.schema(), node);
+        const bool appeared = resubscribe_children(*owner, *target.schema(), node);
         if (node.awaiting_position != was_awaiting) { propagate_awaiting(node); }
         if (node.awaiting_position && active_root() != nullptr)
         {
@@ -2820,7 +2834,11 @@ namespace hgraph::detail
         }
 
         if (active_node.locally_active) { unsubscribe_node(active_node, state.scheduling_notifier); }
-        active_node.locally_active = true;
+        else
+        {
+            for (auto *step = active_node.parent; step != nullptr; step = step->parent) { ++step->active_descendants; }
+            active_node.locally_active = true;
+        }
         active_node.observation_kind = observation_kind;
         active_node.observed = observed_handle;
         active_node.refresh_resolved();
@@ -2883,9 +2901,13 @@ namespace hgraph::detail
         unsubscribe_node(*node, state_.scheduling_notifier);
         node->locally_active = false;
         set_node_awaiting_leaf(*node, false);
-        // An ancestor's watch is left until its next pass or relabel: finding
-        // out here whether it still has activity would scan its children.
-        if (node->key_watch != nullptr && !node->has_any_active()) { node->key_watch.reset(); }
+        if (!node->has_any_active()) { node->key_watch.reset(); }
+        for (auto *step = node->parent; step != nullptr; step = step->parent)
+        {
+            if (--step->active_descendants != 0) { continue; }
+            step->link_watch.reset();
+            if (!step->locally_active) { step->key_watch.reset(); }
+        }
         state_.refresh_tracking_subscription();
     }
 

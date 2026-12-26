@@ -169,6 +169,9 @@ namespace hgraph::detail
         std::size_t extra_children{0};
         /** Held while this keyed node, or a descendant, is active. */
         std::unique_ptr<TSInputTargetKeyWatch> key_watch{};
+        /** Number of active paths strictly below this node, so passivation
+            can retire the last crossing watch without scanning siblings. */
+        std::size_t active_descendants{0};
         /** Set while an active path crosses the forwarding link this node reads. */
         std::unique_ptr<TSInputTargetLinkWatch> link_watch{};
         /** Registered in place of ``scheduling_notifier`` by a node that found

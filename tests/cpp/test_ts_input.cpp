@@ -6667,6 +6667,40 @@ TEST_CASE("a move of nested interior links reaches a path below both", "[ts][inp
         CHECK(f.wakes() == Steps{3});
         CHECK(price.borrowed_ref(at(3)).value().checked_as<int>() == 4);
     }
+    const auto old_book_watched = [&] {
+        auto *link = detail::mutable_target_link_storage(field(part_a, "book", 0).data_view());
+        REQUIRE(link != nullptr);
+        return !link->structural_ops().followers_list(*link).empty();
+    };
+    SECTION("an active book with a passive key stops following the detached part")
+    {
+        book.make_active();
+        held.make_active();
+        REQUIRE(old_book_watched());
+        held.make_passive();
+        CHECK_FALSE(old_book_watched());
+        field(assembled, "inner", 1).bind_forwarding_target_sampled(part_b.view(at(1)));
+        CHECK(f.wakes() == Steps{1});
+        field(part_a, "book", 2).bind_forwarding_target_sampled(book_b.view(at(2)));
+        CHECK(f.wakes().empty());
+        f.put(book_b, 3, f.seven, 73);
+        CHECK(f.wakes() == Steps{3});
+    }
+    SECTION("clearing the outer link detaches the old book until the path is reachable again")
+    {
+        held.make_active();
+        REQUIRE(old_book_watched());
+        field(assembled, "inner", 1).clear_forwarding_target_sampled();
+        CHECK_FALSE(old_book_watched());
+        CHECK(f.wakes() == Steps{1});
+        field(part_a, "book", 2).bind_forwarding_target_sampled(book_b.view(at(2)));
+        CHECK(f.wakes().empty());
+        field(assembled, "inner", 3).bind_forwarding_target_sampled(part_b.view(at(3)));
+        CHECK(f.wakes() == Steps{3});
+        field(part_b, "book", 4).bind_forwarding_target_sampled(book_a.view(at(4)));
+        CHECK(f.wakes() == Steps{4});
+        CHECK(held.borrowed_ref(at(4)).value().checked_as<int>() == 70);
+    }
     SECTION("a key below two links")
     {
         held.make_active();
