@@ -370,6 +370,9 @@ structural_ref_node_builder(const TSValueTypeMetaData *target_schema,
   // source goes INVALID too, so consumers observe the emptied
   // reference (race re-races on winner invalidation).
   schema.valid_inputs.emplace();
+  // Wiring fixes what the reference names, so it is published at the start,
+  // like the reference to one output, and not when a part first ticks.
+  schema.schedule_on_start = true;
 
   NodeCallbacks callbacks;
   callbacks.start = &start_structural_ref_node;
