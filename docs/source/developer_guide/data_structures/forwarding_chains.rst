@@ -113,7 +113,11 @@ a tick of the other key stays silent.
 A key unequal to itself (a NaN, or a composite holding one) is never found by
 key, in the index or on a producer. Its path has no key identity: it keeps its
 slot, as a positional child does, in a node apart from the keyed ones, and a
-retarget reads whatever that slot holds on the new producer.
+retarget reads whatever that slot holds on the new producer. When the slot
+holds an ordinary key, the positional path reads that key's sampled delta.
+A fresh ``at_slot(slot)`` then follows the ordinary key. To release the
+positional subscription independently, call
+``TSDInputView::make_passive_at_slot(slot)``.
 
 A slot path and a key path can therefore reach one element after a retarget,
 and so can the paths below them. The paths of a link share one scheduling
