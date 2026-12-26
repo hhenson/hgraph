@@ -145,7 +145,9 @@ A ``NodeTypeMetaData`` carries:
     Static C++ authoring also enables this for nodes with an active input whose
     schema contains ``REF``: the initial reference binding exists before graph
     start and therefore needs one explicit sample. This is not an input
-    modification and is independent of input activation.
+    modification and is independent of input activation. The ``structural_ref``
+    node, which assembles a ``REF`` from separate ports, sets it as well: its
+    parts keep their value schemas, so nothing else evaluates it at the start.
 
 ``captures_errors``
     Declarative error policy flag for node families that support captured

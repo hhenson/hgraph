@@ -46,20 +46,75 @@ constexpr std::string_view mesh_key_set_storage_field_name{"mesh_key_set"};
 using ValueSet =
     ankerl::unordered_dense::set<Value, ValueHash, ValueEqual>;
 
-/** A requester's link to one dependency. */
+/**
+ * The ``mesh_subscribe`` nodes of one instance that read the same dependency.
+ * Nearly always there is one, so only the others cost an allocation. Adding or
+ * removing one does not depend on how many there are.
+ */
+class MeshLinkReaders {
+public:
+  [[nodiscard]] bool empty() const noexcept { return first_.is_unbound(); }
+
+  void insert(NodePtr reader) {
+    if (empty()) {
+      first_ = reader;
+    } else if (!Same{}(first_, reader)) {
+      if (others_ == nullptr) { others_ = std::make_unique<Others>(); }
+      others_->insert(reader);
+    }
+  }
+
+  void erase(NodePtr reader) {
+    if (empty()) { return; }
+    if (!Same{}(first_, reader)) {
+      if (others_ != nullptr) { others_->erase(reader); }
+    } else if (others_ == nullptr || others_->empty()) {
+      first_ = {};
+    } else {
+      first_ = others_->values().back();
+      others_->erase(first_);
+    }
+  }
+
+  template <typename Visit> void for_each(const Visit &visit) const {
+    if (empty()) { return; }
+    visit(NodeView{first_});
+    if (others_ == nullptr) { return; }
+    for (const NodePtr &reader : *others_) { visit(NodeView{reader}); }
+  }
+
+private:
+  struct Hash {
+    using is_avalanching = void;
+    [[nodiscard]] std::uint64_t operator()(const NodePtr &node) const noexcept {
+      return ankerl::unordered_dense::hash<const void *>{}(node.data());
+    }
+  };
+  struct Same {
+    [[nodiscard]] bool operator()(const NodePtr &lhs, const NodePtr &rhs) const noexcept {
+      return lhs.data() == rhs.data();
+    }
+  };
+  using Others = ankerl::unordered_dense::set<NodePtr, Hash, Same>;
+
+  NodePtr first_{};
+  std::unique_ptr<Others> others_{};
+};
+
+/** A requester's link to one dependency, shared by all its nodes that read it. */
 struct MeshLink {
   enum class State : std::uint8_t {
     Waiting,  // asked for, and not answered yet
     Ranked,   // answered: the requester ranks above the dependency
     SetAside, // left from an earlier cycle and in the way of a newer link: its
-              // reader is to ask again, and nothing waits for it until then
+              // readers are to ask again, and nothing waits for it until then
     Refused,  // it closed a dependency cycle, which was raised
   };
 
-  NodePtr reader{}; // the mesh_subscribe node that asked for it
+  MeshLinkReaders readers{}; // the link lasts until the last of them leaves
   State state{State::Waiting};
 
-  /** Its reader is still to bind it, or to ask for it again. */
+  /** A reader is still to bind it, or to ask for it again. */
   [[nodiscard]] bool unanswered() const noexcept {
     return state == State::Waiting || state == State::SetAside;
   }
@@ -241,7 +296,7 @@ struct MeshNodeStorage final : SlotObserver {
   // requester -> its link to each key it depends on: the mirror of ``dependents``, so that
   // removing an instance visits its own edges rather than every dependency in
   // the mesh. The two maps change together, and only through add_edge,
-  // remove_edge and remove_requester_edges.
+  // remove_reader and remove_requester_edges.
   ankerl::unordered_dense::map<Value, MeshDependencies, ValueHash, ValueEqual>
       dependencies{};
   // Work list of ``reopen``, kept for its capacity.
@@ -291,17 +346,28 @@ struct MeshNodeStorage final : SlotObserver {
     return dependencies.at(requester).links.at(depends_on);
   }
 
-  /** True when ``depends_on`` lost its last dependent and left the map. */
-  bool remove_edge(const ValueView &depends_on, const ValueView &requester) {
-    auto it = dependents.find(depends_on);
+  /**
+   * ``reader``, a node of ``requester``, no longer reads ``depends_on``. The
+   * edge goes with its last reader. True when ``depends_on`` lost its last
+   * dependent with that and left the map.
+   */
+  bool remove_reader(const ValueView &depends_on, const ValueView &requester,
+                     NodePtr reader) {
+    auto forward = dependencies.find(requester);
+    if (forward == dependencies.end()) { return false; }
+    const Value dependency = value_impl::graph_local_value(depends_on);
+    const auto recorded = forward->second.links.find(dependency);
+    if (recorded == forward->second.links.end()) { return false; }
+    MeshLinkReaders &readers = recorded->second.readers;
+    readers.erase(reader);
+    if (!readers.empty()) { return false; }
+
+    forward->second.erase(
+        dependency, [this](const Value &key) { return find_slot(key.view()); });
+    if (forward->second.links.empty()) { dependencies.erase(forward); }
+    auto it = dependents.find(dependency);
     if (it == dependents.end()) { return false; }
     it->second.erase(value_impl::graph_local_value(requester));
-    if (auto forward = dependencies.find(requester); forward != dependencies.end()) {
-      forward->second.erase(
-          value_impl::graph_local_value(depends_on),
-          [this](const Value &key) { return find_slot(key.view()); });
-      if (forward->second.links.empty()) { dependencies.erase(forward); }
-    }
     if (!it->second.empty()) { return false; }
     dependents.erase(it);
     return true;
@@ -1020,10 +1086,20 @@ void unpark(MeshNodeStorage &storage, MeshEntry &entry) {
   --storage.parked_count;
 }
 
+/** Set ``link`` aside and have all its readers ask again in this cycle. Any of
+    them may be about to leave, and the link counts only for those that stay. */
+void set_aside(MeshLink &link, DateTime evaluation_time) {
+  link.state = MeshLink::State::SetAside;
+  link.readers.for_each([&](const NodeView &reader) {
+    reader.graph().schedule_node(reader.node_index(), evaluation_time);
+  });
+}
+
 /** Drop the waits of an abandoned pass. They hold within one cycle only: what
     an instance waited for then may have nothing to do now. A reader that was
     still unanswered lost the wake that would have completed its link, and its
-    instance would stay without one, so it asks again now. */
+    instance would stay without one, so it asks again now. Another reader of the
+    same link may have had its answer. */
 void expire_waits(MeshNodeStorage &storage, DateTime evaluation_time) {
   for (std::size_t slot = 0; slot < storage.entries.slot_capacity(); ++slot) {
     if (MeshEntry *entry = storage.entries.entry_at(slot); entry != nullptr) {
@@ -1037,10 +1113,14 @@ void expire_waits(MeshNodeStorage &storage, DateTime evaluation_time) {
   storage.fresh_key_sets.clear();
   for (auto &[requester, dependencies] : storage.dependencies) {
     for (auto &[dependency, link] : dependencies.links) {
-      if (!link.unanswered() || link.reader.is_unbound()) { continue; }
-      link.state = MeshLink::State::SetAside;
-      const NodeView reader{link.reader};
-      reader.graph().schedule_node(reader.node_index(), evaluation_time);
+      if (link.unanswered()) {
+        set_aside(link, evaluation_time);
+      } else if (link.state == MeshLink::State::Ranked) {
+        link.readers.for_each([&](const NodeView &reader) {
+          if (mesh_subscribe_storage_of(reader).owns_output_binding) { return; }
+          reader.graph().schedule_node(reader.node_index(), evaluation_time);
+        });
+      }
     }
   }
 }
@@ -1455,9 +1535,9 @@ void reconcile_requested_keys(const NodeView &view,
  * Break the cycle of waits that ``requester`` waiting for ``dependency`` closes.
  *
  * A link left from an earlier cycle may have to go in this one, if its
- * requester has not started. Each such link is set aside and its reader asks
- * again, so the requester runs without waiting: it drops the link, or asks for
- * it again and meets the cycle. With no such link the cycle is real and raises.
+ * requester has not started. Each such link is set aside and its readers ask
+ * again, so the requester runs without waiting: they all drop the link, or one
+ * asks for it again and meets the cycle. With no such link the cycle is real and raises.
  * A requester with nothing due is asked too: a captured failure may have
  * dropped the wake that would have moved its link. All of them are set aside
  * together, because trying one at a time would walk the cycle once for each
@@ -1480,14 +1560,12 @@ void break_wait_cycle(MeshNodeStorage &storage, std::size_t requester,
 
   bool broken = false;
   for_each_wait([&](std::size_t slot, MeshEntry &entry, MeshLink &link) {
-    if (link.state != MeshLink::State::Ranked || link.reader.is_unbound() ||
+    if (link.state != MeshLink::State::Ranked || link.readers.empty() ||
         entry.paused || slot + 1 == storage.evaluating_slot_plus_one) {
       return;
     }
     broken = true;
-    link.state = MeshLink::State::SetAside;
-    const NodeView reader{link.reader};
-    reader.graph().schedule_node(reader.node_index(), evaluation_time);
+    set_aside(link, evaluation_time);
     if (entry.awaiting_slot != KeySlotStore::npos) {
       unpark(storage, entry);
       storage.evaluation_candidates.set(slot);
@@ -1859,7 +1937,7 @@ void remove_subscribe_dependency(const NodeView &view,
   if (std::optional<MeshNodeView> mesh = resolve_mesh_node(view);
       mesh.has_value()) {
     mesh->remove_dependency(storage.requester.view(),
-                            storage.dependency.view());
+                            storage.dependency.view(), view);
   }
   forget_subscribe_dependency(storage);
 }
@@ -2484,7 +2562,7 @@ void restore_mesh_subscribe_checkpoint(const NodeView &view, const NodeCheckpoin
   if (edge == owner.dependents.end() || !edge->second.contains(requester->key)) {
     throw std::invalid_argument("component checkpoint: mesh subscription dependency differs");
   }
-  owner.link(requester->key, dependency->key).reader = view.pointer();
+  owner.link(requester->key, dependency->key).readers.insert(view.pointer());
   storage.requester = requester->key;
   storage.dependency = dependency->key;
   storage.has_dependency = true;
@@ -2657,7 +2735,7 @@ bool MeshNodeView::add_dependency(const ValueView &key,
     storage.dependencies.find(requester)->second.reopen(
         dependency, storage.find_slot(depends_on), t);
   }
-  link.reader = reader.pointer();
+  link.readers.insert(reader.pointer());
   link.state = MeshLink::State::Waiting;
 
   MeshEntry *key_entry = storage.find(key);
@@ -2701,11 +2779,12 @@ bool MeshNodeView::add_dependency(const ValueView &key,
 }
 
 void MeshNodeView::remove_dependency(const ValueView &key,
-                                     const ValueView &depends_on) const {
+                                     const ValueView &depends_on,
+                                     const NodeView &reader) const {
   auto &storage = *MemoryUtils::cast<MeshNodeStorage>(storage_);
-  // Queue before the edge goes: ``depends_on`` may be the map's own key.
+  // Copy it before the edge goes: ``depends_on`` may be the map's own key.
   const Value dependency = value_impl::graph_local_value(depends_on);
-  if (storage.remove_edge(dependency.view(), key)) {
+  if (storage.remove_reader(dependency.view(), key, reader.pointer())) {
     queue_graph_removal(storage, dependency.view());
   }
 }

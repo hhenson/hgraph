@@ -187,3 +187,25 @@ def test_keyed_interior_reference_adapter_refuses_publication(tmp_path):
         compare_restarts(tmp_path, keyed_interior_adapter, (hg.TS[int],), hg.TSD[str, hg.TS[int]],
                          ([1, 2],), (1,))
     assert not persistence.ComponentCheckpointStore(tmp_path).contains("cut-1")
+
+
+@pytest.mark.parametrize("cuts", CUTS)
+@pytest.mark.parametrize("bundle", [False, True])
+def test_a_reference_to_parts_that_have_not_ticked_survives_every_cut(tmp_path, cuts, bundle):
+    # The reference is published at the start (hgraph#2578), so an image taken
+    # before a part ticks holds it, and no later day publishes it again.
+    tp = hg.TSB[Pair] if bundle else hg.TSL[hg.TS[int], hg.Size[2]]
+
+    @hg.compute_node(valid=("sample",))
+    def describe(sample: hg.TS[int], parts: hg.REF[tp]) -> hg.TS[str]:
+        return f"{sample.modified} {parts.modified} {parts.valid} {parts.valid and parts.value.is_valid}"
+
+    @hg.component
+    def unticked_parts(sample: hg.TS[int], a: hg.TS[int], b: hg.TS[int]) -> hg.TS[str]:
+        return describe(sample, hg.combine[tp](first=a, second=b) if bundle else hg.combine[tp](a, b))
+
+    compare_restarts(
+        tmp_path, unticked_parts, (hg.TS[int],) * 3, hg.TS[str],
+        ([1, None, 2, 3, None, 4, 5, 6],
+         [None, None, None, None, 10, None, None, None],
+         [None, None, None, None, None, None, 20, None]), cuts)

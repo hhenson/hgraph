@@ -2005,3 +2005,245 @@ def test_str_and_format_write_a_derived_leaf_once_inside_a_container():
     with hg.GlobalContext(hg.GlobalState()):
         hg.set_pooled_compound_scalar_storage()
         check()
+
+
+@dataclass(frozen=True)
+class _ScalarArgument(CompoundScalar, namespace="tests.scalar_argument"):
+    period: timedelta = timedelta(seconds=1)
+    n: int = 4
+    name: str = "a name that does not fit in the string itself"
+
+
+@dataclass(frozen=True)
+class _ScalarArgumentChild(_ScalarArgument):
+    m: int = 0
+
+
+@dataclass(frozen=True)
+class _LeafScalarArgument(CompoundScalar, namespace="tests.scalar_argument"):
+    period: timedelta = timedelta(seconds=1)
+    n: int = 4
+
+
+@dataclass(frozen=True)
+class _ScalarHolder(CompoundScalar, namespace="tests.scalar_argument"):
+    """Has no subclass, but its fields hold a class that has one."""
+    item: _ScalarArgument = None
+    row: tuple[_ScalarArgument, ...] = ()
+    by_name: dict[str, _ScalarArgument] = field(default_factory=dict)
+    by_item: dict[_ScalarArgument, int] = field(default_factory=dict)
+    members: frozenset[_ScalarArgument] = frozenset()
+
+    def __hash__(self):
+        return hash((self.item, self.row, self.members))
+
+
+_BASE = _ScalarArgument(timedelta(seconds=3), 7)
+_CHILD = _ScalarArgumentChild(timedelta(seconds=5), 8, "child", 9)
+_LEAF = _LeafScalarArgument(timedelta(seconds=3), 7)
+_HOLDERS = {
+    f"{name}-of-{kind}": _ScalarHolder(**{name: hold(member)})
+    for kind, member in (("base", _BASE), ("child", _CHILD))
+    for name, hold in (
+        ("item", lambda member: member),
+        ("row", lambda member: (member,)),
+        ("by_name", lambda member: {"k": member}),
+        ("by_item", lambda member: {member: 1}),
+        ("members", lambda member: frozenset({member})),
+    )
+}
+
+
+@pytest.mark.parametrize("value, annotation", [
+    pytest.param({"a": _BASE}, object, id="dict-value"),
+    pytest.param({"a": _BASE}, dict[str, _ScalarArgument], id="typed-dict-value"),
+    pytest.param({_BASE: 1}, object, id="dict-key"),
+    pytest.param({_BASE: 1}, dict[_ScalarArgument, int], id="typed-dict-key"),
+    pytest.param({_BASE: _BASE}, object, id="dict-key-and-value"),
+    pytest.param(frozenset({_BASE}), object, id="set"),
+    pytest.param(frozenset({_BASE}), frozenset[_ScalarArgument], id="typed-set"),
+    pytest.param(frozenset({_BASE, _ScalarArgument(n=8)}), object, id="set-of-two"),
+    pytest.param((_BASE,), object, id="tuple"),
+    pytest.param([_BASE], object, id="list"),
+    pytest.param({"a": {"b": _BASE}}, object, id="nested-dict"),
+    pytest.param({"a": (_BASE,)}, object, id="tuple-in-dict"),
+    pytest.param({"a": _CHILD}, object, id="child"),
+    pytest.param({"a": _CHILD}, dict[str, _ScalarArgument], id="typed-child"),
+    pytest.param({"a": _BASE, "b": _CHILD}, object, id="mixed"),
+    pytest.param({"a": _BASE, "b": _CHILD}, dict[str, _ScalarArgument], id="typed-mixed"),
+    pytest.param({"a": _LEAF}, object, id="no-subclass-dict"),
+    pytest.param({_LEAF: 1}, object, id="no-subclass-key"),
+    pytest.param(frozenset({_LEAF}), object, id="no-subclass-set"),
+    pytest.param({_BASE}, object, id="mutable-set"),
+    *(pytest.param(hold(holder), object, id=f"{name}-in-{kind}")
+      for name, holder in _HOLDERS.items()
+      for kind, hold in (
+          ("dict-value", lambda holder: {"a": holder}),
+          ("dict-key", lambda holder: {holder: 1}),
+          ("set", lambda holder: {holder}),
+          ("frozenset", lambda holder: frozenset({holder})),
+          ("list", lambda holder: [holder]),
+          ("dict-value-in-list", lambda holder: [{"a": holder}]),
+          ("dict-key-in-list", lambda holder: [{holder: 1}]),
+          ("set-in-list", lambda holder: [{holder}]),
+          ("frozenset-in-list", lambda holder: [frozenset({holder})]),
+          ("list-in-list", lambda holder: [[holder]]),
+          ("dict-in-list-in-dict", lambda holder: {"outer": [{"a": holder}]}),
+      )),
+])
+def test_a_container_of_a_class_with_a_subclass_reaches_a_node_unchanged(value, annotation):
+    """hgraph#2653: a dict or a set gave the node the bytes of another layout."""
+    received = []
+
+    @compute_node
+    def receive(ts: TS[int], c: annotation) -> TS[int]:
+        received.append(c)
+        return ts.value
+
+    @graph
+    def application(ts: TS[int]) -> TS[int]:
+        return receive(ts, value)
+
+    assert eval_node(application, [1]) == [1]
+    # Two of these dataclasses are equal only if they have the same class.
+    assert received == [value]
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param({"a": _BASE}, id="dict-value"),
+    pytest.param({_BASE: 1}, id="dict-key"),
+    pytest.param({_BASE}, id="set"),
+    pytest.param({"a": _HOLDERS["row-of-child"]}, id="field"),
+    pytest.param([{"a": _BASE}], id="dict-in-list"),
+])
+def test_const_refuses_a_mutable_container_of_a_class_with_a_subclass(value):
+    """A node takes it as a scalar (hgraph#2653), a time-series does not."""
+    @graph
+    def application(ts: TS[int]) -> TS[str]:
+        return hg.str_(const(value))
+
+    with pytest.raises(Exception, match="polymorphic Bundle .* not supported in mutable"):
+        eval_node(application, [1])
+
+
+@dataclass(frozen=True)
+class _HolderOfHolder(CompoundScalar, namespace="tests.scalar_argument"):
+    holder: _ScalarHolder = None
+
+
+_CHILD_HOLDER = _HOLDERS["item-of-child"]
+_BASE_HOLDER = _HOLDERS["item-of-base"]
+
+
+def _received_by_a_node(value, annotation):
+    received = []
+
+    @compute_node
+    def receive(ts: TS[int], c: annotation) -> TS[int]:
+        received.append(c)
+        return ts.value
+
+    @graph
+    def application(ts: TS[int]) -> TS[int]:
+        return receive(ts, value)
+
+    assert eval_node(application, [1]) == [1]
+    return received
+
+
+@pytest.mark.parametrize("value, annotation", [
+    pytest.param(_CHILD_HOLDER, object, id="no-container"),
+    pytest.param((_CHILD_HOLDER,), object, id="tuple"),
+    pytest.param((_CHILD_HOLDER,), tuple[_ScalarHolder, ...], id="typed-tuple"),
+    pytest.param((_CHILD_HOLDER, 1), object, id="heterogeneous"),
+    pytest.param((_CHILD_HOLDER, None), object, id="none-beside"),
+    pytest.param((_BASE_HOLDER, _CHILD_HOLDER), object, id="base-and-child"),
+    pytest.param(((_CHILD_HOLDER,),), object, id="nested-tuple"),
+    pytest.param(((_CHILD_HOLDER, 1), 2), object, id="nested-heterogeneous"),
+    pytest.param((_HolderOfHolder(_HOLDERS["row-of-child"]),), object, id="deep"),
+    *(pytest.param((holder,), object, id=name) for name, holder in _HOLDERS.items()),
+    pytest.param((_BASE_HOLDER,), tuple[_ScalarHolder, ...], id="typed-base"),
+    pytest.param((_BASE_HOLDER, 1), object, id="heterogeneous-base"),
+    pytest.param((_ScalarHolder(),), object, id="unset"),
+    pytest.param({"a": (_CHILD_HOLDER,)}, object, id="in-dict-value"),
+    pytest.param({(_CHILD_HOLDER,): 1}, object, id="in-dict-key"),
+    pytest.param(frozenset({(_CHILD_HOLDER,)}), object, id="in-set"),
+    pytest.param({"a": (_CHILD_HOLDER, 1)}, object, id="heterogeneous-in-dict"),
+    pytest.param({"a": {"b": (_CHILD_HOLDER,)}}, object, id="in-nested-dict"),
+    pytest.param({"a": (_BASE_HOLDER,), "b": (_CHILD_HOLDER,)}, object, id="base-and-child-in-dict"),
+    pytest.param({"a": (_BASE_HOLDER,)}, object, id="base-in-dict"),
+    pytest.param([(_CHILD_HOLDER,)], object, id="in-list"),
+    pytest.param([(_CHILD_HOLDER, 1)], object, id="heterogeneous-in-list"),
+    pytest.param([(_BASE_HOLDER,), (_CHILD_HOLDER,)], object, id="base-and-child-in-list"),
+    pytest.param({"a": [(_CHILD_HOLDER,)]}, object, id="in-list-in-dict"),
+    pytest.param([(_BASE_HOLDER,)], object, id="base-in-list"),
+])
+def test_a_tuple_keeps_a_subclass_value_in_a_field(value, annotation):
+    """hgraph#2660: a tuple cut the value in the field down to the declared base."""
+    # Two of these dataclasses are equal only if they have the same class.
+    assert _received_by_a_node(value, annotation) == [value]
+
+
+@pytest.mark.parametrize("value", [
+    pytest.param(([_CHILD_HOLDER],), id="list"),
+    pytest.param(({"a": _CHILD_HOLDER},), id="dict"),
+    pytest.param((frozenset({_CHILD_HOLDER}),), id="set"),
+    pytest.param(([_BASE_HOLDER],), id="base-in-list"),
+])
+def test_a_tuple_that_holds_a_mutable_container_is_refused(value):
+    """Refused, not cut down (hgraph#2558)."""
+    with pytest.raises(RuntimeError, match="from_python is not available|polymorphic Bundle .* in mutable"):
+        _received_by_a_node(value, object)
+
+
+@dataclass(frozen=True)
+class _PooledItem(CompoundScalar, namespace="tests.scalar_argument"):
+    n: int = 0
+
+
+@dataclass(frozen=True)
+class _WidePooledItem(_PooledItem):
+    """More than 32 bytes larger than its base: only then is a value pooled."""
+    a: str = "a"
+    b: str = "b"
+    c: str = "c"
+
+
+@dataclass(frozen=True)
+class _PooledHolder(CompoundScalar, namespace="tests.scalar_argument"):
+    item: _PooledItem = None
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["inline", "pooled"])
+@pytest.mark.parametrize("target", [
+    pytest.param((), id="inferred"),
+    pytest.param((TS[tuple[_PooledHolder, ...]],), id="typed"),
+])
+def test_a_constant_tuple_keeps_a_subclass_value_in_a_field(target, pooled):
+    """The graph stores the constant, so its field is pooled where that is chosen."""
+    value = (_PooledHolder(_PooledItem(1)), _PooledHolder(_WidePooledItem(2, "x" * 40)))
+    received = []
+
+    @compute_node
+    def receive(ts: TS[tuple[_PooledHolder, ...]]) -> TS[tuple[_PooledHolder, ...]]:
+        received.append(ts.value)
+        return ts.value
+
+    @graph
+    def application() -> TS[tuple[_PooledHolder, ...]]:
+        return receive(hg.const(value, *target))
+
+    with hg.GlobalContext(hg.GlobalState()):
+        if pooled:
+            hg.set_pooled_compound_scalar_storage()
+        assert eval_node(application) == [value]
+        assert received == [value]
+
+
+def test_an_object_output_keeps_a_subclass_value_in_a_field_of_a_tuple():
+    """The value of a ``TS[object]`` is converted in the same way (hgraph#2660)."""
+    @compute_node
+    def give(ts: TS[int]) -> TS[object]:
+        return (_CHILD_HOLDER,) if ts.value == 1 else (_CHILD_HOLDER, ts.value)
+
+    assert eval_node(give, [1, 2]) == [(_CHILD_HOLDER,), (_CHILD_HOLDER, 2)]

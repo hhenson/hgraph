@@ -563,6 +563,12 @@ Two supporting rules from the same work:
   ``valid_inputs`` set (not nullopt = "all fields"): it must re-evaluate
   when its source goes INVALID so consumers observe the emptied
   reference.
+- The ``structural_ref`` node declares ``schedule_on_start``. Wiring fixes
+  which ports a ``TSL`` or ``TSB`` made of separate ports names, so its
+  reference exists from the start cycle, before any part has ticked, as the
+  reference to a single output does (hgraph#2578). The reference is valid;
+  the value it names stays invalid until a part ticks. A part that ticks
+  publishes the reference again only when it changes what the part names.
 - ``race`` carries a second, always-active ``values`` input binding the
   candidates DEREFERENCED (hgraph's hidden ``_values``): reference
   inputs alone do not tick when a target merely becomes valid or

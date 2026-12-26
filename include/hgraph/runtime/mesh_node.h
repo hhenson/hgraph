@@ -83,15 +83,20 @@ namespace hgraph
          * ``depends_on``. Creates ``depends_on`` on demand if absent. Returns
          * true when ``depends_on``'s output is already available to ``key`` this
          * cycle (it exists and is ranked below ``key``); false when the caller
-         * should wait one cycle (reschedule). ``reader`` is the node that asks;
-         * the mesh asks it again when a new dependency would close a cycle
-         * through this one.
+         * should wait one cycle (reschedule). ``reader`` is the
+         * ``mesh_subscribe`` node that asks. The dependency lasts until each of
+         * its readers has left with ``remove_dependency``; the mesh asks them
+         * all again when a new dependency would close a cycle through this one.
          */
         [[nodiscard]] bool add_dependency(const ValueView &key, const ValueView &depends_on,
                                           const NodeView &reader) const;
 
-        /** Drop a dependency edge (key no longer reads depends_on). */
-        void remove_dependency(const ValueView &key, const ValueView &depends_on) const;
+        /**
+         * ``reader``, a node of the instance for ``key``, no longer reads
+         * ``depends_on``. The dependency goes with the last of its readers.
+         */
+        void remove_dependency(const ValueView &key, const ValueView &depends_on,
+                               const NodeView &reader) const;
 
         [[nodiscard]] const void *internal_context() const noexcept { return context_; }
         [[nodiscard]] void       *internal_storage() const noexcept { return storage_; }
