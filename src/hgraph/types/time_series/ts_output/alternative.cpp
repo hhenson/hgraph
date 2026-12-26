@@ -466,7 +466,7 @@ namespace hgraph::detail
             {
                 throw std::logic_error("TSOutput from-REF target unbinding requires TargetLink storage");
             }
-            if (teardown) { link->unbind_noexcept(); }
+            if (teardown) { link->retire(modified_time); }
             else if (link->tracks_producer() && modified_time != MIN_DT &&
                      !link->tracking.parent.has_ts_data_parent())
             {
@@ -1963,7 +1963,7 @@ namespace hgraph::detail
             // re-populate every refresh; an unchanged reference must not
             // record modified, or every rebind wakes downstream consumers.
             if (target.has_current_value() &&
-                target.value().checked_as<TimeSeriesReference>() == reference)
+                target.value().checked_as<TimeSeriesReference>().repeats(reference))
             {
                 return;
             }

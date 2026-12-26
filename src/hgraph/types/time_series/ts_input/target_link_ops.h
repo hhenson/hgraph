@@ -34,8 +34,30 @@ namespace hgraph::detail
                                   TSInputTargetLinkStorage &endpoint) noexcept
     {
         endpoint.structural_ops().followers_list(endpoint).for_each([&](SlotObserver *observer) {
-            static_cast<TSInputTargetLinkFollower *>(observer)->owner.follow_moved_endpoint(previous, endpoint);
+            static_cast<TSInputTargetEndpointFollower *>(observer)->endpoint_relocated(previous, endpoint);
         });
+    }
+
+    /** Carry one producer change to every follower of an endpoint (P3). */
+    inline void tell_followers(const SlotObserverList &followers, TSInputTargetLinkProducerMove &move)
+    {
+        followers.for_each([&](SlotObserver *observer) {
+            static_cast<TSInputTargetEndpointFollower *>(observer)->producer_changed(move);
+        });
+    }
+
+    /** Release every follower of an endpoint that ends (P7). */
+    inline void retire_followers(const SlotObserverList &followers) noexcept
+    {
+        followers.for_each([](SlotObserver *observer) {
+            static_cast<TSInputTargetEndpointFollower *>(observer)->endpoint_expired();
+        });
+    }
+
+    /** The link behind a follower-list entry; null for a path that crosses the endpoint. */
+    [[nodiscard]] inline TSInputTargetLinkStorage *follower_link(SlotObserver *observer) noexcept
+    {
+        return static_cast<TSInputTargetEndpointFollower *>(observer)->link();
     }
 
     struct TSInputTargetLinkIndexedAccess;

@@ -24,6 +24,7 @@ namespace hgraph
     {
         class TSOutputAlternativeStore;
         struct TSInputChildProjection;
+        struct WholeValueWrite;
         [[nodiscard]] TSInputChildProjection input_child_projection(const TSDataView &parent, std::size_t index);
         void attach_owned_ts_data_parents(TSDataView root);
         void attach_owned_ts_data_parent(TSDataView child, const TSDataView &parent, std::size_t child_id);
@@ -428,7 +429,8 @@ namespace hgraph
          */
         void record_reported_modification();
 
-        /** Copy a value-layer view into this TSData node using the binding's type-erased copy op. */
+        /** Copy a value-layer view into this TSData node using the binding's type-erased copy op.
+            A refused value throws before anything is written, at every depth; so does a move. */
         [[nodiscard]] bool copy_value_from(const ValueView &source);
 
         /** Move an owned value into this TSData node using the binding's type-erased move op. */
@@ -448,8 +450,12 @@ namespace hgraph
 
       private:
         friend class TSWDataMutationView;
+        friend struct detail::WholeValueWrite;
         friend void apply_slot_mutation_result(TSDataMutationView &mutation,
                                                const SlotTSDataMutationResult &result);
+
+        /** Write a source that this target is known to accept. */
+        [[nodiscard]] bool write_accepted(const ValueView &source, bool move);
 
         [[nodiscard]] void *mutable_data(const TSDataOps &table) const
         {

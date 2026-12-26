@@ -396,6 +396,17 @@ namespace hgraph
         visit_observers([modified_time](Notifiable *observer) { observer->notify(modified_time); });
     }
 
+    void TSDataObserverSet::notify_each(DateTime modified_time) const
+    {
+        FirstExceptionRecorder failure;
+        const auto tell = [&](Notifiable *observer) {
+            failure.capture([&] { observer->notify(modified_time); });
+        };
+        if (auto *entry = single()) { tell(entry); }
+        else { visit_observers(tell); }
+        failure.rethrow_if_any();
+    }
+
     void TSDataObserverSet::invalidate(const TSDataTracking *source) noexcept
     {
         detail::DeferredTSDNotificationScope::cancel_tracking(source);
@@ -562,8 +573,14 @@ namespace hgraph
             // The node's output endpoint lives throughout this evaluation.
             // Resolve its links again on publication since child slots can move.
             forwarded_output_ = &output;
+            // Every node a chain passes defers, not only the producer: a whole
+            // write stamps each link on its way (hgraph#2196).
             visit_forwarded_writers(output.data_view(), [&](const TSDataView &, const TSInputTargetLinkStorage &link) {
-                TSDataView current = link.producer_view();
+                const auto target_of = [](const TSInputTargetLinkStorage &writer) {
+                    const auto &target = writer.target_output();
+                    return target.bound() ? target.data_view() : TSDataView{};
+                };
+                TSDataView current = target_of(link);
                 for (std::size_t hops = 0; hops < 32 && current.valid(); ++hops)
                 {
                     if (const auto owner = current.root_endpoint_owner();
@@ -573,7 +590,7 @@ namespace hgraph
                     }
                     const auto *next = target_link_storage(current);
                     if (next == nullptr || !next->state_.writes_parent_output) { break; }
-                    current = next->producer_view();
+                    current = target_of(*next);
                 }
             });
         }
@@ -585,7 +602,7 @@ namespace hgraph
             // Rewind only links which followed this publication. Never send
             // a second notification or wake ordinary subscribers.
             producer.observers.visit_observers([&](Notifiable *observer) {
-                ts_input_seams::sync_cancelled_tsd_link(*observer, producer, modified_time);
+                ts_input_seams::sync_cancelled_link(*observer, producer, modified_time);
             });
         }
 
@@ -1135,6 +1152,13 @@ namespace hgraph
             if (ownership->cancel_child_modified(table.context, memory, child_id, mutation_time))
             {
                 const auto &state = *table.tracking_impl(table.context, memory);
+                if (!table.is_target_link && (table.kind == TSTypeKind::TSB || table.kind == TSTypeKind::TSL))
+                {
+                    // The child bubbles through its owner only. A whole write
+                    // may already have stamped the links that follow it, as a
+                    // dictionary's cancel handles for itself (hgraph#2196).
+                    detail::DeferredTSDNotificationScope::sync_cancelled_writer(state, mutation_time);
+                }
                 state.parent.notify_child_cancelled(mutation_time);
                 return;
             }

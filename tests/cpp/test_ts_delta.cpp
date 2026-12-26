@@ -30,6 +30,7 @@
 #include <hgraph/types/value/binary_codec.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
@@ -2658,9 +2659,12 @@ template <typename S> struct WriteRetainedQuote {
     REQUIRE(out[1].valid());
     CHECK_FALSE(out[1].template field<"bid">().valid());
     if (step.value() == 1) {
-      write_quote(1, tsb_delta<Quote>(Int{30}, std::nullopt));
+      write_quote(1, tsb_delta<Quote>(Int{25}, std::nullopt));
       remove_second();
       write_quote(1, tsb_delta<Quote>(std::nullopt, std::nullopt));
+      // Any return starts empty, with or without a reset (hgraph#2448).
+      CHECK_FALSE(out[1].template field<"bid">().valid());
+      write_quote(1, tsb_delta<Quote>(Int{30}, std::nullopt));
     }
   }
 };
@@ -3203,4 +3207,302 @@ TEST_CASE("ts delta: a set or dictionary under a key reports its change when the
         CHECK_OUTPUT((eval_node<ReadSelected<DictByKey, ReadInnerDicts>>(values<Bool>(true, none, false), a, b)),
                      values<Str>(Str{"+[1,2]1=10 2=20  -[] ~[1,2]"}, none, Str{"+[3]3=30  -[1]1=10  ~[2,3]"}));
     }
+}
+
+namespace {
+using WriteRow = TSB<"WriteRow", Field<"b", TS<Int>>, Field<"d", CopyInner>>;
+using WriteNested = TSB<"WriteNested", Field<"a", TS<Int>>, Field<"in", WriteRow>>;
+template <std::int64_t Period>
+using WriteWindow = UnNamedTSB<Field<"a", TS<Int>>, Field<"w", TSW<Int, Period, 1>>>;
+
+TSData write_data(const TSValueTypeMetaData *schema) {
+  return TSData{TSDataPlanFactory::instance().data_type_for(schema)};
+}
+
+void write_put(const TSDataView &target, Int value, DateTime now) {
+  static_cast<void>(target.begin_mutation(now).copy_value_from(Value{value}.view()));
+}
+
+void write_push(const TSDataView &target, std::initializer_list<Int> values, DateTime now) {
+  for (Int value : values) {
+    auto window = target.as_window();
+    window.begin_mutation(now).push(Value{value}.view());
+    now += MIN_TD;
+  }
+}
+
+/** A list of samples; an empty optional is an unset sample. */
+Value write_samples(std::initializer_list<std::optional<Int>> samples) {
+  ListBuilder builder{ValuePlanFactory::instance().type_for(scalar_descriptor<Int>::value_meta())};
+  for (const auto &sample : samples) {
+    if (sample) { builder.push_back(*sample); }
+    else { builder.push_back_unset(); }
+  }
+  return builder.build();
+}
+
+/** The write throws, and the target keeps its value and does not tick. */
+template <typename Exception, typename Write>
+void check_refused(const TSDataView &target, DateTime now, Write &&write) {
+  const Value before{target.value()};
+  const auto modified = target.last_modified_time();
+  CHECK_THROWS_AS(write(), Exception);
+  CHECK(target.value().equals(before.view()));
+  CHECK(target.last_modified_time() == modified);
+  CHECK_FALSE(target.modified(now));
+}
+} // namespace
+
+TEST_CASE("a window that refuses its samples leaves the enclosing value unchanged (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + 10 * MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *narrow = schema_descriptor<WriteWindow<2>>::ts_meta();
+  const auto *wide = schema_descriptor<WriteWindow<4>>::ts_meta();
+  REQUIRE(narrow->value_schema == wide->value_schema);
+  const auto *key = scalar_descriptor<Int>::value_meta();
+
+  const auto fill = [&](const TSDataView &row, Int a, std::initializer_list<Int> samples) {
+    write_put(row.indexed_child_at(0), a, t1);
+    write_push(row.indexed_child_at(1), samples, t1);
+  };
+  enum class Shape { Bundle, FixedList, GrowingList, Dictionary };
+  for (const auto shape : {Shape::Bundle, Shape::FixedList, Shape::GrowingList, Shape::Dictionary}) {
+    for (const bool move : {false, true}) {
+      CAPTURE(static_cast<int>(shape), move);
+      const auto outer = [&](const TSValueTypeMetaData *row) {
+        switch (shape) {
+        case Shape::FixedList: return registry.tsl(row, 2);
+        case Shape::GrowingList: return registry.tsl(row);
+        case Shape::Dictionary: return registry.tsd(key, row);
+        default: return row;
+        }
+      };
+      TSData source = write_data(outer(wide)), target = write_data(outer(narrow));
+      const auto from = source.view(), to = target.view();
+      const auto row = [&](const TSDataView &data, Int index) {
+        if (shape == Shape::Bundle) { return TSDataView{data.storage_type(), data.data()}; }
+        if (shape == Shape::Dictionary) { return copy_entry(data, index, t1); }
+        if (shape == Shape::GrowingList && data.indexed_child_count() <= static_cast<std::size_t>(index)) {
+          data.as_list().resize(static_cast<std::size_t>(index) + 1, t1);
+        }
+        return data.indexed_child_at(static_cast<std::size_t>(index));
+      };
+      // The first row is accepted, and the row after it is not.
+      const Int last = shape == Shape::Bundle ? 0 : 1;
+      if (last == 1) { fill(row(from, 0), 8, {7}); }
+      fill(row(from, last), 9, {4, 5, 6});
+      fill(row(to, 0), 1, {1});
+
+      check_refused<std::length_error>(to, t2, [&] {
+        if (move) { static_cast<void>(to.begin_mutation(t2).move_value_from(Value{from.value()})); }
+        else { static_cast<void>(to.begin_mutation(t2).copy_value_from(from.value())); }
+      });
+      if (shape == Shape::Dictionary) { CHECK(to.as_dict().size() == 1); }
+      if (shape == Shape::GrowingList) { CHECK(to.indexed_child_count() == 1); }
+    }
+  }
+}
+
+TEST_CASE("a window refuses an unset sample before it drops its history (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  for (const auto *schema : {schema_descriptor<TSW<Int, 2, 1>>::ts_meta(),
+                             schema_descriptor<TSWDuration<Int, 1'000'000, 1>>::ts_meta()}) {
+    for (const bool move : {false, true}) {
+      CAPTURE(schema->name(), move);
+      TSData target = write_data(schema);
+      const auto to = target.view();
+      write_push(to, {1}, t1);
+      Value holed = write_samples({5, std::nullopt});
+      check_refused<std::invalid_argument>(to, t2, [&] {
+        if (move) { static_cast<void>(to.begin_mutation(t2).move_value_from(std::move(holed))); }
+        else { static_cast<void>(to.begin_mutation(t2).copy_value_from(holed.view())); }
+      });
+
+      CHECK(to.begin_mutation(t2).copy_value_from(write_samples({5, 6}).view()));
+      CHECK(to.value().equals(write_samples({5, 6}).view()));
+    }
+  }
+}
+
+TEST_CASE("a whole move reaches a dictionary at any depth (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  const auto *row = schema_descriptor<WriteRow>::ts_meta();
+  const auto *nested = schema_descriptor<WriteNested>::ts_meta();
+  const auto *keyed = registry.tsd(scalar_descriptor<Int>::value_meta(), row);
+
+  const auto fill_row = [](const TSDataView &data, Int value, DateTime now) {
+    write_put(data.indexed_child_at(0), value, now);
+    copy_put(data.indexed_child_at(1), 7, value, now);
+  };
+  // `count` is the number of rows: a growing list or a dictionary gains one.
+  const auto fill = [&](const TSDataView &data, Int value, Int count, DateTime now) {
+    if (data.schema() == row) { fill_row(data, value, now); }
+    else if (data.schema() == nested) {
+      write_put(data.indexed_child_at(0), value, now);
+      fill_row(data.indexed_child_at(1), value, now);
+    } else {
+      if (data.schema()->is_unbounded_tsl()) { data.as_list().resize(static_cast<std::size_t>(count), now); }
+      for (Int index = 0; index < count; ++index) {
+        if (data.schema() == keyed) { fill_row(copy_entry(data, index, now), value, now); }
+        else { fill_row(data.indexed_child_at(static_cast<std::size_t>(index)), value, now); }
+      }
+    }
+  };
+  for (const auto *schema : {row, nested, registry.tsl(row, 2), registry.tsl(row), keyed}) {
+    CAPTURE(schema->name());
+    TSData source = write_data(schema), target = write_data(schema);
+    const auto from = source.view(), to = target.view();
+    const bool fixed = schema->kind == TSTypeKind::TSL && !schema->is_unbounded_tsl();
+    fill(from, 2, 2, t1);
+    fill(to, 1, fixed ? 2 : 1, t1);
+
+    CHECK(to.begin_mutation(t2).move_value_from(Value{from.value()}));
+    CHECK(to.modified(t2));
+    CHECK(to.value().equals(from.value()));
+  }
+}
+
+TEST_CASE("a bundle checks an unbound scalar link before ticking its first field (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *number = schema_descriptor<TS<Int>>::ts_meta();
+  const auto *row = TypeRegistry::instance().un_named_tsb({{"a", number}, {"b", number}});
+  TSData source = write_data(row);
+  const auto from = source.view();
+  write_put(from.indexed_child_at(0), 2, t1);
+  write_put(from.indexed_child_at(1), 3, t1);
+  TSOutput target{TSEndpointSchema::non_peered(
+      row, {TSEndpointSchema::local(number), TSEndpointSchema::peered(number)})};
+  const auto to = target.data_view();
+  const auto first = to.indexed_child_at(0);
+  write_put(first, 1, t1);
+  const auto unbound = Catch::Matchers::ContainsSubstring("requires a bound target output");
+  CHECK_THROWS_WITH(to.begin_mutation(t2).copy_value_from(from.value()), unbound);
+  CHECK_THROWS_WITH(to.begin_mutation(t2).move_value_from(Value{from.value()}), unbound);
+  CHECK(first.last_modified_time() == t1);
+  CHECK(first.value().checked_as<Int>() == 1);
+  CHECK_FALSE(to.modified(t2));
+}
+
+TEST_CASE("a whole list write checks forwarding dictionaries before writing or resizing (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *dict = schema_descriptor<CopyInner>::ts_meta();
+  const auto *deep = schema_descriptor<TSD<Int, CopyInner>>::ts_meta();
+  for (const auto *child : {dict, deep}) {
+    CAPTURE(child->name());
+    const auto *schema = TypeRegistry::instance().tsl(child);
+    const auto fill = [&](const TSDataView &data, Int value) {
+      if (child == dict) { copy_put(data, 7, value, t1); }
+      else { copy_put(copy_entry(data, 1, t1), 7, value, t1); }
+    };
+    TSData source = write_data(schema);
+    const auto from = source.view();
+    from.as_list().resize(2, t1);
+    fill(from.indexed_child_at(0), 2);
+    fill(from.indexed_child_at(1), 3);
+    TSOutput first{child}, second{child};
+    fill(first.data_view(), 1);
+    TSOutput target{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(child))};
+    auto output = target.view(t1);
+    auto list = output.as_list();
+    list.resize(1);
+    list.at(0).bind_forwarding_target(first.view(t1));
+    const auto to = target.data_view();
+    const Value before{first.data_view().value()};
+    const auto unchanged = [&] {
+      CHECK(first.data_view().value().equals(before.view()));
+      CHECK_FALSE(first.data_view().modified(t2));
+      CHECK_FALSE(to.modified(t2));
+    };
+    // A position created by the write would start with no bound producer.
+    CHECK_THROWS_AS(to.begin_mutation(t2).copy_value_from(from.value()), std::logic_error);
+    CHECK(to.indexed_child_count() == 1);
+    unchanged();
+    list.resize(2);
+    CHECK_THROWS_AS(to.begin_mutation(t2).copy_value_from(from.value()), std::logic_error);
+    CHECK_THROWS_AS(to.begin_mutation(t2).move_value_from(Value{from.value()}), std::logic_error);
+    unchanged();
+    list.at(1).bind_forwarding_target(second.view(t1));
+    if (child == deep) {
+      CHECK_THROWS_WITH(to.begin_mutation(t2).move_value_from(Value{from.value()}),
+                        Catch::Matchers::ContainsSubstring("cannot relocate non-movable child"));
+      unchanged();
+      CHECK_FALSE(second.data_view().modified(t2));
+    } else {
+      REQUIRE(to.begin_mutation(t2).move_value_from(Value{from.value()}));
+      CHECK(first.data_view().value().equals(from.indexed_child_at(0).value()));
+      CHECK(second.data_view().value().equals(from.indexed_child_at(1).value()));
+    }
+  }
+}
+
+TEST_CASE("nested dictionary writes follow an existing entry's forwarding link (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  const auto *number = schema_descriptor<TS<Int>>::ts_meta();
+  const auto *inner = schema_descriptor<CopyInner>::ts_meta();
+  const auto *outer = schema_descriptor<TSD<Int, CopyInner>>::ts_meta();
+  const auto endpoint = TSEndpointSchema::non_peered_dict(
+      outer, TSEndpointSchema::non_peered_dict(inner, TSEndpointSchema::peered(number)));
+  const Value one{Int{1}}, two{Int{2}};
+  TSData source = write_data(outer);
+  const auto from = source.view();
+  const auto row = copy_entry(from, 1, t1);
+  copy_put(row, 2, 42, t1);
+
+  for (const bool set_entry : {false, true}) {
+    CAPTURE(set_entry);
+    TSOutput leaf{number}, target{endpoint};
+    const auto to = target.data_view();
+    const auto nested = copy_entry(to, 1, t1);
+    static_cast<void>(copy_entry(nested, 2, t1));
+    const auto write = [&](DateTime now) {
+      if (set_entry) { to.as_dict().begin_mutation(now).set(one.view(), row.value()); }
+      else { static_cast<void>(to.begin_mutation(now).copy_value_from(from.value())); }
+    };
+    CHECK_THROWS_WITH(write(t2), Catch::Matchers::ContainsSubstring("requires a bound target output"));
+    CHECK_FALSE(to.modified(t2));
+    CHECK_FALSE(nested.modified(t2));
+    CHECK_FALSE(nested.as_dict().at(two.view()).has_current_value());
+
+    auto output = target.view(t3);
+    auto child = output.as_dict().at(one.view());
+    child.as_dict().at(two.view()).bind_forwarding_target(leaf.view(t3));
+    CHECK_NOTHROW(write(t3));
+    CHECK(leaf.data_view().modified(t3));
+    CHECK(leaf.data_view().value().equals(Value{Int{42}}.view()));
+  }
+}
+
+TEST_CASE("a move that a deeper dictionary refuses leaves the target unchanged (hgraph#2430)") {
+  using DeepRow = TSB<"WriteDeepRow", Field<"b", TS<Int>>, Field<"d", TSD<Int, CopyInner>>>;
+  using Deep = TSB<"WriteDeep", Field<"a", TS<Int>>, Field<"in", DeepRow>>;
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto fill = [&](const TSDataView &data, Int value) {
+    write_put(data.indexed_child_at(0), value, t1);
+    const auto inner = data.indexed_child_at(1);
+    write_put(inner.indexed_child_at(0), value, t1);
+    copy_put(copy_entry(inner.indexed_child_at(1), 1, t1), 7, value, t1);
+  };
+  TSData source = write_data(schema_descriptor<Deep>::ts_meta()), target = write_data(schema_descriptor<Deep>::ts_meta());
+  const auto from = source.view(), to = target.view();
+  fill(from, 2);
+  fill(to, 1);
+  check_refused<std::logic_error>(
+      to, t2, [&] { static_cast<void>(to.begin_mutation(t2).move_value_from(Value{from.value()})); });
+}
+
+TEST_CASE("a dictionary entry that refuses its value adds no key (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  auto &registry = TypeRegistry::instance();
+  TSData target = write_data(registry.tsd(scalar_descriptor<Int>::value_meta(), schema_descriptor<TSW<Int, 2, 1>>::ts_meta()));
+  const auto to = target.view();
+  const auto set = [&](Int key, const Value &value, DateTime now) {
+    auto dict = to.as_dict();
+    dict.begin_mutation(now).set(Value{key}.view(), value.view());
+  };
+  set(1, write_samples({1}), t1);
+  check_refused<std::length_error>(to, t2, [&] { set(2, write_samples({1, 2, 3}), t2); });
+  CHECK(to.as_dict().size() == 1);
+  set(2, write_samples({3, 4}), t2);
+  CHECK(to.as_dict().size() == 2);
 }

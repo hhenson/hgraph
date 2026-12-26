@@ -387,10 +387,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkForwardingStorage::producer_changed(TSInputTargetLinkProducerMove &move)
     {
-        followers.for_each([&](SlotObserver *observer) {
-            auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
-            link.structural_ops_->adopt_producer(link, move);
-        });
+        tell_followers(followers, move);
     }
 
     void TSInputTargetLinkForwardingStorage::adopt_producer(TSInputTargetLinkProducerMove &move)
@@ -444,16 +441,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkForwardingStorage::expire_followers() noexcept
     {
-        followers.for_each([](SlotObserver *observer) {
-            auto &link = static_cast<TSInputTargetLinkFollower *>(observer)->owner;
-            link.unbind_noexcept();
-            ts_data_seams::invalidate_dynamic_parent_snapshot(link.tracking.parent);
-            // Descendants still follow this endpoint, which now has no producer.
-            static_cast<void>(fallback_on_exception(false, [&] {
-                link.structural_ops_->producer_changed(link, MIN_DT);
-                return true;
-            }));
-        });
+        retire_followers(followers);
     }
 
     const TSInputTargetLinkStructuralOps &target_link_forwarding_ops() noexcept

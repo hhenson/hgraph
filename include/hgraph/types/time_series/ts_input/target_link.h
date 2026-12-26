@@ -68,6 +68,29 @@ namespace hgraph::detail
     };
 
     /**
+     * The registration of an input's active paths with a forwarding link they
+     * cross below the root. Such a link moves without the input's own link
+     * moving, so it reports the move here, and the paths below ``node`` are
+     * projected again (hgraph#2264).
+     */
+    struct TSInputTargetLinkWatch final : TSInputTargetEndpointFollower
+    {
+        TSInputTargetLinkWatch(TSInputTargetLinkState &state_, TSInputTargetActiveNode &node_,
+                               TSInputTargetLinkStorage &link);
+        TSInputTargetLinkWatch(const TSInputTargetLinkWatch &) = delete;
+        TSInputTargetLinkWatch &operator=(const TSInputTargetLinkWatch &) = delete;
+        ~TSInputTargetLinkWatch() noexcept override;
+        void producer_changed(TSInputTargetLinkProducerMove &move) override;
+        void endpoint_expired() noexcept override;
+        void endpoint_relocated(const TSInputTargetLinkStorage &previous,
+                                TSInputTargetLinkStorage &endpoint) noexcept override;
+
+        TSInputTargetLinkState   *state;
+        TSInputTargetActiveNode  *node;
+        TSInputTargetLinkStorage *followed;
+    };
+
+    /**
      * A path's own registration, used when the link's shared scheduling
      * notifier is already registered where the path wants to observe. A path
      * followed by slot (a NaN key) and one followed by key can meet on one
@@ -112,13 +135,6 @@ namespace hgraph::detail
         /** This branch contains an active path waiting for a list to grow
             (``awaiting_leaf || awaiting_child_count != 0``). */
         bool awaiting_position{false};
-        /**
-         * This path reads a dictionary entry through a forwarding link below
-         * the root. Such a link can repoint without this trie being
-         * resubscribed (hgraph#2264), leaving ``observed`` on the previous
-         * producer, so reads resolve the key against the producer in hand.
-         */
-        bool reads_by_key{false};
         /** A prepared reference route holds this node, so it keeps its key. */
         mutable bool held_by_route{false};
         /** Number of direct children with ``awaiting_position == true``. */
@@ -153,6 +169,11 @@ namespace hgraph::detail
         std::size_t extra_children{0};
         /** Held while this keyed node, or a descendant, is active. */
         std::unique_ptr<TSInputTargetKeyWatch> key_watch{};
+        /** Number of active paths strictly below this node, so passivation
+            can retire the last crossing watch without scanning siblings. */
+        std::size_t active_descendants{0};
+        /** Set while an active path crosses the forwarding link this node reads. */
+        std::unique_ptr<TSInputTargetLinkWatch> link_watch{};
         /** Registered in place of ``scheduling_notifier`` by a node that found
             the notifier already registered; kept with the node from then on. */
         std::unique_ptr<TSInputTargetPathObserver> own_observer{};
@@ -177,8 +198,7 @@ namespace hgraph::detail
         /** True when a read may use ``observed`` in place of resolving the path. */
         [[nodiscard]] bool trusts_observed() const noexcept
         {
-            return locally_active && observation_kind == TSInputObservationKind::Value && observed.bound() &&
-                   !reads_by_key;
+            return locally_active && observation_kind == TSInputObservationKind::Value && observed.bound();
         }
         [[nodiscard]] TSInputTargetActiveNode *child_at(std::size_t slot_index) const noexcept;
         [[nodiscard]] bool has_any_active() const noexcept;
@@ -218,6 +238,10 @@ namespace hgraph::detail
         [[nodiscard]] TSInputTargetActiveNode &ensure_active_root();
         /** The watched key of the path ``node`` joined or left the dictionary. */
         void key_modified(TSInputTargetActiveNode &node, DateTime modified_time);
+        /** The forwarding link ``node`` reads changed its producer. */
+        void interior_link_moved(TSInputTargetActiveNode &node, DateTime modified_time);
+        /** The forwarding link ``node`` reads ended. */
+        void interior_link_expired(TSInputTargetActiveNode &node) noexcept;
         /** The watched dictionary of ``node`` was destroyed. */
         void key_source_invalidated(TSInputTargetActiveNode &node) noexcept;
         void clear_active_observed() noexcept;
@@ -328,6 +352,10 @@ namespace hgraph::detail
         void unbind(DateTime evaluation_time = MIN_DT);
         void unbind_structural(DateTime modified_time, bool sampled_input = false);
         void unbind_noexcept() noexcept;
+        /** Unbind a link whose graph stops at ``time``. What it showed stays on
+            record for the rest of that cycle, so a consumer that moved away
+            from it reports its change against that. */
+        void retire(DateTime time) noexcept;
         void expire_followers() noexcept;
         void source_invalidated(const TSDataTracking *source) noexcept;
         void record_target_modified(DateTime modified_time);
@@ -354,7 +382,7 @@ namespace hgraph::detail
                                                            const TSInputTargetActiveNode *node,
                                                            bool *missing_position = nullptr,
                                                            bool *missing_nested_position = nullptr,
-                                                           bool *crossed_link = nullptr) const;
+                                                           TSInputTargetLinkState *watcher = nullptr) const;
         [[nodiscard]] TSOutputHandle resolved_target_at_path(
             const TSValueTypeMetaData &schema,
             const TSInputTargetActiveNode *node) const;
@@ -471,6 +499,14 @@ namespace hgraph::detail
     [[nodiscard]] TSDataView target_child_at_node(const TSValueTypeMetaData *parent_schema,
                                                   const TSDataView &parent,
                                                   const TSInputTargetActiveNode &node);
+    /** The dictionary key ``node`` denotes on the producer in hand: its own,
+        or for a path kept by slot whatever key that slot holds now. No value
+        when the slot is vacant. */
+    [[nodiscard]] ValueView target_key_at_node(const TSDataView &dictionary, const TSInputTargetActiveNode &node);
+    /** The child of ``parent`` kept by slot at ``slot``, or null; creates nothing. */
+    [[nodiscard]] TSInputTargetActiveNode *target_link_find_slot_node(const TSDataView &view,
+                                                                      TSInputTargetActiveNode *parent,
+                                                                      std::size_t slot) noexcept;
     /** The keyed child of ``parent`` for ``key``, or null; creates nothing. */
     [[nodiscard]] TSInputTargetActiveNode *target_link_find_child_node(const TSDataView &view,
                                                                      TSInputTargetActiveNode *parent,

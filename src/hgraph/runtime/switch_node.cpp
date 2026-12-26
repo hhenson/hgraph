@@ -257,7 +257,7 @@ bool bind_branch_output(const NodeView &view, const SwitchNodeContext &context,
             ? branch_terminal.value().checked_as<TimeSeriesReference>()
             : TimeSeriesReference::peered(branch_terminal);
     if (switch_output.valid() &&
-        switch_output.value().checked_as<TimeSeriesReference>() == reference) {
+        switch_output.value().checked_as<TimeSeriesReference>().repeats(reference)) {
       return true;
     }
 
@@ -330,6 +330,16 @@ void reset_switch_output(const NodeView &view, const SwitchNodeContext &context,
   }
 
   if (context.spec.output_mode == SwitchOutputMode::RefCopy) {
+    // With no token published there is nothing to withdraw. A token whose peer
+    // has expired reads as empty, and its withdrawal is still to be published.
+    if (!output.valid()) {
+      return;
+    }
+    const auto value = output.value();
+    const auto &published = value.checked_as<TimeSeriesReference>();
+    if (published.is_empty() && !published.holds_expired_peer()) {
+      return;
+    }
     Value empty{TimeSeriesReference{}};
     auto mutation = output.begin_mutation(evaluation_time);
     static_cast<void>(mutation.move_value_from(std::move(empty)));
@@ -539,8 +549,11 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
                      SwitchNodeStorage &storage,
                      const SwitchBranch &branch, Value key,
                      DateTime evaluation_time) {
-  const std::size_t next_slot =
-      storage.active_slot.has_value() ? 1U - *storage.active_slot : 0U;
+  // With no active branch the retired one, if any, is replaced: a key that
+  // lost its value can have stopped a branch in either slot.
+  const std::size_t next_slot = storage.active_slot.has_value()
+                                    ? 1U - *storage.active_slot
+                                    : storage.previous_slot.value_or(0U);
 
   // This slot contains the graph retired on the previous switch. Its
   // stop phase has already completed, so it can now be destructed and
@@ -629,8 +642,23 @@ bool switch_evaluate(const NodeView &view, DateTime evaluation_time) {
   auto root_bundle = root_input.as_bundle();
   auto key_input = root_bundle[0];
 
-  if (key_input.valid() &&
-      (key_input.modified() || !storage.active_slot.has_value())) {
+  if (!key_input.valid()) {
+    // A key with no value selects no branch: stop the active one and withdraw
+    // its result. The next value selects afresh, even if it is the old one.
+    // Key loss can retire a second branch without an intervening activation
+    // to reclaim the first one. Only the most recent branch must stay alive.
+    if (storage.active_slot.has_value() && storage.previous_slot.has_value()) {
+      const auto retired = *storage.previous_slot;
+      storage.graphs[retired] = GraphValue{};
+      storage.specs[retired] = {};
+      storage.composition_states[retired] = Value{};
+    }
+    switch_teardown(view, context, storage, evaluation_time);
+    storage.output_token_pending = false;
+    return true;
+  }
+
+  if (key_input.modified() || !storage.active_slot.has_value()) {
     Value key_value{key_input.value()};
     const bool same_key = storage.active_slot.has_value() &&
                           storage.active_key.has_value() &&

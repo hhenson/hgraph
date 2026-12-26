@@ -1112,6 +1112,19 @@ ts…)``).
   and the new branch is bound and started. The stopped branch remains in the
   previous slot until the following switch, when it is destroyed before that
   slot is reused. At most one child is running.
+- **A key with no value selects no branch** (hgraph#2464, from the owner's
+  answer on hgl_spec#548). When the key loses its value, the active branch is
+  stopped as a change of branch stops it, and the switch's result is withdrawn
+  in that cycle: a value output becomes invalid, a forwarding output is
+  unbound, and a ``RefCopy`` output publishes one empty reference. A reader
+  that listens is woken once and sees an invalid, unmodified input. If the
+  branch had published nothing, nothing is withdrawn. While the key has no
+  value the branch inputs may tick, but nothing is evaluated. The next value
+  selects as the first one did: a new child with new state samples its inputs,
+  even when the value is the one the key had before. The new child replaces the
+  retired one in its slot. Sink and deferred branches follow the same rule, and
+  a checkpoint taken in between holds no child. ``reload()`` does not change
+  this. A key that ticks with the value it has keeps its branch.
 - **Output ownership**: the switch has one fixed node output. Ordinary branch
   terminals are peered into it. For a VALUE branch under a ``REF``-shaped
   switch, the branch terminal instead owns its value inside its A/B graph slot

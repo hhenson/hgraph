@@ -757,7 +757,9 @@ A trailing ``fn<Default>()`` inside ``switch_cases({…}, fn<Default>())`` is th
 fall-through branch for unmatched keys. A branch whose first parameter is named
 ``key`` consumes the key as an input (branches of different arities may be
 mixed). ``switch_cases({…}).reload()`` re-instantiates the active branch every
-time the key *ticks*, even to the same value.
+time the key *ticks*, even to the same value. When the key loses its value the
+branch stops and the result becomes invalid; the next value starts a fresh
+branch, even if it is the same as before.
 
 The direct ``compiled::switch_`` API can defer one branch's composition until
 selection. Declare its concrete boundary with ``boundary_of<G>()`` and supply a

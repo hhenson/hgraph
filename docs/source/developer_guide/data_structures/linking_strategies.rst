@@ -127,8 +127,10 @@ The lookup still observes a selected pending forwarding child until its referenc
 binds, and downstream consumers follow the selected child for value ticks.
 Reference-following dictionary proxies also observe each live source child.
 A child publication notifies only lookups for that key, including later siblings
-in the same cycle after the collection root has notified. The lookup read
-reconciles the binding after the cycle's publications. These observers follow
+in the same cycle after the collection root has notified. A publication that
+follows the root's notification also binds the child to its new target, so an
+input that reads no child still hears from that target (hgraph#2619). A read
+reconciles whatever the cycle published after that. These observers follow
 the existing slot lifetime: remove detaches them, and insertion reattaches them.
 
 A subtle point: a peered input terminal carries **two** notification paths:

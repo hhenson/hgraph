@@ -211,7 +211,8 @@ def test_reinserted_quote_starts_empty_after_whole_owner_invalidation(dictionary
             _output[1]["bid"].value = 30
             remove_quote(_output)
             _output.value = {1: {}}
-            assert _output[1]["bid"].value == 30
+            # It returns as a new member, without its old value (hgraph#2448).
+            assert not _output[1]["bid"].valid
 
     @hg.compute_node
     def read(quotes: collection) -> hg.TS[str]:
@@ -222,7 +223,7 @@ def test_reinserted_quote_starts_empty_after_whole_owner_invalidation(dictionary
     def run(step: hg.TS[int]) -> hg.TS[str]:
         return read(write(step))
 
-    assert eval_node(run, [0, 1, 2]) == ["20", "30", "empty"]
+    assert eval_node(run, [0, 1, 2]) == ["20", "empty", "empty"]
 
 
 @pytest.mark.parametrize("duration", [False, True], ids=["count", "duration"])

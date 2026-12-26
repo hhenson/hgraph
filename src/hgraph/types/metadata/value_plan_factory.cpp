@@ -487,18 +487,18 @@ void composite_move_assign_from(const void *context, ValueTypeRef, void *dst,
 [[nodiscard]] std::size_t composite_value_hash(const void *context,
                                                const void *memory) {
   const auto *state = static_cast<const CompositeIndexedContext *>(context);
-  std::size_t seed = 0;
+  container_ops_detail::CompositeHash result;
   for (std::size_t index = 0; index < state->child_bindings.size(); ++index) {
     if (!composite_field_set(state, memory, index)) {
-      seed = combine_hash(seed, 0x9e3779b97f4a7c15ULL); // UNSET marker
+      result.add_unset();
       continue;
     }
     const auto &ops = state->child_bindings[index].ops_ref();
     const auto *child =
         static_cast<const std::byte *>(memory) + state->offsets[index];
-    seed = combine_hash(seed, ops.hash(child));
+    result.add(ops.hash(child));
   }
-  return seed;
+  return result.value();
 }
 
 [[nodiscard]] bool composite_value_equals(const void *context, const void *lhs,

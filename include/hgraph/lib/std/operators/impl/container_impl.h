@@ -346,10 +346,11 @@ resolve_indexed_reference_target(
 
 inline void set_reference_if_changed(const TSOutputView &out,
                                      TimeSeriesReference reference) {
-  Value value{std::move(reference)};
-  if (out.data_view().has_current_value() && out.value().equals(value.view())) {
+  if (out.data_view().has_current_value() &&
+      out.value().checked_as<TimeSeriesReference>().repeats(reference)) {
     return;
   }
+  Value value{std::move(reference)};
   auto mutation = out.data_view().begin_mutation(out.evaluation_time());
   static_cast<void>(mutation.move_value_from(std::move(value)));
 }
@@ -597,7 +598,7 @@ struct getitem_tsl_by_index {
       throw std::out_of_range("getitem_: TSL index out of range");
     }
     if (out.valid() &&
-        out.value().checked_as<TimeSeriesReference>() == reference) {
+        out.value().checked_as<TimeSeriesReference>().repeats(reference)) {
       return;
     }
     out.set(std::move(reference));
@@ -672,8 +673,10 @@ struct getattr_tsd {
     if (field >= bundle.size()) {
       return TimeSeriesReference{};
     }
-    return TimeSeriesReference{
-        TSOutputHandle{target.output(), bundle.at(field)}};
+    // A field whose own reference was withdrawn names no output.
+    TSOutputHandle child{target.output(), bundle.at(field)};
+    return child.bound() ? TimeSeriesReference{std::move(child)}
+                         : TimeSeriesReference{};
   }
 
   static void
@@ -720,7 +723,7 @@ struct getattr_tsd {
       if (element_out.data_view().has_current_value()) {
         if (const auto *current =
                 element_out.value().try_as<TimeSeriesReference>();
-            current != nullptr && *current == projected) {
+            current != nullptr && current->repeats(projected)) {
           continue;
         }
       }
@@ -1384,7 +1387,7 @@ struct getitem_tsd_by_key {
     state.set(current);
 
     if (!out.valid() ||
-        !(out.value().checked_as<TimeSeriesReference>() == reference)) {
+        !out.value().checked_as<TimeSeriesReference>().repeats(reference)) {
       // Publish through the cached scalar binding: Out<REF>::set would
       // normalize (two registry dereferences) per change, and the key can
       // change the selected reference every cycle. Schema compatibility is
@@ -1464,8 +1467,8 @@ struct getitem_tsd_by_keys {
       Value reference{dict.at_slot(slot).reference()};
       auto element = mutation.at(key);
       if (element.has_current_value() &&
-          element.value().checked_as<TimeSeriesReference>() ==
-              reference.view().checked_as<TimeSeriesReference>()) {
+          element.value().checked_as<TimeSeriesReference>().repeats(
+              reference.view().checked_as<TimeSeriesReference>())) {
         return;
       }
       auto element_mutation =

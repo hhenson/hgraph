@@ -56,9 +56,7 @@ struct prepared_ref_child_projection {
     const auto *route = out.prepared_output();
     if (route != nullptr && route->native()) {
       auto *destination = static_cast<TimeSeriesReference *>(route->native_value);
-      // An expired retained peer equals empty; its withdrawal must still tick.
-      const bool withdrawn = destination->release_expired_peers();
-      if (out.valid() && !withdrawn && *destination == reference) { return; }
+      if (out.valid() && destination->repeats(reference)) { return; }
       *destination = std::move(reference);
       destination->release_expired_peers();
       route->commit(out.evaluation_time());

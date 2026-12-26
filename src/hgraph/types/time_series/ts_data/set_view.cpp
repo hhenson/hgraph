@@ -269,6 +269,14 @@ namespace hgraph
         return result.changed;
     }
 
+    bool TSSDataMutationView::remove_slot(std::size_t slot)
+    {
+        const auto &ops    = set_ops();
+        const auto  result = ops.remove_slot_impl(ops.context, mutation_.mutable_data(), slot, current_mutation_time());
+        apply_slot_mutation_result(mutation_, result);
+        return result.changed;
+    }
+
     void TSSDataMutationView::clear()
     {
         static_cast<void>(base().clear_collection(current_mutation_time()));

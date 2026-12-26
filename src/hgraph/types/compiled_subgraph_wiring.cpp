@@ -40,7 +40,7 @@ namespace {
             const auto pos = static_cast<std::size_t>(index.value());
             TimeSeriesReference reference{out.TSOutputView::schema()->referenced_ts()};
             if (ts.base().bound() && pos < ts.size()) { reference = ts[pos].base().reference(); }
-            if (out.valid() && out.value().checked_as<TimeSeriesReference>() == reference) { return; }
+            if (out.valid() && out.value().checked_as<TimeSeriesReference>().repeats(reference)) { return; }
             out.set(reference);
         }
     };
@@ -72,7 +72,7 @@ namespace {
             {
                 throw std::out_of_range("tsl_element: TSL index out of range");
             }
-            if (out.valid() && out.value().checked_as<TimeSeriesReference>() == reference) { return; }
+            if (out.valid() && out.value().checked_as<TimeSeriesReference>().repeats(reference)) { return; }
             out.set(reference);
         }
     };

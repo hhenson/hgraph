@@ -2127,6 +2127,31 @@ TEST_CASE("Two dictionaries with the same projection compare fields in their sha
     {
         verify(ts_type<TSD<Owned<Int>, Wrapped>>(), ts_type<TSD<Int, Plain>>(), Value{Int{42}}, false);
     }
+    SECTION("adapted named bundle read as an unnamed one")
+    {
+        using Named = TSB<"KeyStorageNamedQuote", Field<"y", TS<Int>>, Field<"x", TS<Owned<Int>>>>;
+        verify(ts_type<TSD<Owned<Int>, Named>>(), ts_type<TSD<Int, Plain>>(), Value{Int{42}}, false);
+
+        // The same content behind another key layout, so the two views have
+        // different bindings.
+        TSOutput lhs{ts_type<TSD<OwnedKeyBundle, Named>>()}, rhs{ts_type<TSD<SharedKeyBundle, Named>>()};
+        const auto owned_key = make_key_value<OwnedKeyBundle>(1);
+        const auto shared_key = make_key_value<SharedKeyBundle>(1);
+        auto a = lhs.data_view();
+        auto b = rhs.data_view();
+        auto first = a.as_dict().begin_mutation(MIN_ST).at(owned_key.view());
+        auto second = b.as_dict().begin_mutation(MIN_ST).at(shared_key.view());
+        REQUIRE(first.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(Value{Int{42}}.view()));
+        REQUIRE(second.indexed_child_at(0).begin_mutation(MIN_ST).copy_value_from(Value{Int{42}}.view()));
+        REQUIRE(second.indexed_child_at(1).begin_mutation(MIN_ST).copy_value_from(empty.view()));
+        const auto *target = ts_type<TSD<KeyBundle, Plain>>();
+        const auto left = lhs.view(MIN_ST).binding_for(*target).data_view();
+        const auto right = rhs.view(MIN_ST).binding_for(*target).data_view();
+        CHECK(Value{left.value()}.equals(Value{right.value()}));
+        CHECK(left.value().equals(right.value()));
+        CHECK(right.value().equals(left.value()));
+        CHECK(left.value().hash() == right.value().hash());
+    }
     SECTION("adapted fixed list")
     {
         verify(ts_type<TSD<Owned<Int>, TSL<TS<Owned<Int>>, 2>>>(), ts_type<TSD<Int, TSL<TS<Int>, 2>>>(),

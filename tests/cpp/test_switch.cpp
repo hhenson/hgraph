@@ -3353,6 +3353,279 @@ namespace
         }
     };
 
+    struct RefPassThroughBranch
+    {
+        static Port<REF<TS<Int>>> compose(Wiring &w, Port<TS<Int>> value) { return wire<RefPassThrough>(w, value); }
+    };
+
+    // A selector that loses its value (hgraph#2464): a negative key withdraws it.
+    struct SelectorOrNone
+    {
+        static constexpr auto name = "selector_or_none";
+
+        static void eval(In<"key", TS<Int>> key, Out<TS<Int>> out)
+        {
+            if (key.value() < 0) { static_cast<void>(out.begin_mutation(out.evaluation_time()).invalidate()); }
+            else { out.set(key.value()); }
+        }
+    };
+
+    struct FirstInput
+    {
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>> first, Port<TS<Int>>) { return first; }
+    };
+
+    struct SecondInput
+    {
+        static Port<TS<Int>> compose(Wiring &, Port<TS<Int>>, Port<TS<Int>> second) { return second; }
+    };
+
+    using KeyedCount = TSB<"tests.switch::KeyedCount", Field<"count", TS<Int>>>;
+
+    // CounterNode with a count that a checkpoint can hold.
+    struct RecordableCounter
+    {
+        static constexpr auto name = "recordable_counter";
+        static void eval(In<"ts", TS<Int>>, RecordableState<KeyedCount> state, Out<TS<Int>> out)
+        {
+            auto count = state.field<"count">();
+            const Int next = (count.valid() ? count.value().checked_as<Int>() : Int{0}) + 1;
+            count.set(next);
+            out.set(next);
+        }
+    };
+
+    struct CountFirst
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> first, Port<TS<Int>>)
+        {
+            return wire<RecordableCounter>(w, first);
+        }
+    };
+
+    struct CountSecond
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>, Port<TS<Int>> second)
+        {
+            return wire<RecordableCounter>(w, second);
+        }
+    };
+
+    /** Reference and Mixed give a RefCopy output, Forwarding a forwarding one;
+        Local and Deferred give a value output. All but Reference count. */
+    enum class LostKeyBranches { Reference, Mixed, Local, Deferred, Forwarding };
+
+    template <LostKeyBranches Kind>
+    WiringPortRef switch_with_lost_key(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> first, Port<TS<Int>> second)
+    {
+        std::vector<SwitchBranchGraph> branches;
+        if constexpr (Kind == LostKeyBranches::Reference)
+        {
+            branches.push_back({Value{Int{1}}, compile_subgraph<FirstInput>(w)});
+            branches.push_back({Value{Int{2}}, compile_subgraph<SecondInput>(w)});
+        }
+        else if constexpr (Kind == LostKeyBranches::Mixed)
+        {
+            branches.push_back({Value{Int{1}}, compile_subgraph<CountFirst>(w)});
+            branches.push_back({Value{Int{2}}, compile_subgraph<SecondInput>(w)});
+        }
+        else if constexpr (Kind == LostKeyBranches::Local)
+        {
+            branches.push_back({Value{Int{1}}, compile_subgraph<CountFirst>(w)});
+            branches.push_back({Value{Int{2}}, compile_subgraph<CountSecond>(w)});
+        }
+        else
+        {
+            branches.push_back(deferred_test_branch<CountFirst>(Value{Int{1}}, "count-first-v1"));
+            branches.push_back(deferred_test_branch<CountSecond>(Value{Int{2}}, "count-second-v1"));
+            for (auto &branch : branches) { branch.boundary.preserve_terminal = Kind == LostKeyBranches::Forwarding; }
+        }
+        return compiled::switch_(w, wire<SelectorOrNone>(w, key).erased(), std::array{first.erased(), second.erased()},
+                                 std::move(branches));
+    }
+
+    /** Active on the result, so it also shows a wake that carries no tick. */
+    struct WokenSwitchRead
+    {
+        static void eval(In<"selected", TS<Int>, InputValidity::Unchecked> selected, Out<TS<Str>> out)
+        {
+            if (!selected.valid()) { out.set(Str{selected.modified() ? "invalid modified" : "invalid"}); }
+            else { out.set(std::to_string(selected.value()) + (selected.modified() ? " tick" : " held")); }
+        }
+    };
+
+    template <LostKeyBranches Kind, bool Clocked>
+    struct ReadSwitchWithLostKey
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> first, Port<TS<Int>> second,
+                                     Port<TS<Int>> clock)
+        {
+            auto selected = Port<void>{w, switch_with_lost_key<Kind>(w, key, first, second)}.as<TS<Int>>();
+            if constexpr (Clocked) { return wire<ClockedSwitchRead>(w, clock, selected); }
+            else { return wire<WokenSwitchRead>(w, selected); }
+        }
+    };
+
+    template <LostKeyBranches Kind, bool Clocked>
+    struct RecoverSwitchWithLostKey
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> first, Port<TS<Int>> second,
+                                     Port<TS<Int>> clock)
+        {
+            return stdlib::component<ReadSwitchWithLostKey<Kind, Clocked>>(w, "lost-key-recovery", key, first, second,
+                                                                          clock);
+        }
+    };
+
+    template <LostKeyBranches Kind> using ClockedLostKey = ReadSwitchWithLostKey<Kind, true>;
+    template <LostKeyBranches Kind> using WokenLostKey = ReadSwitchWithLostKey<Kind, false>;
+
+    struct WokenReferenceRead
+    {
+        static void eval(In<"selected", REF<TS<Int>>, InputValidity::Unchecked> selected, Out<TS<Bool>> out)
+        {
+            out.set(selected.valid() && !selected.value().is_empty());
+        }
+    };
+
+    // The branch's own REF terminal publishes nothing until its input ticks.
+    struct ReadReferenceWithLostKey
+    {
+        static Port<TS<Bool>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            std::vector<SwitchBranchGraph> branches{{Value{Int{1}}, compile_subgraph<RefPassThroughBranch>(w)}};
+            auto selected = compiled::switch_(w, wire<SelectorOrNone>(w, key).erased(), std::array{value.erased()},
+                                              std::move(branches));
+            return wire<WokenReferenceRead>(w, Port<void>{w, std::move(selected)}.as<REF<TS<Int>>>());
+        }
+    };
+
+    struct MemberWithLostKey
+    {
+        static constexpr auto name = "member_with_lost_key";
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            return Port<void>{w, switch_with_lost_key<LostKeyBranches::Local>(w, key, value, value)}.as<TS<Int>>();
+        }
+    };
+
+    struct ReadMembersWithLostKey
+    {
+        static void eval(In<"clock", TS<Int>>,
+                         In<"members", TSD<Str, TS<Int>>, InputActivity::Passive, InputValidity::Unchecked> members,
+                         Out<TS<Str>> out)
+        {
+            const auto text = [&](const char *key) {
+                const auto member = members.at(Str{key});
+                return member.valid() ? std::to_string(member.value()) : std::string{"-"};
+            };
+            out.set(text("a") + " " + text("b"));
+        }
+    };
+
+    struct MapWithLostKey
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TSD<Str, TS<Int>>> keys, Port<TSD<Str, TS<Int>>> values,
+                                     Port<TS<Int>> clock)
+        {
+            auto members = wire<stdlib::map_>(w, fn<MemberWithLostKey>(), keys, values).as<TSD<Str, TS<Int>>>();
+            return wire<ReadMembersWithLostKey>(w, clock, members);
+        }
+    };
+
+    struct ReadDictWithLostKey
+    {
+        static void eval(In<"clock", TS<Int>>,
+                         In<"values", RecoveryDict, InputActivity::Passive, InputValidity::Unchecked> values,
+                         Out<TS<Str>> out)
+        {
+            out.set(values.valid() ? std::to_string(values.size()) : std::string{"invalid"});
+        }
+    };
+
+    struct DictSwitchWithLostKey
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<RecoveryDict> values, Port<TS<Int>> clock)
+        {
+            std::vector<SwitchBranchGraph> branches{{Value{Int{1}}, compile_subgraph<MappedForwardingBranch>(w)}};
+            auto selected = compiled::switch_(w, wire<SelectorOrNone>(w, key).erased(), std::array{values.erased()},
+                                              std::move(branches));
+            return wire<ReadDictWithLostKey>(w, clock, Port<void>{w, std::move(selected)}.as<RecoveryDict>());
+        }
+    };
+
+    inline std::vector<Int> lost_key_sink_counts;
+
+    struct CountingSink
+    {
+        static void eval(In<"value", TS<Int>>, State<Int> count)
+        {
+            count.set(count.get() + 1);
+            lost_key_sink_counts.push_back(count.get());
+        }
+    };
+
+    struct CountingSinkBranch
+    {
+        static void compose(Wiring &w, Port<TS<Int>> value) { wire<CountingSink>(w, value); }
+    };
+
+    struct SinkSwitchWithLostKey
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            compiled::switch_sink_(w, wire<SelectorOrNone>(w, key).erased(), std::array{value.erased()},
+                                   {{Value{Int{1}}, compile_subgraph<CountingSinkBranch>(w)}});
+            return key;
+        }
+    };
+
+    struct LifecycleBranch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value) { return wire<NestedLifecycleNode>(w, value); }
+    };
+
+    struct LifecycleSwitchWithLostKey
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            std::vector<SwitchBranchGraph> branches{{Value{Int{1}}, compile_subgraph<LifecycleBranch>(w)},
+                                                    {Value{Int{2}}, compile_subgraph<LifecycleBranch>(w)}};
+            return Port<void>{w, compiled::switch_(w, wire<SelectorOrNone>(w, key).erased(), std::array{value.erased()},
+                                                   std::move(branches))}.as<TS<Int>>();
+        }
+    };
+
+    struct CountLiveBranches
+    {
+        static void eval(In<"key", TS<Int>>,
+                         In<"result", TS<Int>, InputActivity::Passive, InputValidity::Unchecked>, Out<TS<Int>> out)
+        {
+            out.set(static_cast<Int>(NestedLifecycleCounters::snapshot().live));
+        }
+    };
+
+    struct LiveBranchesWithLostKey
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            return wire<CountLiveBranches>(w, key, LifecycleSwitchWithLostKey::compose(w, key, value));
+        }
+    };
+
+    // The inner switch passes its key through, so the outer one is selected by
+    // a reference that the inner switch withdraws.
+    struct ChainedSwitchWithLostKey
+    {
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value, Port<TS<Int>> clock)
+        {
+            auto inner = Port<void>{w, switch_with_lost_key<LostKeyBranches::Reference>(w, key, key, key)}.as<TS<Int>>();
+            std::vector<SwitchBranchGraph> branches{{Value{Int{1}}, compile_subgraph<CountBranch>(w)}};
+            auto selected = compiled::switch_(w, inner.erased(), std::array{value.erased()}, std::move(branches));
+            return wire<ClockedSwitchRead>(w, clock, Port<void>{w, std::move(selected)}.as<TS<Int>>());
+        }
+    };
+
     EvalNodeRunOptions switch_run_window(std::size_t begin, std::size_t end)
     {
         return {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
@@ -3871,6 +4144,208 @@ TEST_CASE("compiled switch: a clocked reader follows the selected output through
                      values<Int>(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)),
                  values<Str>("14 tick", "14 held", "invalid", "9 tick", "invalid", "invalid",
                              "13 tick", "14 tick", "invalid", "invalid", "14 tick"));
+}
+
+TEST_CASE("compiled switch: a key that loses its value stops the branch and withdraws the result", "[switch]")
+{
+    using namespace hgraph;
+    const auto keys  = values<Int>(1, -1, none, 1);
+    const auto bid   = values<Int>(7, none, 8, none);
+    const auto ask   = values<Int>(9, none, none, none);
+    const auto clock = values<Int>(1, 2, 3, 4);
+
+    CHECK_OUTPUT(eval_node<ClockedLostKey<LostKeyBranches::Reference>>(keys, bid, ask, clock),
+                 values<Str>("7 tick", "invalid", "invalid", "8 tick"));
+    CHECK_OUTPUT(eval_node<WokenLostKey<LostKeyBranches::Reference>>(keys, bid, ask, clock),
+                 values<Str>("7 tick", "invalid", none, "8 tick"));
+
+    // A branch that counts starts again from one.
+    const auto check = [&]<LostKeyBranches Kind> {
+        CHECK_OUTPUT(eval_node<ClockedLostKey<Kind>>(keys, bid, ask, clock),
+                     values<Str>("1 tick", "invalid", "invalid", "1 tick"));
+        CHECK_OUTPUT(eval_node<WokenLostKey<Kind>>(keys, bid, ask, clock),
+                     values<Str>("1 tick", "invalid", none, "1 tick"));
+    };
+    SECTION("mixed") { check.operator()<LostKeyBranches::Mixed>(); }
+    SECTION("local") { check.operator()<LostKeyBranches::Local>(); }
+    SECTION("deferred") { check.operator()<LostKeyBranches::Deferred>(); }
+    SECTION("forwarding") { check.operator()<LostKeyBranches::Forwarding>(); }
+}
+
+TEST_CASE("compiled switch: a returning key starts its branch from either graph slot", "[switch]")
+{
+    using namespace hgraph;
+    // The key is lost with the active child in the first slot, then the second.
+    const auto keys  = values<Int>(1, -1, 2, 1, -1, 1, 2, -1, 2);
+    const auto bid   = values<Int>(7, none, none, none, none, none, none, none, none);
+    const auto ask   = values<Int>(9, none, none, none, none, none, none, none, none);
+    const auto clock = values<Int>(1, 2, 3, 4, 5, 6, 7, 8, 9);
+
+    CHECK_OUTPUT(eval_node<ClockedLostKey<LostKeyBranches::Reference>>(keys, bid, ask, clock),
+                 values<Str>("7 tick", "invalid", "9 tick", "7 tick", "invalid", "7 tick", "9 tick", "invalid", "9 tick"));
+    CHECK_OUTPUT(eval_node<ClockedLostKey<LostKeyBranches::Mixed>>(keys, bid, ask, clock),
+                 values<Str>("1 tick", "invalid", "9 tick", "1 tick", "invalid", "1 tick", "9 tick", "invalid", "9 tick"));
+    const auto counts =
+        values<Str>("1 tick", "invalid", "1 tick", "1 tick", "invalid", "1 tick", "1 tick", "invalid", "1 tick");
+    CHECK_OUTPUT(eval_node<ClockedLostKey<LostKeyBranches::Local>>(keys, bid, ask, clock), counts);
+    CHECK_OUTPUT(eval_node<ClockedLostKey<LostKeyBranches::Deferred>>(keys, bid, ask, clock), counts);
+    CHECK_OUTPUT(eval_node<ClockedLostKey<LostKeyBranches::Forwarding>>(keys, bid, ask, clock), counts);
+}
+
+TEST_CASE("compiled switch: losing and regaining a key starts and stops each branch once", "[switch]")
+{
+    using namespace hgraph;
+    const auto run = [](Int returning) {
+        NestedLifecycleCounters::reset();
+        CHECK_OUTPUT(eval_node<LifecycleSwitchWithLostKey>(values<Int>(1, -1, none, returning),
+                                                           values<Int>(7, none, 8, none)),
+                     values<Int>(7, none, none, 8));
+        const auto counts = NestedLifecycleCounters::snapshot();
+        CHECK(counts.started == 2);
+        CHECK(counts.stopped == 2);
+        CHECK(counts.live == 0);
+    };
+    SECTION("the same key") { run(1); }
+    SECTION("another key") { run(2); }
+    SECTION("the key never returns")
+    {
+        NestedLifecycleCounters::reset();
+        CHECK_OUTPUT(eval_node<LifecycleSwitchWithLostKey>(values<Int>(1, -1, none), values<Int>(7, none, 8)),
+                     values<Int>(7, none, none));
+        CHECK(NestedLifecycleCounters::snapshot().started == 1);
+        CHECK(NestedLifecycleCounters::snapshot().stopped == 1);
+        CHECK(NestedLifecycleCounters::snapshot().live == 0);
+    }
+}
+
+TEST_CASE("compiled switch: a key with no value from the start selects nothing until it has one", "[switch]")
+{
+    using namespace hgraph;
+    const auto keys  = values<Int>(-1, none, 1, none);
+    const auto bid   = values<Int>(7, 8, none, 9);
+    const auto ask   = values<Int>(none, none, none, none);
+    const auto clock = values<Int>(1, 2, 3, 4);
+    CHECK_OUTPUT(eval_node<WokenLostKey<LostKeyBranches::Reference>>(keys, bid, ask, clock),
+                 values<Str>(none, none, "8 tick", "9 tick"));
+    CHECK_OUTPUT(eval_node<WokenLostKey<LostKeyBranches::Local>>(keys, bid, ask, clock),
+                 values<Str>(none, none, "1 tick", "2 tick"));
+    CHECK_OUTPUT(eval_node<WokenLostKey<LostKeyBranches::Forwarding>>(keys, bid, ask, clock),
+                 values<Str>(none, none, "1 tick", "2 tick"));
+}
+
+TEST_CASE("compiled switch: losing the key of a silent branch publishes no withdrawal", "[switch]")
+{
+    using namespace hgraph;
+    const auto keys  = values<Int>(1, -1, none, 1, -1);
+    const auto quiet = values<Int>(none, none, none, none, none);
+    const auto clock = values<Int>(1, 2, 3, 4, 5);
+    const auto check = [&]<LostKeyBranches Kind> {
+        CHECK_OUTPUT(eval_node<WokenLostKey<Kind>>(keys, quiet, quiet, clock),
+                     values<Str>(none, none, none, none, none));
+    };
+    SECTION("reference") { check.operator()<LostKeyBranches::Reference>(); }
+    SECTION("mixed") { check.operator()<LostKeyBranches::Mixed>(); }
+    SECTION("local") { check.operator()<LostKeyBranches::Local>(); }
+    SECTION("deferred") { check.operator()<LostKeyBranches::Deferred>(); }
+    SECTION("forwarding") { check.operator()<LostKeyBranches::Forwarding>(); }
+}
+
+TEST_CASE("compiled switch: a lost key withdraws a published reference once", "[switch]")
+{
+    using namespace hgraph;
+    // The reader's first evaluation finds no reference; losing the key then
+    // wakes it only when there is one to withdraw.
+    CHECK_OUTPUT(eval_node<ReadReferenceWithLostKey>(values<Int>(1, -1, 1, -1, none, 1),
+                                                     values<Int>(none, none, none, none, 7, none)),
+                 values<Bool>(false, none, none, none, none, true));
+    CHECK_OUTPUT(eval_node<ReadReferenceWithLostKey>(values<Int>(1, -1, -1, 1), values<Int>(7, none, none, none)),
+                 values<Bool>(true, false, none, true));
+}
+
+TEST_CASE("compiled switch: a mapped member that loses its key leaves the others running", "[switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<MapWithLostKey>(
+                     values<Value>(dict_delta<Str, TS<Int>>({{"a", 1}, {"b", 1}}), dict_delta<Str, TS<Int>>({{"a", -1}}),
+                                   none, dict_delta<Str, TS<Int>>({{"a", 1}})),
+                     values<Value>(dict_delta<Str, TS<Int>>({{"a", 7}, {"b", 7}}), none,
+                                   dict_delta<Str, TS<Int>>({{"a", 8}, {"b", 8}}), none),
+                     values<Int>(1, 2, 3, 4)),
+                 values<Str>("1 1", "- 1", "- 2", "1 2"));
+}
+
+TEST_CASE("compiled switch: a forwarded dictionary is withdrawn with its key", "[switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    CHECK_OUTPUT(eval_node<DictSwitchWithLostKey>(
+                     values<Int>(1, -1, none, 1),
+                     values<Value>(dict_delta<Str, TS<Int>>({{"a", 7}}), none, dict_delta<Str, TS<Int>>({{"b", 8}}), none),
+                     values<Int>(1, 2, 3, 4)),
+                 values<Str>("1", "invalid", "invalid", "2"));
+}
+
+TEST_CASE("compiled switch: a sink branch stops with its key and starts fresh", "[switch]")
+{
+    using namespace hgraph;
+    lost_key_sink_counts.clear();
+    const auto keys = values<Int>(1, -1, none, 1);
+    CHECK_OUTPUT(eval_node<SinkSwitchWithLostKey>(keys, values<Int>(7, none, 8, none)), keys);
+    CHECK(lost_key_sink_counts == std::vector<Int>{1, 1});
+}
+
+TEST_CASE("compiled switch: a key read through a withdrawn reference has no value", "[switch]")
+{
+    using namespace hgraph;
+    CHECK_OUTPUT(eval_node<ChainedSwitchWithLostKey>(values<Int>(1, -1, none, 1), values<Int>(7, none, 8, none),
+                                                     values<Int>(1, 2, 3, 4)),
+                 values<Str>("1 tick", "invalid", "invalid", "1 tick"));
+}
+
+TEST_CASE("compiled switch: a checkpoint around a lost key restores no active child", "[checkpoint][switch]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const auto keys  = values<Int>(1, -1, none, 1, 2);
+    const auto bid   = values<Int>(7, none, 8, none, none);
+    const auto ask   = values<Int>(9, none, none, none, none);
+    const auto clock = values<Int>(1, 2, 3, 4, 5);
+
+    const auto check = [&]<typename Graph>(const std::vector<std::optional<Str>> &expected) {
+        for (std::size_t cut = 1; cut < keys.size(); ++cut)
+        {
+            INFO("checkpoint after input index " << cut - 1);
+            GlobalContext context;
+            std::optional<ComponentCheckpoint> completed;
+            configure_component_recovery(context.state().view(), {
+                .component_id = "lost-key-recovery", .load = [&] { return completed; },
+                .commit = [&](const auto &image) {
+                    std::string bytes;
+                    encode_component_checkpoint(image, bytes);
+                    completed = decode_component_checkpoint(bytes);
+                }});
+            const auto run = [&](std::size_t begin, std::size_t end) {
+                CHECK_OUTPUT(eval_node_with_options<Graph>(
+                                 switch_run_window(begin, end), switch_input_slice(keys, begin, end),
+                                 switch_input_slice(bid, begin, end), switch_input_slice(ask, begin, end),
+                                 switch_input_slice(clock, begin, end)),
+                             switch_input_slice(expected, begin, end));
+            };
+            run(0, cut);
+            REQUIRE(completed);
+            run(cut, keys.size());
+        }
+    };
+    const auto check_kind = [&]<LostKeyBranches Kind>(const char *first, const char *again, const char *second) {
+        check.operator()<RecoverSwitchWithLostKey<Kind, true>>(values<Str>(first, "invalid", "invalid", again, second));
+        check.operator()<RecoverSwitchWithLostKey<Kind, false>>(values<Str>(first, "invalid", none, again, second));
+    };
+    SECTION("reference") { check_kind.operator()<LostKeyBranches::Reference>("7 tick", "8 tick", "9 tick"); }
+    SECTION("mixed") { check_kind.operator()<LostKeyBranches::Mixed>("1 tick", "1 tick", "9 tick"); }
+    SECTION("local") { check_kind.operator()<LostKeyBranches::Local>("1 tick", "1 tick", "1 tick"); }
+    SECTION("deferred") { check_kind.operator()<LostKeyBranches::Deferred>("1 tick", "1 tick", "1 tick"); }
+    SECTION("forwarding") { check_kind.operator()<LostKeyBranches::Forwarding>("1 tick", "1 tick", "1 tick"); }
 }
 
 TEST_CASE("compiled switch: a window follows the selected branch's sample history")
@@ -5763,4 +6238,176 @@ TEST_CASE("direct deferred switch_node validates callback bindings on activation
             CHECK(recorded[0]->view().checked_as<Int>() == expected);
         }
     }
+}
+
+namespace
+{
+    // hgraph#2196: a collection, or a bundle or list that holds one, written
+    // through switch_ endpoints and changed back in the same evaluation.
+    using CancelledBundle = TSB<"CancelledSetBundle", Field<"members", TSS<Int>>>;
+    using CancelledList   = TSL<TSS<Int>, 1>;
+
+    template <typename Shape>
+    constexpr bool is_dictionary = std::is_same_v<Shape, TSD<Int, TS<Int>>>;
+
+    // Edits the collection itself: past the link on ``out``, for a bundle or list.
+    template <typename Shape>
+    void edit_holder(const TSOutputView &out, std::initializer_list<Int> added, std::initializer_list<Int> removed)
+    {
+        if constexpr (is_dictionary<Shape>)
+        {
+            for (const Int key : added) { apply_delta(out, dict_delta<Int, TS<Int>>({{key, key}}).view()); }
+            for (const Int key : removed) { apply_delta(out, dict_delta<Int, TS<Int>>({}, {key}).view()); }
+        }
+        else if constexpr (std::is_same_v<Shape, TSS<Int>>) { apply_delta(out, set_delta<Int>(added, removed).view()); }
+        else { apply_delta(out.indexed_child_at(0), set_delta<Int>(added, removed).view()); }
+    }
+
+    struct SetHolderValues
+    {
+        Value start;
+        Value added;
+        Value remove_eight;
+    };
+
+    template <typename Shape>
+    [[nodiscard]] SetHolderValues set_holder_values()
+    {
+        const auto t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+        TSOutput   scratch{ts_type<Shape>()};
+        SetHolderValues result;
+        // A whole dictionary write ticks the values it keeps, so start without any.
+        if constexpr (is_dictionary<Shape>) { apply_delta(scratch.view(t1), dict_delta<Int, TS<Int>>({}).view()); }
+        else { edit_holder<Shape>(scratch.view(t1), {5}, {}); }
+        result.start = Value{scratch.view(t1).value()};
+        edit_holder<Shape>(scratch.view(t2), {8}, {});
+        result.added = Value{scratch.view(t2).value()};
+        edit_holder<Shape>(scratch.view(t3), {}, {8});
+        result.remove_eight = Value{scratch.view(t3).delta_value()};
+        return result;
+    }
+
+    template <typename Shape>
+    struct CancelledHolderWriter
+    {
+        static constexpr auto name = "switch_cancelled_holder_writer";
+        static void eval(In<"step", TS<Int>> step, Out<Shape> out)
+        {
+            const auto values = set_holder_values<Shape>();
+            if (step.value() == 1)
+            {
+                apply_current_value(out.base(), values.start.view());
+                return;
+            }
+            CAPTURE(step.value());
+            const auto prior = out.last_modified_time();
+            const auto now   = out.evaluation_time();
+            if (step.value() == 10)
+            {
+                // A publication without a change: a tick with an empty delta.
+                out.base().begin_mutation(now).mark_modified();
+                CHECK(out.modified());
+                return;
+            }
+            // A whole write stamps every link it passes at once.
+            // A forwarded dictionary takes no whole value by move.
+            const bool moves = !is_dictionary<Shape>;
+            if (step.value() == 7 && moves) { REQUIRE(out.base().begin_mutation(now).move_value_from(Value{values.added})); }
+            else { REQUIRE(out.base().begin_mutation(now).copy_value_from(values.added.view())); }
+            CHECK(out.modified());
+            switch (step.value())
+            {
+            case 2: (void)out.base().begin_mutation(now).copy_value_from(values.start.view()); break;
+            case 3:
+                if (moves) { (void)out.base().begin_mutation(now).move_value_from(Value{values.start}); }
+                else { edit_holder<Shape>(out.base(), {}, {8}); }
+                break;
+            case 4: apply_current_value(out.base(), values.start.view()); break;
+            case 5: apply_delta(out.base(), values.remove_eight.view()); break;
+            case 6: case 7: apply_observed_delta(out.base(), values.remove_eight.view()); break;
+            case 8: edit_holder<Shape>(out.base(), {}, {8}); break;
+            default: return;  // the change stays
+            }
+            CHECK_FALSE(out.modified());
+            CHECK(out.last_modified_time() == prior);
+        }
+    };
+
+    template <typename Shape>
+    struct CancelledHolderObserver
+    {
+        static void eval(In<"step", TS<Int>> step, In<"holder", Shape, InputActivity::Passive> holder)
+        {
+            CAPTURE(step.value());
+            const bool changed = step.value() == 1 || step.value() >= 9;
+            CHECK(holder.modified() == changed);
+            CHECK(holder.base().bound_output().modified() == changed);
+        }
+    };
+
+    template <typename Shape, std::size_t Depth>
+    struct CancelledHolderBranch
+    {
+        static Port<Shape> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            auto holder = [&] {
+                if constexpr (Depth == 0) { return wire<CancelledHolderWriter<Shape>>(w, step); }
+                else
+                {
+                    return wire<stdlib::switch_>(
+                               w, wire<stdlib::const_>(w, Str{"a"}),
+                               stdlib::switch_cases({{Value{Str{"a"}}, fn<CancelledHolderBranch<Shape, Depth - 1>>()}}),
+                               step)
+                        .template as<Shape>();
+                }
+            }();
+            wire<CancelledHolderObserver<Shape>>(w, step, holder);
+            return holder;
+        }
+    };
+
+    template <typename Shape, std::size_t Depth>
+    void check_cancelled_holder()
+    {
+        stdlib::register_standard_operators();
+        const auto rows = eval_node<CancelledHolderBranch<Shape, Depth>>(values<Int>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+        std::vector<Int> ticked;
+        for (std::size_t row = 0; row < rows.size(); ++row)
+        {
+            if (rows[row].has_value()) { ticked.push_back(static_cast<Int>(row) + 1); }
+        }
+        // The empty publication of step 10 is a row only where the shape has an empty delta.
+        const bool keyed = is_dictionary<Shape> || std::is_same_v<Shape, TSS<Int>>;
+        CHECK(ticked == (keyed ? std::vector<Int>{1, 9, 10} : std::vector<Int>{1, 9}));
+    }
+}  // namespace
+
+TEST_CASE("a write that cancels leaves no tick on any link it passed", "[switch][tsb][tsl][tss][tsd]")
+{
+    using namespace hgraph;
+    SECTION("set, direct") { check_cancelled_holder<TSS<Int>, 0>(); }
+    SECTION("set, switch") { check_cancelled_holder<TSS<Int>, 1>(); }
+    SECTION("set, switch in switch") { check_cancelled_holder<TSS<Int>, 2>(); }
+    SECTION("set, three switches") { check_cancelled_holder<TSS<Int>, 3>(); }
+    SECTION("dictionary, direct") { check_cancelled_holder<TSD<Int, TS<Int>>, 0>(); }
+    SECTION("dictionary, switch") { check_cancelled_holder<TSD<Int, TS<Int>>, 1>(); }
+    SECTION("dictionary, switch in switch") { check_cancelled_holder<TSD<Int, TS<Int>>, 2>(); }
+    SECTION("dictionary, three switches") { check_cancelled_holder<TSD<Int, TS<Int>>, 3>(); }
+    SECTION("bundle, direct") { check_cancelled_holder<CancelledBundle, 0>(); }
+    SECTION("bundle, switch") { check_cancelled_holder<CancelledBundle, 1>(); }
+    SECTION("bundle, switch in switch") { check_cancelled_holder<CancelledBundle, 2>(); }
+    SECTION("list, direct") { check_cancelled_holder<CancelledList, 0>(); }
+    SECTION("list, switch") { check_cancelled_holder<CancelledList, 1>(); }
+    SECTION("list, switch in switch") { check_cancelled_holder<CancelledList, 2>(); }
+    SECTION("list, three switches") { check_cancelled_holder<CancelledList, 3>(); }
+}
+
+TEST_CASE("compiled switch: key loss releases the graph retired on the previous switch", "[switch]")
+{
+    using namespace hgraph;
+    NestedLifecycleCounters::reset();
+    CHECK_OUTPUT(eval_node<LiveBranchesWithLostKey>(values<Int>(1, 2, -1, 1, 2, -1, 2),
+                                                   values<Int>(7, none, none, none, none, none, none)),
+                 values<Int>(1, 2, 1, 1, 2, 1, 1));
+    CHECK(NestedLifecycleCounters::snapshot().live == 0);
 }

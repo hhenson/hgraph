@@ -306,10 +306,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 of the closed Bundle union that the element binding realizes. */
             [[nodiscard]] bool accepts(const ValueView &source) const noexcept
             {
-                if (!source.has_value()) { return false; }
-                if (source.schema() == element_binding_.schema()) { return true; }
-                const auto &ops = element_binding_.ops_ref();
-                return ops.concrete_type_impl != nullptr && ops.accepts_source(element_binding_, source.binding());
+                return ts_data_detail::window_accepts_sample(element_binding_, source);
             }
 
             /** Call ``write`` with ``source`` in the ring's own representation.

@@ -234,6 +234,16 @@ is ASSEMBLED or APPLIED honours the filter):
 - TSB and TSL (fixed and growing) TSData whole-value copy/move: UNSET
   source children skip, so the target keeps its value (with
   region-bitset marking on fixed child writes).
+- A whole-value copy or move is refused as a whole. ``copy_value_from`` and
+  ``move_value_from`` on the mutation views check the source at every depth
+  before the first write (``WholeValueWrite::require_accepted``), so a
+  refusal leaves the target's value, size and keys unchanged and does not
+  tick it. The source decides some refusals, not its schema: a window takes
+  no more samples than its period, and every sample must be set.
+  ``TSDDataMutationView::set`` checks the value before it inserts the key.
+  Each accepted child is then written through its own mutation view, so a
+  move reaches a dictionary inside a bundle or list. A dictionary held
+  directly by a dictionary still cannot be moved.
 - ``TSDDataMutationView::copy_value_from``: an UNSET source entry keeps
   its key, and the target child is invalidated (TS-19).
 - ``switch_`` mixed value/REF branches: value terminals forward into a

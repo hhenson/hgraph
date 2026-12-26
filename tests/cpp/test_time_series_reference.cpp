@@ -1714,7 +1714,10 @@ TEST_CASE("TimeSeriesReference: same-cycle interior-REF resurrection eagerly res
         auto mutation = source_data.as_dict().begin_mutation(t2);
         REQUIRE(mutation.erase(key.view()));
         auto retained = mutation.at(key.view());
-        REQUIRE(retained.has_current_value());
+        // The key returns as a new member, without its old designation (hgraph#2448).
+        REQUIRE_FALSE(retained.has_current_value());
+        Value reference{TimeSeriesReference{target_a.view(t2)}};
+        REQUIRE(retained.begin_mutation(t2).copy_value_from(reference.view()));
     }
 
     auto resurrected_view = handle.view(t2);
@@ -1893,8 +1896,10 @@ TEST_CASE("TimeSeriesReference: same-time resurrected REF identity reconciles be
         Value reference{TimeSeriesReference{target_a.view(t6)}};
         REQUIRE(child.begin_mutation(t6).copy_value_from(reference.view()));
     }
-    // Two independently saved reference guards and the forwarding subscription.
-    REQUIRE(target_a.data_view().observer_count() == 3);
+    // Each key holds its reference guard and its forwarding subscription. The
+    // new key's reference followed the root wake and is bound without a read
+    // (hgraph#2619).
+    REQUIRE(target_a.data_view().observer_count() == 4);
     REQUIRE(target_b.data_view().observer_count() == 0);
     auto after_rollover_view = handle.view(t6);
     REQUIRE(after_rollover_view.as_dict().at(key.view()).value().checked_as<std::int32_t>() == 12);
@@ -2068,7 +2073,11 @@ TEST_CASE("TimeSeriesReference: cached nested to-REF bind retains pending childr
         auto source_data = source.data_view();
         auto mutation = source_data.as_dict().begin_mutation(t2);
         auto retained = mutation.at(resurrected_key.view());
-        REQUIRE(retained.has_current_value());
+        // The key returns as a new member, without its old value (hgraph#2448).
+        REQUIRE_FALSE(retained.has_current_value());
+        auto  leaf = retained.as_dict().begin_mutation(t2).at(inner_key.view());
+        Value value{11};
+        REQUIRE(leaf.begin_mutation(t2).copy_value_from(value.view()));
     }
 
     auto resurrected_view = cache_hit.view(t2);
@@ -2152,7 +2161,11 @@ TEST_CASE("TimeSeriesReference: nested interior-REF resurrection rebinds retaine
         auto mutation = source_data.as_dict().begin_mutation(t2);
         REQUIRE(mutation.erase(outer_key.view()));
         auto retained = mutation.at(outer_key.view());
-        REQUIRE(retained.has_current_value());
+        // The key returns as a new member, without its old value (hgraph#2448).
+        REQUIRE_FALSE(retained.has_current_value());
+        auto  leaf = retained.as_dict().begin_mutation(t2).at(inner_key.view());
+        Value reference{TimeSeriesReference{target.view(t1)}};
+        REQUIRE(leaf.begin_mutation(t2).copy_value_from(reference.view()));
     }
 
     auto resurrected_view = handle.view(t2);

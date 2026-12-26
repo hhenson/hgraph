@@ -46,6 +46,11 @@ namespace hgraph
         /** Make the child for ``key`` passive, also once the producer has lost
             the key and ``at`` no longer reaches it. */
         void make_passive_at(const ValueView &key) const;
+        /** Make passive the child followed by ``slot`` because its key is
+            unequal to itself (NaN). After a move to another source ``slot`` can
+            hold an ordinary key: ``at_slot`` then reaches that key's child and
+            this the one followed by slot. Each is released on its own. */
+        void make_passive_at_slot(std::size_t slot) const;
         [[nodiscard]] Range<ValueView> keys() const &;
         Range<ValueView> keys() && = delete;
         [[nodiscard]] Range<TSInputView> values() const &;
