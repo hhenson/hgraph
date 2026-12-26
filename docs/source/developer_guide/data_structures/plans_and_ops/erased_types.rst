@@ -465,9 +465,7 @@ Standard containers*).
     targets.
 
 ``MutableSetView``
-    For a **mutable** set (``registry.mutable_set``) it adds ``add(key)``,
-    ``remove(key)`` and ``clear()`` through the ``MutableSetValueOps`` surface.
-    On a compact (immutable) set these throw.
+    Adds ``insert(key)``, ``remove(key)``.
 
 ``MutableMapView``
     For a **mutable** map (``ValueTypeFlags::Mutable``, from
@@ -479,14 +477,3 @@ Standard containers*).
     through the mutable view rather than through the ``key_set()`` accessor
     (which always returns a read-only ``SetView``). On a compact (immutable)
     map these throw.
-
-The mutation hooks of a mutable set and map take bare memory in the binding that
-the container stores. One schema can have several bindings: a Bundle with a
-subclass is a closed union in a conversion or a graph, and the exact struct in a
-canonical container. The views therefore borrow a key or value that has the
-stored binding, and convert any other through ``copy_assign_from`` of the stored
-binding (hgraph#2653). A value that the stored binding cannot hold, such as a
-subclass value for an exact struct, is refused and the container is unchanged.
-A plain Python ``dict``, ``set`` or ``list`` scalar is therefore stored in the
-bindings that its converted members have, not in the canonical ones, so a member
-keeps a subclass value in any of its fields.
