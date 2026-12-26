@@ -273,10 +273,11 @@ TEST_CASE("clearing or replacing a collection drops a NaN member", "[membership]
     }
     SECTION("dictionary clear with a live reference")
     {
+        const auto *refs = ts_type<TSD<Float, REF<TS<Int>>>>();
         TSOutput target{ts_type<TS<Int>>()};
         REQUIRE(target.view(at(0)).begin_mutation(at(0)).copy_value_from(Value{Int{5}}.view()));
         const Value reference{TimeSeriesReference{target.view(at(0))}};
-        run(ts_type<TSD<Float, REF<TS<Int>>>>(),
+        run(refs,
             [&](TSOutputView view) {
                 view.as_dict().begin_mutation(at(0)).set(nan.view(), reference.view());
                 REQUIRE(view.as_dict().size() == 1);
