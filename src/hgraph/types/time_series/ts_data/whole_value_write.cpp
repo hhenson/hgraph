@@ -141,7 +141,8 @@ namespace hgraph::detail
             // Only a forwarding link inside an existing child needs its
             // memory, so every other child is checked without a lookup.
             const auto kind = by_type.schema().kind;
-            if (dict.data == nullptr || (!by_type.ops().is_target_link && kind != TSTypeKind::TSB && kind != TSTypeKind::TSL))
+            if (dict.data == nullptr || (!by_type.ops().is_target_link && kind != TSTypeKind::TSB &&
+                                         kind != TSTypeKind::TSL && kind != TSTypeKind::TSD))
             {
                 return by_type;
             }

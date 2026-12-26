@@ -3436,6 +3436,43 @@ TEST_CASE("a whole list write checks forwarding dictionaries before writing or r
   }
 }
 
+TEST_CASE("nested dictionary writes follow an existing entry's forwarding link (hgraph#2430)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  const auto *number = schema_descriptor<TS<Int>>::ts_meta();
+  const auto *inner = schema_descriptor<CopyInner>::ts_meta();
+  const auto *outer = schema_descriptor<TSD<Int, CopyInner>>::ts_meta();
+  const auto endpoint = TSEndpointSchema::non_peered_dict(
+      outer, TSEndpointSchema::non_peered_dict(inner, TSEndpointSchema::peered(number)));
+  const Value one{Int{1}}, two{Int{2}};
+  TSData source = write_data(outer);
+  const auto from = source.view();
+  const auto row = copy_entry(from, 1, t1);
+  copy_put(row, 2, 42, t1);
+
+  for (const bool set_entry : {false, true}) {
+    CAPTURE(set_entry);
+    TSOutput leaf{number}, target{endpoint};
+    const auto to = target.data_view();
+    const auto nested = copy_entry(to, 1, t1);
+    static_cast<void>(copy_entry(nested, 2, t1));
+    const auto write = [&](DateTime now) {
+      if (set_entry) { to.as_dict().begin_mutation(now).set(one.view(), row.value()); }
+      else { static_cast<void>(to.begin_mutation(now).copy_value_from(from.value())); }
+    };
+    CHECK_THROWS_WITH(write(t2), Catch::Matchers::ContainsSubstring("requires a bound target output"));
+    CHECK_FALSE(to.modified(t2));
+    CHECK_FALSE(nested.modified(t2));
+    CHECK_FALSE(nested.as_dict().at(two.view()).has_current_value());
+
+    auto output = target.view(t3);
+    auto child = output.as_dict().at(one.view());
+    child.as_dict().at(two.view()).bind_forwarding_target(leaf.view(t3));
+    CHECK_NOTHROW(write(t3));
+    CHECK(leaf.data_view().modified(t3));
+    CHECK(leaf.data_view().value().equals(Value{Int{42}}.view()));
+  }
+}
+
 TEST_CASE("a move that a deeper dictionary refuses leaves the target unchanged (hgraph#2430)") {
   using DeepRow = TSB<"WriteDeepRow", Field<"b", TS<Int>>, Field<"d", TSD<Int, CopyInner>>>;
   using Deep = TSB<"WriteDeep", Field<"a", TS<Int>>, Field<"in", DeepRow>>;
