@@ -21,6 +21,7 @@
 
 #include "../time_series/detail/ts_input_seams.h"
 #include "../time_series/ts_data/ownership.h"
+#include "../time_series/ts_data/whole_value_write.h"
 
 #include <fmt/format.h>
 
@@ -44,6 +45,8 @@
 
 namespace hgraph::ts_data_plan_factory_detail
 {
+    using hgraph::detail::WholeValueWrite;
+
     namespace
     {
         [[nodiscard]] std::size_t dynamic_combine_hash(std::size_t seed, std::size_t value) noexcept
@@ -77,8 +80,8 @@ namespace hgraph::ts_data_plan_factory_detail
          * is opened lazily by the first mutation at a newer time, using the
          * same monotonic rule as the TSD slot store, and rolling it is what
          * invalidates and destroys the retained tail. Within one window a
-         * re-grow RESURRECTS the retained child with its payload intact,
-         * exactly as TSD reinsertion does.
+         * re-grow brings the retained child back without its old values,
+         * exactly as TSD reinsertion does (hgraph#2448).
          *
          * The physical extent is therefore ``max(live_size_, previous_size_)``
          * and the storage owns every element in it.
@@ -411,7 +414,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (modified_snapshot_) { modified_snapshot_->slots.remove(observer); }
             }
 
-            /** Grow the live list, constructing or resurrecting elements. */
+            /** Grow the live list, constructing elements or reusing retained ones. */
             void ensure_size(std::size_t size, TSRoleTypeRef element_type, DateTime modified_time)
             {
                 if (size <= this->size()) { return; }
@@ -560,7 +563,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     }
                     if (newly_bound) { element_type_ = {}; }
                 });
-                // Retained elements below `size` are RESURRECTED: the payload
+                // Retained elements below `size` come back in place: the child
                 // and its ordinal key are already constructed.
                 while (elements_.size() < size)
                 {
@@ -580,17 +583,25 @@ namespace hgraph::ts_data_plan_factory_detail
                     }
                 }
                 live_size_ = static_cast<std::int64_t>(size);
+                auto size_rollback = UnwindCleanupGuard([&] { live_size_ = static_cast<std::int64_t>(old_size); });
+                // A position grown again is a new member (hgraph#2448): the
+                // values it held before the cut go. It is live by now, so the
+                // delta names a position that lost its value.
+                for (std::size_t index = old_size; index < std::min(size, old_extent); ++index)
+                {
+                    detail::invalidate_replaced_value(TSDataView{element_type_, child_memory(index)}, delta_time());
+                }
                 if (modified_snapshot_ && !modified_snapshot_->slots.empty())
                 {
                     auto &slots = modified_snapshot_->slots;
                     std::size_t next = old_size;
                     auto rollback = UnwindCleanupGuard([&] {
                         while (next > old_size) { slots.notify_remove(--next); }
-                        live_size_ = static_cast<std::int64_t>(old_size);
                     });
                     while (next < size) { slots.notify_insert(next++); }
                     rollback.release();
                 }
+                size_rollback.release();
                 binding_rollback.release();
             }
 
@@ -1830,7 +1841,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     if (!source_value.has_value()) { continue; }
                     // The mutation view chooses the writer for the child's kind.
                     TSDataView child{state->element_type, target.child_memory(index)};
-                    if (child.begin_mutation(modified_time).copy_value_from(source_value))
+                    auto mutation = child.begin_mutation(modified_time);
+                    if (WholeValueWrite::write(mutation, source_value, WholeValueWrite::Mode::Copy))
                     {
                         target.record_child_modified(index, modified_time);
                     }
@@ -1868,11 +1880,6 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 const auto source_values = source.as_list();
                 auto      &target = storage(memory);
-                const auto &ops = child_ops(state->element_type);
-                if (ops.move_value_from_impl == &ts_data_detail::missing_move_value_from)
-                {
-                    throw std::logic_error("dynamic TSL move requires the child to support move_value_from");
-                }
                 const bool first_for_parent = target.tracking().last_modified_time != modified_time;
                 target.resize(source_values.size(), state->element_type, modified_time);
 
@@ -1880,19 +1887,12 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     auto source_value = source_values.at(index);
                     if (!source_value.has_value()) { continue; }
-                    void *data = target.child_memory(index);
-                    ValueView source_child{source_value.binding(), const_cast<void *>(source_value.data())};
-                    if (!ops.move_value_from_impl(ops.context, data, std::move(source_child), modified_time))
+                    TSDataView child{state->element_type, target.child_memory(index)};
+                    auto       mutation = child.begin_mutation(modified_time);
+                    if (WholeValueWrite::write(mutation, source_value, WholeValueWrite::Mode::Move))
                     {
-                        continue;
+                        target.record_child_modified(index, modified_time);
                     }
-                    auto *tracking = ops.mutable_tracking_impl(ops.context, data);
-                    if (tracking == nullptr) { throw std::logic_error("dynamic TSL child has no tracking record"); }
-                    if (!tracking->record_modified(modified_time))
-                    {
-                        throw std::logic_error("dynamic TSL child reported a duplicate modification");
-                    }
-                    target.record_child_modified(index, modified_time);
                 }
 
                 return first_for_parent;

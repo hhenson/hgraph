@@ -39,7 +39,7 @@ Accepted deviations (decision list, 2026-09-09)
 
 The differential parity campaign (``tools/parity``) reported 47 outstanding
 discrepancies against released hgraph 0.5.41. Each was decided individually on
-issue #810 as *accept*, *fix* or *discuss*. The thirty-two accepted here are
+issue #810 as *accept*, *fix* or *discuss*. The thirty-three accepted here are
 permanent: released behaviour this runtime deliberately does not reproduce.
 Thirteen came from #810; ``if_`` over an already-empty TSD joined them on
 2026-09-15 under the same no-change ruling as ``index_of``, and issue #819's
@@ -64,7 +64,9 @@ What a format string refuses joined with the fix of issue #2291.
 with the fix of issue #2345.
 The end of a daily window that crosses midnight joined with the fix of issue
 #2296, and lists that declare different bundle types and the range of a
-combined duration with the fix of issue #2585.
+combined duration with the fix of issue #2585. The ``switch_`` key
+that loses its value joined on 2026-12-22, from the owner's answer on
+hgl_spec#548.
 Every one of them is either bounded in
 ``tools/parity/known_divergences.json``, so the campaign exercises it and stops
 reporting it, or recorded below as out of the corpus's reach.
@@ -251,7 +253,7 @@ fingerprinted.
   Released hgraph removes each old target just before it writes the new one,
   source by source, so it can remove an entry that an earlier source has just
   written: ``{a: 1, b: 2}`` with keys going from ``{a: x, b: y}`` to
-  ``{a: y, b: x}`` leaves ``{x: 2}``. This runtime removes every old target
+  ``{a: y, b: x}`` leaves ``{x: 2}``. This runtime settles every old target
   first and publishes ``{x: 2, y: 1}`` (issue #2345). Losing a live entry is a
   defect of the released version. The generator keeps ``rekey`` targets
   constant and ``flip`` values disjoint, so no campaign reaches it. Pinned by
@@ -359,6 +361,13 @@ fingerprinted.
 - **A plain ``class P(CompoundScalar)`` with annotations.** Released hgraph
   requires ``@dataclass`` and otherwise raises ``P() takes no arguments``; this
   runtime constructs it.
+- **A ``switch_`` key that loses its value.** Released hgraph keeps the branch
+  running and its result valid, and a key that returns with the same value
+  continues the old branch. This runtime stops the branch and withdraws the
+  result, and starts a fresh branch when the key has a value again
+  (:doc:`nested_graphs`, "``switch_``"; hgraph#2464, owner's answer of
+  2026-12-22 on hgl_spec#548). Pinned by ``tests/cpp/test_switch.cpp`` and
+  ``python/tests/test_switch_key_validity.py``.
 - **A ``switch_`` branch parameter named ``key``.** A branch takes the switch
   key only when its **first** parameter is named ``key``, which is the rule
   :doc:`nested_graphs` documents. Released hgraph binds the name anywhere in the

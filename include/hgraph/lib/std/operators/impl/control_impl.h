@@ -882,7 +882,7 @@ namespace hgraph::stdlib
             if (!selected.valid()) { return; }
             auto reference = selected.value();
             if (out.valid() &&
-                out.value().checked_as<TimeSeriesReference>() == reference.checked_as<TimeSeriesReference>())
+                out.value().checked_as<TimeSeriesReference>().repeats(reference.checked_as<TimeSeriesReference>()))
             {
                 return;
             }
@@ -909,7 +909,7 @@ namespace hgraph::stdlib
             if (!selected.valid()) { return; }
             auto reference = selected.value();
             if (out.valid() &&
-                out.value().checked_as<TimeSeriesReference>() == reference.checked_as<TimeSeriesReference>())
+                out.value().checked_as<TimeSeriesReference>().repeats(reference.checked_as<TimeSeriesReference>()))
             {
                 return;
             }

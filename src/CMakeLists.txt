@@ -79,6 +79,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/time_series/ts_data/set_view.cpp
     hgraph/types/time_series/ts_data/storage.cpp
     hgraph/types/time_series/ts_data/types.cpp
+    hgraph/types/time_series/ts_data/whole_value_write.cpp
     hgraph/types/time_series/ts_data/window_view.cpp
     hgraph/types/time_series/ts_delta.cpp
     hgraph/types/time_series/ts_type_ref.cpp

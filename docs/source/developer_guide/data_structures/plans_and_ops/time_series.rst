@@ -22,14 +22,16 @@ application performs no schema-kind dispatch. ``Out<REF<S>>`` treats the
 mutation's false newly-modified result as a successful equal-designation no-op.
 
 A retained peer can expire without the REF being written (TS-23). The token
-then compares as empty, so equality alone would hide its withdrawal. A REF
-publisher calls ``TimeSeriesReference::release_expired_peers`` on the retained
-token before comparing. The call replaces each expired peer, including one
-nested in a composite, with a typed empty and reports that it did so; such a
-write records a tick even when the new designation compares equal. The
-publisher releases again after storing, so one withdrawal ticks once and later
-repeats stay quiet. Atomic REF storage and the prepared REF child projection's
-native route both do this.
+then compares as empty, so equality alone would hide its withdrawal. Atomic
+REF storage, and every publisher that suppresses a repeat before it writes, ask
+the retained token ``TimeSeriesReference::repeats``. It answers false while the
+token holds an expired peer, including one nested in a composite, so such a
+write records a tick even when the new designation compares equal
+(hgraph#2124). ``TimeSeriesReference::release_expired_peers`` replaces each
+expired peer with a typed empty after storing, so one withdrawal ticks once and
+later repeats stay quiet. REF storage does this, and so do the two publishers
+that write native memory: the prepared REF child projection and the structural
+REF publication.
 
 Terminology: TSOutput, TSInput, and TSData
 ------------------------------------------
@@ -404,10 +406,15 @@ TSData implementation families
     owned child tree and marks the slot not live, but retains the constructed
     key and child for the rest of the engine cycle. Reinsertion during that
     interval resurrects the same slot without allocating or reconstructing its
-    payload. Its delta bookkeeping is re-derived from the resurrected state:
-    the earlier removal is withdrawn, and a child modified in the current
-    window is reported modified again even though its once-per-window
-    modification record was already consumed. Conversely, removing a key that
+    child. The slot comes back and its values do not: a key added again is a
+    new member, so before the insert every part of the retained child that
+    holds a value is withdrawn at the current time (hgraph#2448). The output
+    then holds what the same writes give over two cycles, and a part the new
+    write leaves out reads as invalid and as having lost its value in this
+    cycle. The key set nets to no change. An operator must therefore not remove
+    a member that it means to keep: ``rekey`` first collects the targets its
+    sources give up and erases only those that no source takes in the same
+    cycle. Conversely, removing a key that
     was freshly inserted in the same evaluation reclaims its slot immediately
     instead of retaining it for the cycle, and when all per-cycle changes cancel
     to an empty net delta on an already-valid dictionary (or its key set), the
@@ -428,8 +435,9 @@ TSData implementation families
     size is the current length when it differs from the opening length.
     Truncated children are stopped at removal time and RETAINED for the rest of
     the delta window, so ``removed_values()`` can read their last value and a
-    re-grow inside the same window resurrects the same child, exactly as ``TSD``
-    reinsertion does. The next window roll invalidates their observers and only
+    re-grow inside the same window resurrects the same child without its old
+    values, exactly as ``TSD`` reinsertion does. A position that comes back and
+    is not written is in the delta's ``removed`` set. The next window roll invalidates their observers and only
     then destroys them; there is no separate retired-child side channel. Because
     a new index must be attributed to the delta window, growth needs an
     evaluation time: it goes through the timed ``resize`` /
@@ -1674,8 +1682,16 @@ unmodified and never-modified (TS-7). On a ``TSD``, a cancelled first write
 publishes nothing, so its ``invalidate`` in the same deferred evaluation
 leaves the link rewound and wakes no one (TIME-7). A ``TSS`` clear always
 publishes, so the same sequence on a set wakes the target and the link
-once each. These rules implement hgraph#2241 and hgraph#2245. Forwarded
-``TSB`` and ``TSL`` links remain hgraph#2196.
+once each. These rules implement hgraph#2241 and hgraph#2245.
+
+``TSB`` and ``TSL`` links follow their target's clock in the same way, also
+when the cancelled change is in a nested collection. A child's cancel bubbles
+through the bundle or list that owns it, which then rewinds each link that had
+followed it. When writers are chained (a ``switch_`` in a ``switch_``), a whole
+write goes from link to link and stamps each one, while a delta or a key edit
+lands on the producer. Every write therefore reconciles all links between the
+writer and the producer, and every node on the chain defers its notifications
+until the writing node finishes (hgraph#2196).
 
 A TSS instance can be **owning** — a TSS output written by a node — or
 **read-only** — a TSS view exposed by another container (see TSD).

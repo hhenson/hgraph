@@ -106,6 +106,9 @@ namespace hgraph
         /** Add or remove one key, returning true when the set delta changes. */
         [[nodiscard]] bool add(const ValueView &key);
         [[nodiscard]] bool remove(const ValueView &key);
+        /** Remove the live member in ``slot``, whatever its key: a NaN member
+            is not found by key. */
+        [[nodiscard]] bool remove_slot(std::size_t slot);
 
         /** Remove all currently live keys. */
         void clear();

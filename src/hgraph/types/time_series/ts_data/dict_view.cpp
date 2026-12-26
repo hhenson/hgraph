@@ -4,6 +4,7 @@
 #include <hgraph/types/value/value.h>
 
 #include "collection_materialization.h"
+#include "whole_value_write.h"
 
 #include <stdexcept>
 #include <utility>
@@ -418,9 +419,11 @@ namespace hgraph
 
     void TSDDataMutationView::set(const ValueView &key, const ValueView &value)
     {
-        auto child = at(key);
-        auto child_mutation = child.begin_mutation(current_mutation_time());
-        static_cast<void>(child_mutation.copy_value_from(value));
+        // A refused value must not leave a new key behind.
+        using detail::WholeValueWrite;
+        WholeValueWrite::require_entry_accepted(*this, key, value);
+        auto child = at(key).begin_mutation(current_mutation_time());
+        static_cast<void>(WholeValueWrite::write(child, value, WholeValueWrite::Mode::Copy));
     }
 
     bool TSDDataMutationView::erase(const ValueView &key)
@@ -431,32 +434,52 @@ namespace hgraph
         return result.changed;
     }
 
+    bool TSDDataMutationView::erase_slot(std::size_t slot)
+    {
+        const auto &ops    = dict_ops();
+        const auto  result = ops.remove_slot_impl(ops.context, mutation_.mutable_data(), slot, current_mutation_time());
+        apply_slot_mutation_result(mutation_, result);
+        return result.changed;
+    }
+
     void TSDDataMutationView::clear()
     {
-        std::vector<Value> current_keys;
-        for (const auto key : keys()) { current_keys.emplace_back(key); }
-        if (current_keys.empty())
+        // By slot: a NaN key equals no copy of itself (hgraph#2515).
+        std::vector<std::size_t> slots;
+        for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
+        {
+            if (slot_live(slot)) { slots.push_back(slot); }
+        }
+        if (slots.empty())
         {
             touch();
             return;
         }
-        for (const auto &key : current_keys) { static_cast<void>(erase(key.view())); }
+        for (const auto slot : slots) { static_cast<void>(erase_slot(slot)); }
     }
 
     namespace
     {
-        bool replacement_map_matches(const ValueTypeMetaData *source, const ValueTypeMetaData *target)
+        /** The live slots whose key ``source`` does not hold. */
+        std::vector<std::size_t> slots_missing_from(const TSDDataView &dict, const MapView &source,
+                                                    ValueTypeRef source_key)
         {
-            return source == target ||
-                   (source->try_value_kind() == ValueTypeKind::Map &&
-                    key_schemas_storage_equivalent(source->key_type, target->key_type) &&
-                    key_schemas_storage_equivalent(source->element_type, target->element_type));
+            std::vector<std::size_t> slots;
+            for (std::size_t slot = 0; slot < dict.slot_capacity(); ++slot)
+            {
+                if (dict.slot_live(slot) && !key_collection_contains(source, source_key, dict.key_at_slot(slot)))
+                {
+                    slots.push_back(slot);
+                }
+            }
+            return slots;
         }
 
         // A move may relocate only like representations. For a wrapped
         // payload, copy the concrete value without moving out of its owner.
         void replace_child(TSDataMutationView child, const ValueView &value, bool move)
         {
+            using detail::WholeValueWrite;
             // A present key can have no published child value (TS-19).
             if (!value.has_value())
             {
@@ -473,46 +496,34 @@ namespace hgraph
                     static_cast<void>(child.invalidate());
                     return;
                 }
-                static_cast<void>(child.copy_value_from(converted.view));
+                static_cast<void>(WholeValueWrite::write(child, converted.view, WholeValueWrite::Mode::Copy));
             }
-            else if (move)
+            else
             {
-                ValueView source_child{value.binding(), const_cast<void *>(value.data())};
-                static_cast<void>(child.move_value_from(std::move(source_child)));
+                static_cast<void>(
+                    WholeValueWrite::write(child, value, move ? WholeValueWrite::Mode::Move : WholeValueWrite::Mode::Copy));
             }
-            else { static_cast<void>(child.copy_value_from(value)); }
         }
     }
 
-    bool TSDDataMutationView::copy_value_from(const ValueView &source)
-    {
-        if (!source.has_value())
-        {
-            throw std::invalid_argument("TSDDataMutationView::copy_value_from requires a live source");
-        }
-        if (!replacement_map_matches(source.schema(), layout().value_binding.schema()))
-        {
-            throw std::invalid_argument("TSDDataMutationView::copy_value_from requires the map value schema");
-        }
+    bool TSDDataMutationView::copy_value_from(const ValueView &source) { return mutation_.copy_value_from(source); }
 
+    bool TSDDataMutationView::copy_accepted(const ValueView &source)
+    {
         auto source_map = source.as_map();
         const auto *map_ops = specialized_view_detail::checked_map_ops(source.binding(), "TSD replacement");
         const auto source_key = map_ops->element_binding(map_ops->context, source.data(), 0);
-        detail::validate_replacement_keys(source.schema()->key_type, layout().key_binding.schema(), source_map.keys());
         if (source_map.empty() && empty() && base().has_current_value()) { return false; }
         const bool newly_touched = !modified(current_mutation_time());
         if (source_map.empty() && empty()) { touch(); }
+        // Chosen before the writes: a NaN key is found neither in the source
+        // nor here, so the entry it held goes and the one written stays.
+        const auto removals = slots_missing_from(*this, source_map, source_key);
         for (const auto [key, value] : source_map.items())
         {
             replace_child(at(key).begin_mutation(current_mutation_time()), value, false);
         }
-
-        std::vector<Value> removals;
-        for (const auto key : keys())
-        {
-            if (!key_collection_contains(source_map, source_key, key)) { removals.emplace_back(key); }
-        }
-        for (const auto &key : removals) { static_cast<void>(erase(key.view())); }
+        for (const auto slot : removals) { static_cast<void>(erase_slot(slot)); }
 
         // A key that was already present and unset changes nothing.
         return newly_touched && modified(current_mutation_time());
@@ -523,48 +534,15 @@ namespace hgraph
         return move_value_from(source.view());
     }
 
-    bool TSDDataMutationView::move_value_from(ValueView source)
-    {
-        if (!source.has_value())
-        {
-            throw std::invalid_argument("TSDDataMutationView::move_value_from requires a live source");
-        }
-        if (!replacement_map_matches(source.schema(), layout().value_binding.schema()))
-        {
-            throw std::invalid_argument("TSDDataMutationView::move_value_from requires the map value schema");
-        }
-        if (!source.writable_payload())
-        {
-            throw std::invalid_argument("TSDDataMutationView::move_value_from requires writable source storage");
-        }
+    bool TSDDataMutationView::move_value_from(ValueView source) { return mutation_.move_value_from(std::move(source)); }
 
+    bool TSDDataMutationView::move_accepted(const ValueView &source)
+    {
         auto source_map = source.as_map();
         const auto *map_ops = specialized_view_detail::checked_map_ops(source.binding(), "TSD replacement");
         const auto source_key = map_ops->element_binding(map_ops->context, source.data(), 0);
-        detail::validate_replacement_keys(source.schema()->key_type, layout().key_binding.schema(), source_map.keys());
-        const auto &child_ops = layout().element_type.ops_ref();
-        if (child_ops.move_value_from_impl == &ts_data_detail::missing_move_value_from)
-        {
-            throw std::logic_error(
-                "TSDDataMutationView::move_value_from cannot relocate non-movable child TSData; update nested "
-                "time-series collections in place");
-        }
-        for (auto [key, value] : source_map.items())
-        {
-            if (!key.valid() || !value.valid())
-            {
-                throw std::invalid_argument("TSDDataMutationView::move_value_from requires live source entries");
-            }
-        }
 
-        std::vector<std::size_t> removals;
-        for (std::size_t slot = 0; slot < slot_capacity(); ++slot)
-        {
-            if (!slot_live(slot)) { continue; }
-            auto key = key_at_slot(slot);
-            if (!key_collection_contains(source_map, source_key, key)) { removals.push_back(slot); }
-        }
-
+        const auto removals = slots_missing_from(*this, source_map, source_key);
         if (source_map.empty() && empty() && base().has_current_value()) { return false; }
         const bool newly_touched = !modified(current_mutation_time());
         if (source_map.empty() && empty()) { touch(); }
@@ -583,15 +561,7 @@ namespace hgraph
             replace_child(child.begin_mutation(current_mutation_time()), value, true);
         }
 
-        for (const auto slot : removals)
-        {
-            const auto result = ops.remove_slot_impl(
-                ops.context,
-                mutation_.mutable_data(),
-                slot,
-                current_mutation_time());
-            apply_slot_mutation_result(mutation_, result);
-        }
+        for (const auto slot : removals) { static_cast<void>(erase_slot(slot)); }
 
         return newly_touched;
     }

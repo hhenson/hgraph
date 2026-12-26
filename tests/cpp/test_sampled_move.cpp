@@ -2,6 +2,8 @@
 // producer in the cycle in which the old producer resizes that list. The input
 // showed the list as it was before the cycle.
 
+#include "../../src/hgraph/types/time_series/detail/sampled_move.h"
+
 #include <hgraph/lib/std/std_operators.h>
 #include <hgraph/lib/testing/check_output.h>
 #include <hgraph/lib/testing/eval_node.h>
@@ -150,4 +152,13 @@ TEST_CASE("sampled move: a growing list is compared with its positions before th
         CHECK_OUTPUT(moved("0+12", "1+45", "0+23 1+56"),
                      values<Str>("12(+12-) copy 12", "23(+3-1) 56(+56-) copy 23 56"));
     }
+}
+
+TEST_CASE("An unstamped forwarding link shows its current producer at MIN_DT")
+{
+    using namespace hgraph;
+    const auto *schema = schema_descriptor<TSD<Int, TS<Int>>>::ts_meta();
+    TSOutput producer{schema}, link{TSEndpointSchema::peered(schema)};
+    link.view(MIN_DT).bind_forwarding_target(producer.view(MIN_DT));
+    CHECK(hgraph::detail::shown_before(link.data_view(), MIN_DT).data() == producer.data_view().data());
 }

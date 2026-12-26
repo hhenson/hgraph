@@ -113,7 +113,11 @@ a tick of the other key stays silent.
 A key unequal to itself (a NaN, or a composite holding one) is never found by
 key, in the index or on a producer. Its path has no key identity: it keeps its
 slot, as a positional child does, in a node apart from the keyed ones, and a
-retarget reads whatever that slot holds on the new producer.
+retarget reads whatever that slot holds on the new producer. When the slot
+holds an ordinary key, the positional path reads that key's sampled delta.
+A fresh ``at_slot(slot)`` then follows the ordinary key. To release the
+positional subscription independently, call
+``TSDInputView::make_passive_at_slot(slot)``.
 
 A slot path and a key path can therefore reach one element after a retarget,
 and so can the paths below them. The paths of a link share one scheduling
@@ -148,13 +152,16 @@ lost. ``[dict-key-scaling]`` measures the per-element cost of activation,
 retarget, first navigation, arrival and erase, the cost of a tick while a key
 is awaited, and the cost and retained bytes of a fresh key per retarget.
 
-A repoint of an interior forwarding link, one below the root, does not
-resubscribe the outer input (hgraph#2264): the path keeps its subscription on
-the previous producer, which can still wake the consumer, and the new
-producer's ticks do not. Values are not affected for a dictionary key. An
-active path that reads a key through such a link does not use its observed
-handle; every read resolves the key against the producer the link follows,
-at the cost of one path walk per read. Other active paths keep the handle.
+An active path can cross a forwarding link below the root, such as one field
+of an assembled bundle. That link moves on its own, without the input's own
+link moving. The path therefore registers with it as a follower does (P3): the
+trie node at the link holds one ``TSInputTargetLinkWatch`` for all active paths
+below it. When the link's producer changes, those paths are projected again
+onto the new producer, and the consumer wakes if one of them showed a value
+before the move or shows one after it. A path below several links holds a watch
+at each. The watch ends with the link, or when the input's trie is
+unsubscribed. An ordinary tick costs nothing extra, and a read uses the path's
+observed handle (hgraph#2264).
 
 For a growing list,
 the link also marks the branches waiting for a position, including when
@@ -249,6 +256,10 @@ stay in its follower list and keep the producer they show, with their own
 subscription to it, for the rest of that cycle (`GRF-25`_). No owner has to
 move downstream links before stopping an endpoint, which it cannot do across
 a ``REF`` boundary or for a consumer of higher rank (`GRF-27`_).
+A link inside a from-``REF`` alternative of the stopped graph is unbound at
+the stop. It records what it showed for the rest of that cycle
+(``TSInputTargetLinkStorage::retire``), so a consumer that moved to another
+branch still reports a nested set or dictionary against it (P4; hgraph#2482).
 
 A follower holds two things that can each go away, and each has one owner of
 its lifetime:

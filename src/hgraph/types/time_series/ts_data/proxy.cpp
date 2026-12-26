@@ -1491,8 +1491,8 @@ namespace hgraph
             [[nodiscard]] static std::size_t delta_hash(const void *context, const void *memory)
             {
                 const auto *state = ctx(context);
-                const auto seed = combine_hash(0, state->removed_set_binding.ops_ref().hash(memory));
-                return combine_hash(seed, state->modified_map_binding.ops_ref().hash(memory));
+                return container_ops_detail::composite_hash(state->removed_set_binding.ops_ref().hash(memory),
+                                                            state->modified_map_binding.ops_ref().hash(memory));
             }
 
             [[nodiscard]] static bool delta_equals(const void *context, const void *lhs, const void *rhs) noexcept
@@ -1633,19 +1633,37 @@ namespace hgraph
         }
         ~SourceChildNotifier() override
         {
+            if (alive != nullptr) { *alive = false; }
             if (observed.has_value()) { TSDataView{observed}.unsubscribe(this); }
         }
         void notify(DateTime time) override
         {
             if (!owner.subscribed_ || owner.source_suspended_) { return; }
-            // Wake only lookups for this reference position. Their later read
-            // reconciles the binding after all publications for the cycle.
+            // An observer can remove this slot or release the proxy; only the
+            // stack record then says whether this notifier survived.
+            bool  survived = true;
+            auto *outer    = std::exchange(alive, &survived);
+            auto  restore  = make_scope_exit([&]() noexcept {
+                if (survived) { alive = outer; }
+                else if (outer != nullptr) { *outer = false; }
+            });
+            // Wake the lookups for this reference position.
             owner.notify_key(owner.source_dict().key_at_slot(slot), time);
+            // The root pass of this time binds this write, unless it already
+            // ran: map_ inserts a key before its branch publishes the
+            // reference. Bind the new target here then, because an input that
+            // never reads the child would never hear from it (hgraph#2619).
+            if (survived && owner.subscribed_ && !owner.source_suspended_ && owner.source_time_ == time)
+            {
+                owner.refresh_stale_child(slot);
+            }
         }
         void source_invalidated(const TSDataTracking *) noexcept override { observed.reset(); }
         TSDProxy &owner;
         std::size_t slot;
         TSDataStorageRef<> observed;
+        /// The running notify's survival flag, when one is running.
+        bool *alive{nullptr};
     };
 
     void TSDProxy::subscribe_source_child(std::size_t slot)
@@ -2134,10 +2152,12 @@ namespace hgraph
         // collection and must remain visible through the proxy. Non-empty
         // sources retain the identity-sensitive suppression above.
         if (touched || dict.size() == 0) { mark_modified(modified_time); }
-        if (structure_pending_)
+        // A key added and removed in one evaluation leaves the flag set, but
+        // the source's key set did not change (hgraph#2371).
+        if (std::exchange(structure_pending_, false) &&
+            dict.key_set().base().last_modified_time() == modified_time)
         {
             mark_structure_modified(modified_time);
-            structure_pending_ = false;
         }
     }
 

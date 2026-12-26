@@ -181,12 +181,22 @@ namespace hgraph
         /**
          * Replace every expired peer in this retained token, including
          * NON_PEERED children, with a typed EMPTY. Returns true when one was
-         * released. ``operator==`` cannot see that change (TS-16), so a REF
-         * publisher calls this before comparing: a released peer is a
-         * withdrawal that has not been published. It calls it again after
-         * storing, so that one withdrawal ticks once.
+         * released. REF storage, and a publisher that writes its memory
+         * directly, call it after storing, so that one withdrawal ticks once.
          */
         bool release_expired_peers() noexcept;
+
+        /** True while this token holds a peer that has expired, at any depth. */
+        [[nodiscard]] bool holds_expired_peer() const noexcept;
+
+        /**
+         * True when publishing ``written`` over this retained token would
+         * change nothing. ``operator==`` alone cannot tell: an expired peer
+         * compares as empty (TS-16), but writing over it publishes a
+         * withdrawal that followers have not seen. Every REF publisher that
+         * suppresses a repeat asks this.
+         */
+        [[nodiscard]] bool repeats(const TimeSeriesReference &written) const noexcept;
 
         /**
          * Compare current designations with the same target schema. Expired

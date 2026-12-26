@@ -474,11 +474,7 @@ rule of its own any more (``wiring-type-carrier-sites`` is at zero):
   the schema of a class it has never seen through the annotation-schema
   resolver ``_types.py`` registers at import
   (``set_python_annotation_schema_resolver``), so ``const(Row(...))`` infers
-  the nominal Bundle, and builds a tuple in the realized type of its schema,
-  as a typed conversion does, so a field declared as a base class keeps a
-  subclass value (hgraph#2660), also where the tuple is a member of a dict, a
-  set or a list (hgraph#2653), while a tuple that holds one is still refused
-  (hgraph#2558); ``with_columns[Row]`` is the one subscript rule over a
+  the nominal Bundle; ``with_columns[Row]`` is the one subscript rule over a
   public signature that declares ``DEFAULT[ROW_1]``; ``getattr_[SCALAR: X]``
   is an ordinary named pin. A pin on a variable the public return
   annotation mentions makes that annotation, resolved, the requested output

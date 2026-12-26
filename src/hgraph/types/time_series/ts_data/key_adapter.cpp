@@ -861,8 +861,8 @@ namespace hgraph
 
             [[nodiscard]] static std::size_t delta_hash(const void *context, const void *memory)
             {
-                std::size_t seed = set_hash<AdapterSetSurface::Added>(context, memory);
-                return combine_hash(seed, set_hash<AdapterSetSurface::Removed>(context, memory));
+                return container_ops_detail::composite_hash(set_hash<AdapterSetSurface::Added>(context, memory),
+                                                            set_hash<AdapterSetSurface::Removed>(context, memory));
             }
 
             [[nodiscard]] static bool delta_equals(const void *context, const void *lhs, const void *rhs) noexcept
@@ -2169,8 +2169,8 @@ namespace hgraph
 
             [[nodiscard]] static std::size_t delta_hash(const void *context, const void *memory)
             {
-                const auto seed = combine_hash(0, set_hash<AdapterSetSurface::Removed>(context, memory));
-                return combine_hash(seed, map_hash<AdapterMapSurface::Modified>(context, memory));
+                return container_ops_detail::composite_hash(set_hash<AdapterSetSurface::Removed>(context, memory),
+                                                            map_hash<AdapterMapSurface::Modified>(context, memory));
             }
 
             [[nodiscard]] static bool delta_equals(const void *context, const void *lhs, const void *rhs) noexcept
@@ -2265,8 +2265,9 @@ namespace hgraph
 
             [[nodiscard]] static std::size_t key_set_delta_hash(const void *context, const void *memory)
             {
-                return combine_hash(set_hash<AdapterSetSurface::Added, true>(context, memory),
-                                    set_hash<AdapterSetSurface::Removed, true>(context, memory));
+                return container_ops_detail::composite_hash(
+                    set_hash<AdapterSetSurface::Added, true>(context, memory),
+                    set_hash<AdapterSetSurface::Removed, true>(context, memory));
             }
 
             [[nodiscard]] static bool key_set_delta_equals(const void *context,

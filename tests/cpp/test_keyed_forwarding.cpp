@@ -453,6 +453,84 @@ namespace
         }
     }
 
+    using SetBook = TSD<Int, TSS<Int>>;
+    using SetRefs = TSD<Int, REF<TSS<Int>>>;
+
+    struct PublishSetRefs
+    {
+        static void eval(In<"items", SetRefs> items, Out<SetRefs> out) {
+            const auto dict = items.base().as_dict();
+            for (const auto &key : dict.keys()) {
+                out.at(key.checked_as<Int>()).set(dict.at(key).value().checked_as<TimeSeriesReference>());
+            }
+        }
+    };
+
+    struct SwitchSetRefs
+    {
+        struct CopyDelta
+        {
+            static void eval(In<"items", SetBook> items, Out<SetBook> out) {
+                apply_delta(out.base(), capture_delta(items.base()).view());
+            }
+        };
+
+        template <bool First> struct Branch
+        {
+            static Port<SetBook> compose(Wiring &w, Port<SetBook> a, Port<SetBook> b) {
+                return wire<PublishSetRefs>(w, First ? a : b).as<SetBook>();
+            }
+        };
+        static Port<SetBook> compose(Wiring &w, Port<N> choice, Port<SetBook> a, Port<SetBook> b) {
+            const auto selected = wire<stdlib::switch_>(
+                w, choice, stdlib::switch_cases({{Value{Int{0}}, fn<Branch<true>>()},
+                                                 {Value{Int{1}}, fn<Branch<false>>()}}), a, b);
+            return wire<CopyDelta>(w, selected.as<SetBook>());
+        }
+    };
+
+    TEST_CASE("A copy of a switched reference dictionary sees the initial and replacement sets (#2482)",
+              "[keyed-forwarding]")
+    {
+        stdlib::register_standard_operators();
+        const auto first = dict_delta<Int, TSS<Int>>({{7, set_delta<Int>({1, 2}, {})}});
+        const auto second = dict_delta<Int, TSS<Int>>({{7, set_delta<Int>({2, 3}, {})}});
+        const auto change = dict_delta<Int, TSS<Int>>({{7, set_delta<Int>({3}, {1})}});
+        CHECK_OUTPUT(eval_node<SwitchSetRefs>(values<Int>(0, 1), values<Value>(first), values<Value>(second)),
+                     values<Value>(first, change));
+    }
+
+    struct LookupSet
+    {
+        static Port<REF<TSS<Int>>> compose(Wiring &w, NamedPort<"key", N>, Port<SetBook> source) {
+            return wire<stdlib::getitem_>(w, source, wire<stdlib::const_, N>(w, Int{0})).as<REF<TSS<Int>>>();
+        }
+    };
+
+    template <bool Slice> struct SkipFirstMappedSet
+    {
+        static Port<SetBook> compose(Wiring &w, Port<SetBook> keys, Port<SetBook> source) {
+            const auto mapped = wire<stdlib::map_>(w, fn<LookupSet>(), stdlib::pass_through(source),
+                                                   arg<"__keys__">(wire<stdlib::keys_>(w, keys).as<TSS<Int>>()))
+                                    .as<SetBook>();
+            if constexpr (Slice) { return wire<stdlib::slice_>(w, mapped, Int{1}, Int{-1}, Int{1}).as<SetBook>(); }
+            else { return wire<stdlib::drop>(w, mapped, Int{1}).as<SetBook>(); }
+        }
+    };
+
+    TEST_CASE("Skipping the first mapped set still subscribes to its reference (#2619)", "[keyed-forwarding]")
+    {
+        stdlib::register_standard_operators();
+        const auto add = [](Int key, std::initializer_list<Int> members) {
+            return dict_delta<Int, TSS<Int>>({{key, set_delta<Int>(members, {})}});
+        };
+        const auto keys = values<Value>(add(7, {0}));
+        const auto source = values<Value>(add(0, {1}), add(0, {2}), add(0, {4}), add(0, {5}));
+        const auto expected = values<Value>(none, add(7, {1, 2}), add(7, {4}), add(7, {5}));
+        CHECK_OUTPUT(eval_node<SkipFirstMappedSet<false>>(keys, source), expected);
+        CHECK_OUTPUT(eval_node<SkipFirstMappedSet<true>>(keys, source), expected);
+    }
+
     struct MappedForwardingRefChild
     {
         static Port<REF<Book>> compose(Wiring &w, Port<Book> item) {
@@ -946,6 +1024,67 @@ namespace
         CHECK(writer.last_modified_time() == prior);
         CHECK_FALSE(writer.delta_value().has_value());
         CHECK_FALSE(writer.as_dict().key_set().modified());
+    }
+
+    TEST_CASE("a cancelled write rewinds every link of a forwarding chain", "[keyed-forwarding]")
+    {
+        // A whole write goes link by link, a delta to the producer (hgraph#2196).
+        const auto run = [](const TSValueTypeMetaData *schema, const Value &start, const Value &more, const Value &undo) {
+            const auto next = MIN_ST + MIN_TD;
+            TSOutput   producer{schema}, near{TSEndpointSchema::peered(schema)}, far{TSEndpointSchema::peered(schema)};
+            apply_delta(producer.view(MIN_ST), start.view());
+            near.view(MIN_ST).bind_forwarding_target(producer.view(MIN_ST));
+            far.view(MIN_ST).bind_forwarding_target(near.view(MIN_ST));
+            const auto prior_near = near.view(MIN_ST).last_modified_time();
+            const auto prior_far  = far.view(MIN_ST).last_modified_time();
+            TSOutput   scratch{schema};
+            apply_delta(scratch.view(MIN_ST), start.view());
+            apply_delta(scratch.view(next), more.view());
+            const Value whole{scratch.view(next).value()};
+            auto        now = next;
+            for (const bool observed : {false, true})
+            {
+                CAPTURE(observed);
+                REQUIRE(far.view(now).begin_mutation(now).copy_value_from(whole.view()));
+                REQUIRE(producer.view(now).modified());
+                REQUIRE(near.view(now).modified());
+                REQUIRE(far.view(now).modified());
+                if (observed) { apply_observed_delta(far.view(now), undo.view()); }
+                else { apply_delta(far.view(now), undo.view()); }
+                CHECK_FALSE(producer.view(now).modified());
+                CHECK_FALSE(near.view(now).modified());
+                CHECK_FALSE(far.view(now).modified());
+                CHECK(near.view(now).last_modified_time() == prior_near);
+                CHECK(far.view(now).last_modified_time() == prior_far);
+                now += MIN_TD;
+            }
+            apply_delta(far.view(now), more.view());
+            CHECK(near.view(now).modified());
+            CHECK(far.view(now).modified());
+        };
+        SECTION("set")
+        {
+            run(ts_type<TSS<Int>>(), set_delta<Int>({5}, {}), set_delta<Int>({8}, {}), set_delta<Int>({}, {8}));
+        }
+        SECTION("dictionary")
+        {
+            run(book_schema(), dict_delta<Int, N>({}), dict_delta<Int, N>({{8, 8}}), dict_delta<Int, N>({}, {8}));
+        }
+        SECTION("list")
+        {
+            const auto       *schema = ts_type<TSL<TSS<Int>, 1>>();
+            TSOutput          scratch{schema};
+            std::vector<Value> deltas;
+            auto              now = MIN_ST;
+            for (const auto &delta : {set_delta<Int>({5}, {}), set_delta<Int>({8}, {}), set_delta<Int>({}, {8})})
+            {
+                const auto root = scratch.view(now);
+                apply_delta(root.indexed_child_at(0), delta.view());
+                deltas.emplace_back(root.delta_value());
+                now += MIN_TD;
+            }
+            run(schema, deltas[0], deltas[1], deltas[2]);
+        }
     }
 
     TEST_CASE("Keyed delta write-through requires a bound producer", "[keyed-forwarding]")

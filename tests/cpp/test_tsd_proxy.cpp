@@ -608,7 +608,8 @@ TEST_CASE("TSDProxy cache-style resync never rebuilds a pending removed child")
         auto mutation_source = source.view();
         auto mutation = mutation_source.as_dict().begin_mutation(t2);
         auto retained = mutation.at(key.view());
-        REQUIRE(retained.has_current_value());
+        // The key returns as a new member, without its old value (hgraph#2448).
+        REQUIRE_FALSE(retained.has_current_value());
     }
     auto resurrected_view = proxy.view();
     auto resurrected = resurrected_view.as_dict();
@@ -785,12 +786,17 @@ TEST_CASE("TSDProxy sparse value ticks do not check unrelated child identities")
         REQUIRE(counts.builds == 0);
         REQUIRE(counts.matches <= 1);
     }
-    SECTION("later writes in the same cycle are reconciled during delta traversal")
+    SECTION("later writes in the same cycle are bound when they are published")
     {
         Value second_key{key_count - 1};
         const auto second_slot = source_view.as_dict().find_slot(second_key.view());
         Value second_value{901};
+        counts = {};
         REQUIRE(source_view.as_dict().at(second_key.view()).begin_mutation(t2).copy_value_from(second_value.view()));
+        // The root wake was spent on the first write. A consumer that never
+        // reads the child still has to hear from it (hgraph#2619).
+        REQUIRE(counts.builds == 1);
+        REQUIRE(counts.matches == 0);
         counts = {};
         auto dict = proxy_view.as_dict();
         const auto first = std::min(slot, second_slot);
@@ -798,8 +804,8 @@ TEST_CASE("TSDProxy sparse value ticks do not check unrelated child identities")
         REQUIRE(dict.next_modified_slot() == first);
         REQUIRE(dict.next_modified_slot(first) == last);
         REQUIRE(dict.next_modified_slot(last) == TS_DATA_NO_CHILD_ID);
-        REQUIRE(counts.builds == 1);
-        REQUIRE(counts.matches <= 1);
+        REQUIRE(counts.builds == 0);
+        REQUIRE(counts.matches <= 2);
         REQUIRE(dict.at(second_key.view()).value().checked_as<std::int32_t>() == 901);
     }
     SECTION("modified-value ranges do not reconcile unrelated bindings")
@@ -1616,7 +1622,7 @@ TEST_CASE("TSDProxy cancelled inserts do not accumulate awaiting records", "[pro
     REQUIRE_FALSE(proxy_view.as_dict().contains(temporary.view()));
 }
 
-TEST_CASE("TSDProxy builds a fresh key retried in the same tick after its insert callback throws", "[proxy]")
+TEST_CASE("TSDProxy builds a fresh key retried in the same tick after an insert callback throws", "[proxy]")
 {
     using namespace hgraph;
 
@@ -1633,10 +1639,10 @@ TEST_CASE("TSDProxy builds a fresh key retried in the same tick after its insert
     const auto t1 = MIN_ST;
     const auto t2 = t1 + TimeDelta{1};
     auto proxy_view = proxy.view();
-    {
-        auto source_view = source.view();
-        bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1);
-    }
+    const bool throw_on_source = GENERATE(false, true);
+    CAPTURE(throw_on_source);
+    auto source_view = source.view();
+    if (!throw_on_source) { bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t1); }
 
     struct ThrowOnce final : SlotObserver
     {
@@ -1650,19 +1656,20 @@ TEST_CASE("TSDProxy builds a fresh key retried in the same tick after its insert
         void on_erase(std::size_t) override {}
         void on_clear() override {}
     } observer;
-    proxy_view.as_dict().key_set().subscribe_slot_observer(&observer);
-    auto detach = make_scope_exit([&] { proxy_view.as_dict().key_set().unsubscribe_slot_observer(&observer); });
-
     // The first key records t2 on the source root, so the retry below wakes nothing.
     {
-        auto source_view = source.view();
         auto mutation = source_view.as_dict().begin_mutation(t2);
         auto child = mutation.at(first.view());
         REQUIRE(child.begin_mutation(t2).copy_value_from(first.view()));
     }
+    // Bind before the throwing source observer. Only the timed key relay
+    // can settle the structure-only proxy's pending insert (hgraph#2175).
+    if (throw_on_source) { bind_tsd_proxy(proxy_view, source_view.as_dict(), &key_value_ops, nullptr, t2); }
+    auto keys = (throw_on_source ? source_view : proxy_view).as_dict().key_set();
+    keys.subscribe_slot_observer(&observer);
+    auto detach = make_scope_exit([&] { keys.unsubscribe_slot_observer(&observer); });
     observer.armed = true;
     {
-        auto source_view = source.view();
         auto mutation = source_view.as_dict().begin_mutation(t2);
         REQUIRE_THROWS_AS(mutation.at(second.view()), std::runtime_error);
         // The key is live; the retry finds it and writes the child at t2.

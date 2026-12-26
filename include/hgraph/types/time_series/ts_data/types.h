@@ -296,6 +296,10 @@ namespace hgraph
             }
             notify_many(modified_time);
         }
+        /** As ``notify``, for a caller that cannot deliver twice: an observer
+            that throws does not stop the others. The first failure is thrown
+            once every observer has been told. */
+        void notify_each(DateTime modified_time) const;
 
         /** Indexed membership subscriptions; keys may be absent from the set.
             Ordinary notify() does not visit these observers. */
@@ -305,6 +309,7 @@ namespace hgraph
         void unsubscribe_key(const ValueView &key, Notifiable *observer);
         void replace_key_observer(const ValueView &key, Notifiable *observer,
                                   Notifiable *replacement) noexcept;
+        /** Tells every observer and relay of ``key``, as ``notify_each``. */
         void notify_key(const ValueView &key, DateTime modified_time) const;
         /** A replacement of the whole source can affect every watched key. */
         void notify_keys(DateTime modified_time) const;

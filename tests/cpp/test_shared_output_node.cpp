@@ -289,3 +289,58 @@ TEST_CASE("shared output capture follows a source reference that retargets every
     auto capture_bundle_later = capture_input_later.as_bundle();
     CHECK(capture_bundle_later.at(0).active());
 }
+
+namespace
+{
+    struct SharedOutputBook
+    {
+        static void eval(Out<TSD<Int, TS<std::int32_t>>>) {}
+    };
+}
+
+TEST_CASE("shared output capture releases expired peers before retaining a withdrawal")
+{
+    using namespace hgraph;
+    const auto *number = schema_descriptor<TS<std::int32_t>>::ts_meta();
+    const auto path = "svc://prices/expired";
+    GraphBuilder builder;
+    builder.add_node(NodeBuilder{}.implementation<SharedOutputBook>());
+    builder.add_node(NodeBuilder{}.implementation<SharedOutputSource>());
+    builder.add_node(make_shared_output_capture_node(path, *number));
+    builder.add_node(make_shared_output_source_node(path, *number));
+    builder.add_edge(GraphEdge{.source_node = 1, .target_node = 2, .target_path = {0}});
+    builder.add_edge(GraphEdge{.source_node = 3, .target_node = 2, .target_path = {1}});
+
+    testing::MockGraphExecutor executor{builder};
+    auto graph = executor.view().graph();
+    const auto t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+    graph.start(t1);
+    graph.evaluate(t1);
+    const Value a{Int{1}}, b{Int{2}};
+    auto book = graph.node_at(0).output(t1);
+    auto entries = book.as_dict();
+    entries.begin_mutation(t1).set(a.view(), Value{std::int32_t{1}}.view());
+    entries.begin_mutation(t1).set(b.view(), Value{std::int32_t{2}}.view());
+    auto first = entries.at(a.view());
+    auto second = entries.at(b.view());
+    executor.set_evaluation_time(t2);
+    entries.begin_mutation(t2).clear();
+    // Removed slots still have storage until the next dictionary write.
+    executor.set_evaluation_time(t3);
+    REQUIRE(TimeSeriesReference{first}.is_empty());
+    auto capture = graph.node_at(2);
+    auto input = capture.input(t3);
+    auto fields = input.as_bundle();
+    fields.at(0).bind_output(first);
+    REQUIRE(capture.evaluate(t3));
+    auto retained = graph.node_at(3).state().checked_as<TimeSeriesReference>();
+    CHECK(retained.is_empty());
+    CHECK_FALSE(retained.release_expired_peers());
+    graph.evaluate(t3);
+    const auto t4 = t3 + MIN_TD;
+    executor.set_evaluation_time(t4);
+    fields.at(0).bind_output(second);
+    REQUIRE(capture.evaluate(t4));
+    CHECK(graph.node_scheduled_time(3) != t4);
+    graph.stop();
+}

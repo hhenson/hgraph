@@ -929,6 +929,47 @@ TEST_CASE("collections: rekey swaps targets that hold dictionaries")
                                                        {"y"s, dict_delta<Int, TS<Int>>({{1, 10}}, {2})}})));
 }
 
+TEST_CASE("collections: a rekey target that changes source keeps its unchanged inner keys (hgraph#2448)")
+{
+    using namespace hgraph;
+    using namespace hgraph::testing;
+    stdlib::register_standard_operators();
+    using Inner  = TSD<Int, TS<Int>>;
+    using Source = TSD<Int, Inner>;
+    const auto one = [](std::vector<Str> added, std::vector<Str> removed = {}) {
+        return set_delta<Str>(std::move(added), std::move(removed));
+    };
+    const auto a = dict_delta<Int, TS<Int>>({{1, 10}, {5, 50}});
+    const auto b = dict_delta<Int, TS<Int>>({{2, 20}, {5, 50}});
+    const auto a_to_b = dict_delta<Int, TS<Int>>({{2, 20}}, {1});
+    const auto b_to_a = dict_delta<Int, TS<Int>>({{1, 10}}, {2});
+    const auto sources = dict_delta<Int, Inner>({{1, a}, {2, b}});
+
+    // The set form swaps as the scalar form does.
+    CHECK_OUTPUT((eval_node<stdlib::rekey, Source, TSD<Int, TSS<Str>>>(
+                     values<Value>(sources, none),
+                     values<Value>(dict_delta<Int, TSS<Str>>({{1, one({"x"s})}, {2, one({"y"s})}}),
+                                   dict_delta<Int, TSS<Str>>({{1, one({"y"s}, {"x"s})}, {2, one({"x"s}, {"y"s})}})))),
+                 values<Value>(dict_delta<Str, Inner>({{"x"s, a}, {"y"s, b}}),
+                               dict_delta<Str, Inner>({{"x"s, a_to_b}, {"y"s, b_to_a}})));
+
+    // One target goes to a source that has no value: it leaves.
+    CHECK_OUTPUT((eval_node<stdlib::rekey, Source, TSD<Int, TS<Str>>>(
+                     values<Value>(sources, none),
+                     values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}, {2, "y"s}}),
+                                   dict_delta<Int, TS<Str>>({{1, "y"s}, {3, "x"s}}, {2})))),
+                 values<Value>(dict_delta<Str, Inner>({{"x"s, a}, {"y"s, b}}),
+                               dict_delta<Str, Inner>({{"y"s, b_to_a}}, {"x"s})));
+
+    // A source leaves and one mapped before to the same target joins. Its own
+    // tick is forwarded whole, and nothing of the old source stays.
+    CHECK_OUTPUT((eval_node<stdlib::rekey, Source, TSD<Int, TS<Str>>>(
+                     values<Value>(dict_delta<Int, Inner>({{1, a}}), dict_delta<Int, Inner>({{2, b}}, {1})),
+                     values<Value>(dict_delta<Int, TS<Str>>({{1, "x"s}, {2, "x"s}}), none))),
+                 values<Value>(dict_delta<Str, Inner>({{"x"s, a}}),
+                               dict_delta<Str, Inner>({{"x"s, dict_delta<Int, TS<Int>>({{2, 20}, {5, 50}}, {1})}})));
+}
+
 TEST_CASE("collections: unique flip keeps every live entry when values swap or shift")
 {
     using namespace hgraph;

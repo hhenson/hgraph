@@ -506,7 +506,9 @@ def switch_(key, cases, *args, reload_on_ticked=False, **kwargs):
 
     A key change stops and destroys the old branch, builds the selected branch,
     and repoints the output to it. Use ``DEFAULT`` as a fallback case. A branch
-    whose first parameter is named ``key`` receives the selector value.
+    whose first parameter is named ``key`` receives the selector value. When the
+    key loses its value the branch stops and the output becomes invalid; the
+    next value starts a fresh branch, even if it is the same as before.
 
     :param key: Live branch selector.
     :param cases: Mapping from selector values to graph callables; ``DEFAULT``

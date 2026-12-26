@@ -29,9 +29,13 @@ to-``REF`` alternative they do not rebuild or tick the proxy, because
 the reference identity remains the same.
 
 For from-``REF`` proxies, ``SourceChildNotifier`` observes each live source
-child and notifies only lookups for that key. Binding refresh stays lazy until
-the lookup reads the slot. This preserves later reference publications
-in a cycle after the source root has already notified. Removal detaches the
+child and notifies only lookups for that key. The root pass
+(``on_source_modified``) binds the children published before it. A child
+published later in the same cycle, such as the reference a ``map_`` branch
+writes after its key was inserted, gets no second root pass: its notifier
+rebinds that slot at once. An input that is active on the dictionary and never
+reads the child is then subscribed to the new target (hgraph#2619). Reads
+still reconcile a slot whose binding is stale. Removal detaches the
 observer before stopping the child; insertion reattaches it. Whole-source
 replacement and teardown detach all child observers. To-``REF`` proxies do not
 allocate these observers.

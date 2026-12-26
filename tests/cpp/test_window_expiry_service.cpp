@@ -598,11 +598,10 @@ TEST_CASE("dynamic window expiry follows the lifetime of a key and a growing lis
         CHECK_OUTPUT(eval_node<WindowGroupGraph>(values<Str>("4", drop, "7")),
                      values<Int>(1, -1, 1, none, none, 0));
     }
-    for (const Str revive : {"revive key", "revive lane"})
-    {
-        CAPTURE(revive);
-        CHECK_OUTPUT(eval_node<WindowGroupGraph>(values<Str>("4", revive)), values<Int>(1, 1, none, 0));
-    }
+    // A key or position that returns in the cycle of its removal is new: the
+    // old sample is gone at once, and its deadline wakes nobody (hgraph#2448).
+    CHECK_OUTPUT(eval_node<WindowGroupGraph>(values<Str>("4", "revive key")), values<Int>(1, -1));
+    CHECK_OUTPUT(eval_node<WindowGroupGraph>(values<Str>("4", "revive lane")), values<Int>(1, 0));
 }
 
 TEST_CASE("dynamic window expiry keeps a sibling armed when other keys and positions are removed")

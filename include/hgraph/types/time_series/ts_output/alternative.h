@@ -81,8 +81,10 @@ namespace hgraph::detail
          * whatever output the reference currently designates — outputs that
          * teardown order may destroy first. The lifecycle contract is that
          * ``stop`` releases these while every producer is still alive, so the
-         * store's destructor finds no live references. ``release_time`` is the
-         * stop-time evaluation time (must not be ``MIN_DT``).
+         * store's destructor finds no live references. A concrete
+         * ``release_time`` keeps on record, for the rest of that cycle, what
+         * each link showed (see ``TSInputTargetLinkStorage::retire``);
+         * ``MIN_DT`` keeps nothing.
          */
         void release_subscriptions(DateTime release_time) noexcept;
         [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;

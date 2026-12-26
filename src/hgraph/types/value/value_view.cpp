@@ -230,7 +230,10 @@ namespace hgraph
             if (!lhs.has_value() || !rhs.has_value()) return lhs.has_value() == rhs.has_value();
             const auto kind = target->try_value_kind();
             if (target->is_indirect() || left->is_indirect() || right->is_indirect() ||
-                (left->is_named_bundle() && right->is_named_bundle()) ||
+                // Only a named target compares by nominal type. An unnamed one
+                // takes the fields of either operand (hgraph#2165), as
+                // mapped_value_hash and assign_projected_value do.
+                (target->is_named_bundle() && left->is_named_bundle() && right->is_named_bundle()) ||
                 left->try_value_kind() != kind || right->try_value_kind() != kind)
                 return lhs.equals(rhs);
             if (kind == ValueTypeKind::Map) return semantic_map_equals(target->element_type, lhs, rhs);

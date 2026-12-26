@@ -133,9 +133,9 @@ namespace hgraph::detail
     {
         const auto *link = target_link_storage(endpoint);
         if (link == nullptr) { return endpoint.borrowed_ref(); }
-        return link->structural_transition_active() && link->structural_transition_time() == time
-                   ? link->previous_target_view()
-                   : link->producer_view();
+        // The record of a link that stopped in the cycle carries no stamp.
+        return time != MIN_DT && link->structural_transition_time() == time ? link->previous_target_view()
+                                                                           : link->producer_view();
     }
 
     SampledMove link_move(const TSInputTargetLinkStorage &link, DateTime time)

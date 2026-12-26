@@ -406,9 +406,9 @@ TEST_CASE("held nominal descriptors interoperate with canonical plain-field C++ 
   CHECK_OUTPUT(eval_node<HeldIntoCanonicalFieldForwardProvider>(values<Value>(tsb_delta<PlainHeld>(Int{7}))), values<Value>(tsb_delta<PlainCanonical>(Int{7})));
   CHECK_OUTPUT(eval_node<CanonicalIntoHeldFieldForwardProvider>(values<Value>(tsb_delta<PlainCanonical>(Int{7}))), values<Value>(tsb_delta<PlainHeld>(Int{7})));
   CHECK_THROWS_WITH(eval_node<HeldIntoCanonicalForwardProvider>(values<Value>(tsb_delta<PlainHeld>(Int{7}))),
-                    Catch::Matchers::ContainsSubstring("fixed TSData copy requires the parent value schema"));
+                    Catch::Matchers::ContainsSubstring("requires the parent value schema"));
   CHECK_THROWS_WITH(eval_node<CanonicalIntoHeldForwardProvider>(values<Value>(tsb_delta<PlainCanonical>(Int{7}))),
-                    Catch::Matchers::ContainsSubstring("fixed TSData copy requires the parent value schema"));
+                    Catch::Matchers::ContainsSubstring("requires the parent value schema"));
 }
 
 TEST_CASE("temporal Bundle matching preserves exact source value metadata", "[legacy-parent-copy]") {
@@ -416,7 +416,7 @@ TEST_CASE("temporal Bundle matching preserves exact source value metadata", "[le
   using namespace hgraph::testing;
   CHECK(time_series_schema_equivalent(schema_descriptor<PlainCanonical>::ts_meta(), schema_descriptor<PlainUnnamed>::ts_meta()));
   CHECK_THROWS_WITH(eval_node<CanonicalIntoUnnamedForwardProvider>(values<Value>(tsb_delta<PlainCanonical>(Int{7}))),
-                    Catch::Matchers::ContainsSubstring("fixed TSData copy requires the parent value schema"));
+                    Catch::Matchers::ContainsSubstring("requires the parent value schema"));
 }
 
 TEST_CASE("static generic held nominal markers resolve the same exact projection", "[held-nominal]") {

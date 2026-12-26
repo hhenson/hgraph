@@ -24,6 +24,7 @@ namespace hgraph::ts_data_seams
 }
 
 #include "../time_series/ts_data/ownership.h"
+#include "../time_series/ts_data/whole_value_write.h"
 
 #include <fmt/format.h>
 
@@ -45,6 +46,8 @@ namespace hgraph::ts_data_seams
 
 namespace hgraph::ts_data_plan_factory_detail
 {
+    using hgraph::detail::WholeValueWrite;
+
     [[nodiscard]] std::size_t combine_hash(std::size_t seed, std::size_t value) noexcept
     {
         seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U);
@@ -1644,7 +1647,8 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (!source_value.has_value()) { continue; }
                 // The mutation view chooses the writer for the child's kind.
                 TSDataView child{state->element_type(index), child_data(state, memory, index)};
-                if (child.begin_mutation(modified_time).copy_value_from(source_value))
+                auto mutation = child.begin_mutation(modified_time);
+                if (WholeValueWrite::write(mutation, source_value, WholeValueWrite::Mode::Copy))
                 {
                     fixed_record_child_modified(state, memory, index, modified_time);
                     newly_modified = true;
@@ -1691,35 +1695,15 @@ namespace hgraph::ts_data_plan_factory_detail
                 return true;
             }
 
-            for (std::size_t index = 0; index < state->element_count(); ++index)
-            {
-                auto source_value = source_values.at(index);
-                if (!source_value.has_value()) { continue; }
-                const auto &ops = child_ops(state->element_type(index));
-                if (ops.move_value_from_impl == &ts_data_detail::missing_move_value_from)
-                {
-                    throw std::logic_error(
-                        "fixed TSData move requires every child to support move_value_from");
-                }
-            }
-
             bool newly_modified = false;
             for (std::size_t index = 0; index < state->element_count(); ++index)
             {
                 auto source_value = source_values.at(index);
                 if (!source_value.has_value()) { continue; }
-                const auto child = state->element_type(index);
-                const auto &ops  = child_ops(child);
-                void       *data  = child_data(state, memory, index);
-                ValueView source_child{source_value.binding(), const_cast<void *>(source_value.data())};
-                if (ops.move_value_from_impl(ops.context, data, std::move(source_child), modified_time))
+                TSDataView child{state->element_type(index), child_data(state, memory, index)};
+                auto       mutation = child.begin_mutation(modified_time);
+                if (WholeValueWrite::write(mutation, source_value, WholeValueWrite::Mode::Move))
                 {
-                    auto *tracking = ops.mutable_tracking_impl(ops.context, data);
-                    if (tracking == nullptr) { throw std::logic_error("fixed TSData child has no tracking record"); }
-                    if (!tracking->record_modified(modified_time))
-                    {
-                        throw std::logic_error("fixed TSData child reported a duplicate modification");
-                    }
                     fixed_record_child_modified(state, memory, index, modified_time);
                     newly_modified = true;
                 }

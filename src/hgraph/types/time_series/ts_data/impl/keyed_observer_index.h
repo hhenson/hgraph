@@ -4,6 +4,7 @@
 #include <hgraph/types/time_series/ts_data/types.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_hash.h>
+#include <hgraph/util/scope.h>
 #include <ankerl/unordered_dense.h>
 
 namespace hgraph::detail
@@ -124,14 +125,24 @@ namespace hgraph::detail
         }
         void notify(const ValueView &key, DateTime time)
         {
+            // A key change is relayed once, so an observer that throws must
+            // not stop the others from hearing of it (hgraph#2175).
+            FirstExceptionRecorder failure;
             // Resolve before callbacks: a callback can erase or rehash keys.
             auto it = keys.find(key);
             if (it != keys.end())
             {
                 Pin pin{it->second.get()};
-                static_cast<void>(pin.bucket->record_modified(time));
+                if (time > pin.bucket->last_modified_time)
+                {
+                    pin.bucket->last_modified_time = time;
+                    failure.capture([&] { pin.bucket->observers.notify_each(time); });
+                }
             }
-            visit_relays([&](KeyedNotifiable &relay) { relay.key_modified(key, time); });
+            visit_relays([&](KeyedNotifiable &relay) {
+                failure.capture([&] { relay.key_modified(key, time); });
+            });
+            failure.rethrow_if_any();
         }
         void notify_all(DateTime time)
         {
