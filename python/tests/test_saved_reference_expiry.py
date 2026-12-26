@@ -68,3 +68,32 @@ def test_saved_ref_to_reduce_output_survives_branch_slot_reuse_and_overwrite():
         [True, False, False, True, False],
         [0, 1, 2, 3, 4],
     ) == [10, 10, -1, 10, 50]
+
+
+HeldRefs = hg.TSD[str, hg.REF[hg.TS[int]]]
+
+
+@hg.compute_node(active=("step",), valid=("step",))
+def _hold_ref(step: hg.TS[int], selected: hg.REF[hg.TS[int]]) -> HeldRefs:
+    return {"held": selected.value}
+
+
+@hg.compute_node
+def _names_an_output(held: hg.REF[hg.TS[int]]) -> hg.TS[bool]:
+    return not held.value.is_empty
+
+
+@hg.graph
+def _follow_held_ref(values: Book, step: hg.TS[int]) -> hg.TS[bool]:
+    return _names_an_output(_hold_ref(step, values[1])["held"])
+
+
+def test_a_reference_child_written_from_python_withdraws_an_expired_reference_once():
+    # Key 1 leaves in cycle 2 and its slot is reclaimed in cycle 3. The held
+    # reference then compares as empty, so the first empty write must still
+    # publish the withdrawal, and the second is quiet (hgraph#2124).
+    assert eval_node(
+        _follow_held_ref,
+        [{1: 10}, {1: hg.REMOVE}, {2: 20}, None, None],
+        [0, None, None, 1, 1],
+    ) == [True, None, None, False, None]
