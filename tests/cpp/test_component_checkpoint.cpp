@@ -766,6 +766,15 @@ TEST_CASE("component checkpoint validates revision and recovery interval before 
     REQUIRE(completed);
     const auto prior = *completed;
     starts.clear();
+    auto foreign = prior;
+    foreign.component_id = "previous-strategy";
+    configure_component_recovery(context.state().view(), {
+        .component_id = "strategy", .load = [&] { return std::optional{foreign}; },
+        .commit = [](const auto &) { FAIL("refused checkpoint committed"); }});
+    CHECK_THROWS_WITH(eval_node_with_options<Component>(interval(1, 2), values<Int>(2)),
+                      Catch::Matchers::ContainsSubstring("image of 'previous-strategy' cannot be loaded into component 'strategy'") &&
+                      Catch::Matchers::ContainsSubstring("Nothing was restored. Start without the image"));
+    CHECK(starts.empty());
     configure_component_recovery(context.state().view(), {
         .component_id = "strategy", .revision = "2", .load = [&] { return std::optional{prior}; },
         .commit = [](const auto &) {}});

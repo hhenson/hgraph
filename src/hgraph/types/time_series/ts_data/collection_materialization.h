@@ -64,7 +64,7 @@ namespace hgraph::detail
     inline void insert_projected_key(SetBuilder &builder, ValueTypeRef binding, const ValueView &key)
     {
         ConvertedKeyView converted;
-        if (!try_convert_key_for_lookup(converted, binding, key))
+        if (!convert_key(converted, binding, key))
             throw std::invalid_argument("cannot represent projected set element");
         builder.insert_copy(converted.view.data());
     }
@@ -179,7 +179,7 @@ namespace hgraph::detail
                                    const ValueView &key, const ValueView &value, const TSValueTypeMetaData *series)
     {
         ConvertedKeyView converted;
-        if (!try_convert_key_for_lookup(converted, key_type, key))
+        if (!convert_key(converted, key_type, key))
             throw std::invalid_argument("cannot represent projected map key");
         const auto *key_data = converted.view.data();
         if (!value.has_value()) { builder.set_item_unset(key_data); return; }

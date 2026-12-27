@@ -115,6 +115,7 @@ set(HGRAPH_RUNTIME_SOURCES
     hgraph/types/value/json_codec.cpp
     hgraph/types/value/python_repr.cpp
     hgraph/types/value/native_value.cpp
+    hgraph/types/value/key_conversion.cpp
     hgraph/types/value/value_view.cpp
     hgraph/types/value/value_conversion.cpp
     hgraph/types/value/value_type_ref.cpp

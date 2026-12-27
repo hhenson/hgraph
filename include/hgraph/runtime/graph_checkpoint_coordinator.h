@@ -59,6 +59,9 @@ namespace hgraph
          * ``released``: what an image of 0.9.41 must match, which differs where
          * a constant is read another way now (``NodeCheckpointIdentity::present_signature``). */
         [[nodiscard]] GraphCheckpointImage shape(const GraphView &graph, bool released = false);
+        /** Scalar classes and fields implicated by a change in the selected
+         * nodes, for diagnostics before any state is imported. */
+        [[nodiscard]] std::string scalar_mismatch(const GraphView &graph, const GraphCheckpointImage &saved) const;
         /** The owned image at ``graph.evaluation_time()``, a completed cycle. */
         [[nodiscard]] GraphCheckpointImage capture(const GraphView &graph);
         /** Import ``image`` into the unstarted ``graph``. Every restored

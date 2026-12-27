@@ -495,6 +495,17 @@ namespace hgraph::python_bridge
                 .cache_beneficial       = &python_cache_beneficial,
                 .bundle_storage_binding = &python_bundle_storage_binding,
                 .python_bundle_schema   = &is_python_bundle_schema,
+                .python_bundle_storage  = &is_python_bundle_storage,
+                .excluded_from_comparison = [](const ValueTypeMetaData *schema, const char *name) {
+                    nb::gil_scoped_acquire gil;
+                    const auto &classes = bundle_class_info_registry();
+                    const auto found = classes.find(schema);
+                    if (found == classes.end()) { return false; }
+                    auto fields = nb::getattr(found->second.type, "__dataclass_fields__", nb::none());
+                    if (!nb::isinstance<nb::dict>(fields)) { return false; }
+                    auto field = fields.attr("get")(name);
+                    return !field.is_none() && !nb::cast<bool>(field.attr("compare"));
+                },
                 .retained_binding_for   = &python_retained_binding_for,
                 .python_holder_plan     = [] { return &MemoryUtils::plan_for<PythonValueHolder>(); },
                 .clear_retained_bindings = &clear_python_retained_bindings,

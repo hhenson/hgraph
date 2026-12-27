@@ -7,6 +7,7 @@
 #include <hgraph/types/value/container_ops.h>
 #include <hgraph/types/value/specialized_views.h>
 #include <hgraph/types/value/value_ops.h>
+#include <hgraph/util/scope.h>
 
 #include <hgraph/types/value/value_range.h>
 #include <hgraph/types/value/value_view.h>
@@ -111,14 +112,47 @@ namespace hgraph
             return seed;
         }
 
-        inline bool list_equals(const void *, const void *lhs, const void *rhs) noexcept
+        // Only used when two compact values carry different child bindings.
+        // Keep the ordinary same-layout loops on their direct ops path.
+        template <typename Storage>
+        ValueView item_view(const Storage &items, std::size_t index)
+        {
+            return ValueView{items.element_binding(), items.element_set(index) ? items.element_at(index) : nullptr};
+        }
+
+        template <typename Storage>
+        bool equal_items(const Storage &a, const Storage &b)
+        {
+            for (std::size_t i = 0; i < a.size(); ++i)
+            {
+                if (!item_view(a, i).equals(item_view(b, i))) { return false; }
+            }
+            return true;
+        }
+
+        template <typename Storage>
+        std::partial_ordering compare_items(const Storage &a, const Storage &b) noexcept
+        {
+            for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i)
+            {
+                const auto order = item_view(a, i).compare(item_view(b, i));
+                if (order != 0) { return order; }
+            }
+            return a.size() <=> b.size();
+        }
+
+        HGRAPH_EXPORT bool equal_set_storage(const SetStorage &a, const SetStorage &b);
+        HGRAPH_EXPORT bool equal_map_storage(const MapStorage &a, const MapStorage &b);
+        HGRAPH_EXPORT bool equal_map_key_storage(const MapStorage &a, const MapStorage &b);
+
+        inline bool list_equals(const void *, const void *lhs, const void *rhs)
         {
             const auto *a = static_cast<const ListStorage *>(lhs);
             const auto *b = static_cast<const ListStorage *>(rhs);
             if (a == nullptr || b == nullptr) { return a == b; }
             if (a->size() != b->size()) { return false; }
             if (a->element_binding() == nullptr || b->element_binding() == nullptr) { return false; }
-            if (a->element_binding() != b->element_binding()) { return false; }
+            if (a->element_binding() != b->element_binding()) { return equal_items(*a, *b); }
             const auto element_binding = a->element_binding();
             const auto &ops = element_binding.ops_ref();
             for (std::size_t i = 0; i < a->size(); ++i)
@@ -140,7 +174,7 @@ namespace hgraph
             const auto a_binding = a->element_binding();
             const auto b_binding = b->element_binding();
             if (const auto order = value_ops_detail::null_order(a_binding, b_binding)) { return *order; }
-            if (a_binding != b_binding) { return std::partial_ordering::unordered; }
+            if (a_binding != b_binding) { return compare_items(*a, *b); }
 
             const auto &ops = a_binding.ops_ref();
             const auto  n   = std::min(a->size(), b->size());
@@ -217,14 +251,14 @@ namespace hgraph
             return seed;
         }
 
-        inline bool cyclic_buffer_equals(const void *, const void *lhs, const void *rhs) noexcept
+        inline bool cyclic_buffer_equals(const void *, const void *lhs, const void *rhs)
         {
             const auto *a = static_cast<const CyclicBufferStorage *>(lhs);
             const auto *b = static_cast<const CyclicBufferStorage *>(rhs);
             if (a == nullptr || b == nullptr) { return a == b; }
             if (a->size() != b->size()) { return false; }
             if (a->element_binding() == nullptr || b->element_binding() == nullptr) { return false; }
-            if (a->element_binding() != b->element_binding()) { return false; }
+            if (a->element_binding() != b->element_binding()) { return equal_items(*a, *b); }
             const auto element_binding = a->element_binding();
             const auto &ops = element_binding.ops_ref();
             for (std::size_t i = 0; i < a->size(); ++i)
@@ -246,7 +280,7 @@ namespace hgraph
             const auto a_binding = a->element_binding();
             const auto b_binding = b->element_binding();
             if (const auto order = value_ops_detail::null_order(a_binding, b_binding)) { return *order; }
-            if (a_binding != b_binding) { return std::partial_ordering::unordered; }
+            if (a_binding != b_binding) { return compare_items(*a, *b); }
 
             const auto &ops = a_binding.ops_ref();
             const auto  n   = std::min(a->size(), b->size());
@@ -299,14 +333,14 @@ namespace hgraph
             return seed;
         }
 
-        inline bool queue_equals(const void *, const void *lhs, const void *rhs) noexcept
+        inline bool queue_equals(const void *, const void *lhs, const void *rhs)
         {
             const auto *a = static_cast<const QueueStorage *>(lhs);
             const auto *b = static_cast<const QueueStorage *>(rhs);
             if (a == nullptr || b == nullptr) { return a == b; }
             if (a->size() != b->size()) { return false; }
             if (a->element_binding() == nullptr || b->element_binding() == nullptr) { return false; }
-            if (a->element_binding() != b->element_binding()) { return false; }
+            if (a->element_binding() != b->element_binding()) { return equal_items(*a, *b); }
             const auto element_binding = a->element_binding();
             const auto &ops = element_binding.ops_ref();
             for (std::size_t i = 0; i < a->size(); ++i)
@@ -328,7 +362,7 @@ namespace hgraph
             const auto a_binding = a->element_binding();
             const auto b_binding = b->element_binding();
             if (const auto order = value_ops_detail::null_order(a_binding, b_binding)) { return *order; }
-            if (a_binding != b_binding) { return std::partial_ordering::unordered; }
+            if (a_binding != b_binding) { return compare_items(*a, *b); }
 
             const auto &ops = a_binding.ops_ref();
             const auto  n   = std::min(a->size(), b->size());
@@ -378,14 +412,14 @@ namespace hgraph
             return result;
         }
 
-        inline bool set_equals(const void *, const void *lhs, const void *rhs) noexcept
+        inline bool set_equals(const void *, const void *lhs, const void *rhs)
         {
             const auto *a = static_cast<const SetStorage *>(lhs);
             const auto *b = static_cast<const SetStorage *>(rhs);
             if (a == nullptr || b == nullptr) { return a == b; }
             if (a->size() != b->size()) { return false; }
             if (a->element_binding() == nullptr || b->element_binding() == nullptr) { return false; }
-            if (a->element_binding() != b->element_binding()) { return false; }
+            if (a->element_binding() != b->element_binding()) { return equal_set_storage(*a, *b); }
             for (std::size_t i = 0; i < a->size(); ++i)
             {
                 if (!b->contains(a->element_at(i))) { return false; }
@@ -402,12 +436,11 @@ namespace hgraph
             const auto a_binding = a->element_binding();
             const auto b_binding = b->element_binding();
             if (const auto order = value_ops_detail::null_order(a_binding, b_binding)) { return *order; }
-            if (a_binding != b_binding) { return std::partial_ordering::unordered; }
-
-            if (a->size() < b->size()) { return std::partial_ordering::less; }
-            if (a->size() > b->size()) { return std::partial_ordering::greater; }
-            return set_equals(nullptr, lhs, rhs) ? std::partial_ordering::equivalent
-                                                 : std::partial_ordering::unordered;
+            if (a->size() != b->size()) { return a->size() <=> b->size(); }
+            return fallback_on_exception(std::partial_ordering::unordered, [&] {
+                return set_equals(nullptr, lhs, rhs) ? std::partial_ordering::equivalent
+                                                          : std::partial_ordering::unordered;
+            });
         }
 
 inline std::string set_to_string(const void *, const void *memory)
@@ -451,7 +484,7 @@ inline std::string set_to_string(const void *, const void *memory)
             return result;
         }
 
-        inline bool map_equals(const void *, const void *lhs, const void *rhs) noexcept
+        inline bool map_equals(const void *, const void *lhs, const void *rhs)
         {
             const auto *a = static_cast<const MapStorage *>(lhs);
             const auto *b = static_cast<const MapStorage *>(rhs);
@@ -464,7 +497,7 @@ inline std::string set_to_string(const void *, const void *memory)
             }
             if (a->key_binding() != b->key_binding() || a->value_binding() != b->value_binding())
             {
-                return false;
+                return equal_map_storage(*a, *b);
             }
             const auto value_binding = a->value_binding();
             const auto &val_ops = value_binding.ops_ref();
@@ -496,15 +529,11 @@ inline std::string set_to_string(const void *, const void *memory)
             const auto a_key_binding = a->key_binding();
             const auto b_key_binding = b->key_binding();
             if (const auto order = value_ops_detail::null_order(a_key_binding, b_key_binding)) { return *order; }
-            if (a_key_binding != b_key_binding) { return std::partial_ordering::unordered; }
-
-            const auto a_value_binding = a->value_binding();
-            const auto b_value_binding = b->value_binding();
-            if (const auto order = value_ops_detail::null_order(a_value_binding, b_value_binding)) { return *order; }
-            if (a_value_binding != b_value_binding) { return std::partial_ordering::unordered; }
-
-            return map_equals(nullptr, lhs, rhs) ? std::partial_ordering::equivalent
-                                                 : std::partial_ordering::unordered;
+            if (const auto order = value_ops_detail::null_order(a->value_binding(), b->value_binding())) { return *order; }
+            return fallback_on_exception(std::partial_ordering::unordered, [&] {
+                return map_equals(nullptr, lhs, rhs) ? std::partial_ordering::equivalent
+                                                          : std::partial_ordering::unordered;
+            });
         }
 
 inline std::string map_to_string(const void *, const void *memory)
@@ -746,14 +775,14 @@ inline std::string map_to_string(const void *, const void *memory)
             }
             return result;
         }
-        inline bool map_key_adapter_equals(const void *, const void *lhs, const void *rhs) noexcept
+        inline bool map_key_adapter_equals(const void *, const void *lhs, const void *rhs)
         {
             const auto *a = static_cast<const MapStorage *>(lhs);
             const auto *b = static_cast<const MapStorage *>(rhs);
             if (a == nullptr || b == nullptr) { return a == b; }
             if (a->size() != b->size()) { return false; }
             if (a->key_binding() == nullptr || b->key_binding() == nullptr) { return false; }
-            if (a->key_binding() != b->key_binding()) { return false; }
+            if (a->key_binding() != b->key_binding()) { return equal_map_key_storage(*a, *b); }
             for (std::size_t i = 0; i < a->size(); ++i)
             {
                 if (!b->contains(a->key_at(i))) { return false; }
@@ -769,12 +798,11 @@ inline std::string map_to_string(const void *, const void *memory)
             const auto a_binding = a->key_binding();
             const auto b_binding = b->key_binding();
             if (const auto order = value_ops_detail::null_order(a_binding, b_binding)) { return *order; }
-            if (a_binding != b_binding) { return std::partial_ordering::unordered; }
-
-            if (a->size() < b->size()) { return std::partial_ordering::less; }
-            if (a->size() > b->size()) { return std::partial_ordering::greater; }
-            return map_key_adapter_equals(nullptr, lhs, rhs) ? std::partial_ordering::equivalent
-                                                             : std::partial_ordering::unordered;
+            if (a->size() != b->size()) { return a->size() <=> b->size(); }
+            return fallback_on_exception(std::partial_ordering::unordered, [&] {
+                return map_key_adapter_equals(nullptr, lhs, rhs) ? std::partial_ordering::equivalent
+                                                          : std::partial_ordering::unordered;
+            });
         }
 inline std::string map_key_adapter_to_string(const void *, const void *memory)
         {

@@ -216,6 +216,11 @@ register_python_bundle_binding(const ValueTypeMetaData *schema);
 [[nodiscard]] HGRAPH_EXPORT bool
 is_python_bundle_schema(const ValueTypeMetaData *schema) noexcept;
 
+/** Whether ``type`` stores the Python object itself, not only its fields. Takes
+    no lock: values are compared while a graph runs. */
+[[nodiscard]] HGRAPH_EXPORT bool
+is_python_bundle_storage(ValueTypeRef type) noexcept;
+
 /** True when ``binding`` is one of the Python-owned Bundle realizations. */
 [[nodiscard]] HGRAPH_EXPORT bool
 is_python_bundle_binding(ValueTypeRef binding) noexcept;

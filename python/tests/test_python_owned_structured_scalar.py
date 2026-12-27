@@ -772,7 +772,8 @@ def test_python_owned_hash_failure_uses_identity_equality_too():
     ) == [first, None, equal_but_distinct]
 
 
-def test_python_equality_exceptions_cross_the_bridge():
+@pytest.mark.parametrize("boxed", [False, True], ids=["typed", "object"])
+def test_python_equality_exceptions_cross_the_bridge(boxed):
     @dataclass(frozen=True, eq=False)
     class Explosive:
         value: int
@@ -780,8 +781,10 @@ def test_python_equality_exceptions_cross_the_bridge():
         def __eq__(self, other):
             raise ValueError("equality exploded")
 
+    scalar = object if boxed else Explosive
+
     @graph
-    def same(lhs: TS[Explosive], rhs: TS[Explosive]) -> TS[bool]:
+    def same(lhs: TS[scalar], rhs: TS[scalar]) -> TS[bool]:
         return eq_(lhs, rhs)
 
     with pytest.raises(Exception, match="equality exploded"):
