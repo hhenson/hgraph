@@ -264,8 +264,10 @@ then changes, so recovery refuses a checkpoint that contains the extra node
   with a `dict[str, Rate]` field.
 - A plain dataclass with a polymorphic field, when two instances differ only in
   fields excluded by `compare=False` or ignored by the class's own `__eq__`.
-  Python equality now applies across layouts as well. Distinct unhashable
-  objects still retain separate identities.
+  Python equality now applies across layouts. If either instance is unhashable
+  or its `__hash__` raises, only the same object compares equal. When comparing
+  tuples, two distinct such instances give an unordered result even if
+  `__eq__` returns true. Comparison stops at that item.
 
 The check runs before restore. The error names the saved and target components
 and points to the scalar class and relevant field, such as `Row.row` or

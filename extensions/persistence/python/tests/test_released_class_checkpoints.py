@@ -18,6 +18,7 @@ import dataclasses
 import functools
 import json
 import sys
+from itertools import count
 from pathlib import Path
 
 import hgraph as hg
@@ -216,18 +217,18 @@ LOCATION = {
     "plain-custom-eq": "Custom",
 }
 CASES = LOADED | REFUSED
+_REGISTRATIONS = count()
 
 
 def _class_of(name):
-    """The class of the case that no other case has seen."""
+    """The same module, name and fields give the same registered schema."""
     return dataclasses.make_dataclass(
         "Between" + "".join(part.title() for part in name.split("-")),
         [("label", str, dataclasses.field(default="x"))], bases=(hg.CompoundScalar,), frozen=True, module=MODULE)
 
 
-def _run(name, events, start, store=None, key=None, previous=None, *, present=False):
-    # A round trip must not pre-register the class signed by the pinned image.
-    use, between = CASES[name](), _class_of("present-" + name if present else name)
+def _run(name, events, start, store=None, key=None, previous=None):
+    use, between = CASES[name](), _class_of(name)
 
     @hg.generator
     def source() -> hg.TS[int]:
@@ -238,6 +239,9 @@ def _run(name, events, start, store=None, key=None, previous=None, *, present=Fa
     def component(ts: hg.TS[int]) -> hg.TS[int]:
         first = use(ts)
         beside = used(ts, between("hi"))
+        # The signed class must keep its name across days. On a second wiring
+        # it is already registered, so also register a fresh type off the graph.
+        _ = hg.TS[_class_of(f"fresh-{next(_REGISTRATIONS)}")]
         return first + beside + use(ts)
 
     @hg.graph
@@ -306,5 +310,5 @@ def test_a_scalar_that_0_9_43_kept_apart_is_refused_by_name(tmp_path, name):
 def test_a_present_image_loads_with_a_class_registered_between(tmp_path, name):
     store = persistence.ComponentCheckpointStore(tmp_path)
 
-    assert _run(name, [1, 2], 0, store, "day-1", present=True) == [3, 6]
-    assert _run(name, [3, 4], 2, store, "day-2", "day-1", present=True) == [9, 12]
+    assert _run(name, [1, 2], 0, store, "day-1") == [3, 6]
+    assert _run(name, [3, 4], 2, store, "day-2", "day-1") == [9, 12]

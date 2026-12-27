@@ -17,7 +17,8 @@ loading state. The affected arguments are
 - dictionaries or sets directly holding objects with polymorphic container
   fields, such as `tuple[Rate, ...]` or `dict[str, Rate]`, and
 - plain dataclasses with polymorphic fields whose instances differ only in
-  fields ignored by `compare=False` or a custom `__eq__`.
+  fields ignored by `compare=False` or a custom `__eq__`. If either instance
+  is unhashable or hashing raises, distinct instances stay separate.
 
 The error identifies the two components and the scalar class and field where
 available. Start without the previous checkpoint to continue from empty state.

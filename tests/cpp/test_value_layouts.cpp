@@ -302,6 +302,30 @@ TEST_CASE("value layouts: compact and mutable sets order unequal sizes alike (hg
     }
 }
 
+TEST_CASE("value layouts: mutable map key sets order unequal sizes across snapshots (hgraph#2665)")
+{
+    const Generations types;
+    const Value       number{Float{0.0}};
+    const auto make = [&](const TypeRealizationSnapshot &snapshot, int size) {
+        Value map{mutable_map_type(snapshot.type_for(types.rate), number.binding())};
+        for (int n = 0; n < size; ++n)
+        {
+            const Value key = types.rate_in(snapshot, types.plain(types.rate, n));
+            map.as_map().begin_mutation().set_item(key.view(), number.view());
+        }
+        return map;
+    };
+    const Value one = make(*types.first, 1);
+    const auto  a   = one.view().as_map().key_set();
+    for (const auto *snapshot : {types.first.get(), types.second.get()})
+    {
+        const Value two = make(*snapshot, 2);
+        const auto  b   = two.view().as_map().key_set();
+        CHECK(a.compare(b) == std::partial_ordering::less);
+        CHECK(b.compare(a) == std::partial_ordering::greater);
+    }
+}
+
 TEST_CASE("value layouts: only a key that the layout cannot hold is absent, any other failure is thrown (hgraph#2665)")
 {
     const Generations types;
@@ -417,6 +441,16 @@ TEST_CASE("value layouts: keys of two schemas with equal fields are neither equa
     CHECK(scalars.equal(boxed(one), boxed(key(named))));
     for (const auto &[left, right] : {std::pair{&one, &other}, std::pair{&other, &one}})
     {
+        // Structurally equivalent empty collections have no keys to match.
+        const Value left_set  = SetBuilder{left->binding()}.build();
+        const Value right_set = SetBuilder{right->binding()}.build();
+        const Value left_map  = MapBuilder{left->binding(), number.binding()}.build();
+        const Value right_map = MapBuilder{right->binding(), number.binding()}.build();
+        CHECK(left_set.view().equals(right_set.view()));
+        CHECK(left_set.view().hash() == right_set.view().hash());
+        CHECK(left_map.view().equals(right_map.view()));
+        CHECK(left_map.view().hash() == right_map.view().hash());
+
         CHECK_FALSE(map(*left).view().equals(map(*right).view()));
         CHECK_FALSE(set(*left).view().equals(set(*right).view()));
         CHECK_FALSE(scalars.equal(map(*left), map(*right)));
