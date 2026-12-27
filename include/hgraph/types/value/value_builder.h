@@ -46,6 +46,17 @@ namespace hgraph
 
     namespace builder_detail
     {
+        /** Refuse an element that ``target`` cannot store. A lookup that converts
+            its key takes this refusal, and no other, as "absent" (hgraph#2665). */
+        inline void require_accepted(const ValueTypeRef &target, const ValueTypeRef &source)
+        {
+            if (!source) { throw std::invalid_argument("container builder requires a bound source value"); }
+            if (!target.ops_ref().accepts_source(target, source))
+            {
+                throw UnrepresentableValue("container builder target binding does not accept its source binding");
+            }
+        }
+
         /**
          * Type-erased growable contiguous buffer of constructed
          * elements. ``push_back_copy`` copies an element into the
@@ -129,12 +140,7 @@ namespace hgraph
                     throw std::logic_error("container builder target binding does not match its accumulator plan");
                 }
                 const auto source_binding = source.binding();
-                if (!source_binding ||
-                    !target.ops_ref().accepts_source(target, source_binding))
-                {
-                    throw std::invalid_argument(
-                        "container builder target binding does not accept its source binding");
-                }
+                require_accepted(target, source_binding);
                 if (size_ == capacity_) { grow(std::max<std::size_t>(capacity_ * 2, 8)); }
                 void *destination = slot_address(size_);
                 plan_->default_construct(destination);
@@ -161,11 +167,7 @@ namespace hgraph
                     throw std::logic_error("container builder target binding does not match its accumulator plan");
                 }
                 const auto source_binding = source.binding();
-                if (!source_binding || !target.ops_ref().accepts_source(target, source_binding))
-                {
-                    throw std::invalid_argument(
-                        "container builder target binding does not accept its source binding");
-                }
+                require_accepted(target, source_binding);
                 if (size_ == capacity_) { grow(std::max<std::size_t>(capacity_ * 2, 8)); }
                 void *destination = slot_address(size_);
                 if (target == source_binding)
@@ -585,13 +587,11 @@ namespace hgraph
             else
             {
                 const auto source_binding = value.binding();
-                if (!value.has_value() || !source_binding ||
-                    !element_binding_.ops_ref().accepts_source(
-                        element_binding_, source_binding))
+                if (!value.has_value())
                 {
-                    throw std::invalid_argument(
-                        "CyclicBufferBuilder element binding does not accept its source binding");
+                    throw std::invalid_argument("container builder requires a live source value");
                 }
+                builder_detail::require_accepted(element_binding_, source_binding);
                 element_binding_.ops_ref().copy_assign_from(
                     element_binding_, accumulator_.at(head_), source_binding,
                     value.data());

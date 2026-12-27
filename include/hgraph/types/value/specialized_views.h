@@ -2,6 +2,7 @@
 #define HGRAPH_CPP_ROOT_VALUE_SPECIALIZED_VIEWS_H
 
 #include <hgraph/types/value/container_ops.h>
+#include <hgraph/types/value/key_conversion.h>
 #include <hgraph/types/value/value_range.h>
 #include <hgraph/types/value/value_view.h>
 #include <hgraph/util/scope.h>
@@ -759,14 +760,18 @@ namespace hgraph
         [[nodiscard]] bool empty() const { return size() == 0; }
         [[nodiscard]] const ValueTypeMetaData *element_schema() const noexcept { return schema()->element_type; }
 
+        /** Whether an element equals ``key``, in whatever layout ``key`` is
+            (hgraph#2665). A key in another one is converted for the lookup. */
         [[nodiscard]] bool contains(const ValueView &key) const
         {
-            if (!specialized_view_detail::binding_matches(
-                    key, ops_->element_binding(ops_->context, data(), 0)))
+            const auto stored = ops_->element_binding(ops_->context, data(), 0);
+            if (specialized_view_detail::binding_matches(key, stored))
             {
-                return false;
+                return ops_->contains(ops_->context, data(), key.data());
             }
-            return ops_->contains(ops_->context, data(), key.data());
+            ConvertedKeyView converted;
+            return try_convert_key_for_lookup(converted, stored, key) &&
+                   ops_->contains(ops_->context, data(), converted.view.data());
         }
 
         [[nodiscard]] Range<ValueView> elements() const
@@ -874,23 +879,27 @@ namespace hgraph
         [[nodiscard]] const ValueTypeMetaData *key_schema() const noexcept { return schema()->key_type; }
         [[nodiscard]] const ValueTypeMetaData *value_schema() const noexcept { return schema()->element_type; }
 
+        /** Whether a stored key equals ``key``, in whatever layout ``key`` is
+            (hgraph#2665). A key in another one is converted for the lookup. */
         [[nodiscard]] bool contains(const ValueView &key) const
         {
-            if (!key_compatible(key)) { return false; }
-            return ops_->contains(ops_->context, data(), key.data());
+            const StoredKey stored{*this, key};
+            return stored.data() != nullptr && ops_->contains(ops_->context, data(), stored.data());
         }
 
         [[nodiscard]] const ValueView at(const ValueView &key) const
         {
-            if (ops_->value_view_at != nullptr && key_compatible(key))
+            const StoredKey stored{*this, key};
+            if (stored.data() == nullptr) { throw std::out_of_range("MapView::at: key not present"); }
+            auto view = ops_->value_view_at != nullptr
+                            ? ops_->value_view_at(ops_->context, data(), stored.data())
+                            : ValueView{ops_->value_binding(ops_->context, data()),
+                                        ops_->value_at(ops_->context, data(), stored.data())};
+            if (view.data() == nullptr && !ops_->contains(ops_->context, data(), stored.data()))
             {
-                auto view = ops_->value_view_at(ops_->context, data(), key.data());
-                if (view.data() == nullptr && !contains(key)) { throw std::out_of_range("MapView::at: key not present"); }
-                return view;
+                throw std::out_of_range("MapView::at: key not present");
             }
-            const void *found = key_compatible(key) ? ops_->value_at(ops_->context, data(), key.data()) : nullptr;
-            if (found == nullptr && !contains(key)) { throw std::out_of_range("MapView::at: key not present"); }
-            return ValueView{ops_->value_binding(ops_->context, data()), found};
+            return view;
         }
 
         [[nodiscard]] const ValueView operator[](const ValueView &key) const { return at(key); }
@@ -936,11 +945,24 @@ namespace hgraph
 
         friend struct detail::ValueVisitorAccess;
 
-        [[nodiscard]] bool key_compatible(const ValueView &key) const noexcept
+        /** The memory of a lookup key in the stored layout, null when no stored
+            key can be equal to it. */
+        class StoredKey
         {
-            return specialized_view_detail::binding_matches(
-                key, ops_->element_binding(ops_->context, data(), 0));
-        }
+          public:
+            StoredKey(const MapView &map, const ValueView &key)
+            {
+                const auto stored = map.ops_->element_binding(map.ops_->context, map.data(), 0);
+                if (specialized_view_detail::binding_matches(key, stored)) { data_ = key.data(); }
+                else if (try_convert_key_for_lookup(converted_, stored, key)) { data_ = converted_.view.data(); }
+            }
+
+            [[nodiscard]] const void *data() const noexcept { return data_; }
+
+          private:
+            ConvertedKeyView converted_{};
+            const void      *data_{nullptr};
+        };
 
         const MapValueOps *ops_{nullptr};
     };

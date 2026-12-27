@@ -4,14 +4,19 @@
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/value/compact_container_ops.h>
 #include <hgraph/types/value/value.h>
+#include <hgraph/types/value/value_hash.h>
 #include <hgraph/util/scope.h>
 
 #include <algorithm>
 #include <compare>
 #include <cstddef>
 #include <fmt/format.h>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 
 namespace hgraph
 {
@@ -140,25 +145,42 @@ namespace hgraph
             return indexed.size() == 0 ? nullptr : indexed.at(0).binding();
         }
 
-        // A graph-local key and its owning representation can share a
-        // schema but not a memory layout. Raw lookup is only valid for
-        // matching bindings. Compare the borrowed entries directly when
-        // the layouts differ, without allocating a converted key.
+        [[nodiscard]] const ValueView &key_of(const ValueView &element) noexcept { return element; }
+        [[nodiscard]] const ValueView &key_of(const std::pair<ValueView, ValueView> &entry) noexcept { return entry.first; }
+
+        // One schema has several memory layouts: that of a graph, that of its
+        // owning representation, and one for each generation of a class
+        // hierarchy (hgraph#2665). Raw lookup is only valid for matching
+        // bindings, so compare the borrowed entries directly when the layouts
+        // differ, without allocating a converted key.
         template <typename View, typename Equal>
-        [[nodiscard]] bool equal_across_key_layouts(const View &a, const View &b,
-                                                     ValueTypeRef left, ValueTypeRef right, Equal equal)
+        [[nodiscard]] bool equal_across_key_layouts(const View &a, const View &b, ValueTypeRef left,
+                                                    ValueTypeRef right, Equal equal)
         {
-            if (value_owning_type(left) != value_owning_type(right)) return false;
+            // Keys of two schemas are not equal, whatever their fields hold.
+            if (left.schema() != right.schema()) { return false; }
             // Captures preserve iteration order. Only search by content
-            // when a separately constructed collection orders keys differently.
+            // when a separately constructed collection orders keys differently,
+            // and then through one index, so that the comparison stays linear.
+            using Position = std::remove_cvref_t<decltype(b.begin())>;
+            std::optional<std::unordered_map<ValueView, Position, ValueHash, ValueEqual>> by_key;
             auto pos = b.begin();
             for (const auto &entry : a)
             {
                 if (!equal(entry, *pos))
                 {
-                    auto match = b.begin();
-                    while (match != b.end() && !equal(entry, *match)) ++match;
-                    if (match == b.end()) return false;
+                    if (!by_key.has_value())
+                    {
+                        by_key.emplace(b.size());
+                        for (auto other = b.begin(); other != b.end(); ++other)
+                        {
+                            const auto  entry_of_b = *other;
+                            const auto &key        = key_of(entry_of_b);
+                            by_key->emplace(ValueView{key.binding(), key.data()}, other);
+                        }
+                    }
+                    const auto match = by_key->find(key_of(entry));
+                    if (match == by_key->end() || !equal(entry, *match->second)) { return false; }
                 }
                 ++pos;
             }
@@ -332,7 +354,44 @@ namespace hgraph
 
             return std::partial_ordering::unordered;
         }
+
+        // Two values that keep the Python object of one Bundle schema. Each
+        // layout has its own operations, but all of them ask the objects, and
+        // so do two values in two layouts: the fields say another thing where
+        // the class has an ``__eq__`` of its own or a ``compare=False`` field.
+        [[nodiscard]] bool same_python_owned_bundle(ValueTypeRef lhs, ValueTypeRef rhs) noexcept
+        {
+            if (lhs.schema() != rhs.schema()) { return false; }
+            const auto *provider = ValuePlanFactory::python_storage_provider();
+            return provider != nullptr && provider->python_bundle_storage != nullptr &&
+                   provider->python_bundle_storage(lhs) && provider->python_bundle_storage(rhs);
+        }
     }  // namespace
+
+    namespace container_ops_detail
+    {
+        // A compact member can carry a layout different from its enclosing
+        // field's plan. Reconstruct the views from the actual storage.
+        bool equal_set_storage(const SetStorage &a, const SetStorage &b)
+        {
+            return semantic_set_equals(ValueView{compact_set_type(a.element_binding()), &a},
+                                       ValueView{compact_set_type(b.element_binding()), &b});
+        }
+
+        bool equal_map_storage(const MapStorage &a, const MapStorage &b)
+        {
+            const ValueView lhs{compact_map_type(a.key_binding(), a.value_binding()), &a};
+            const ValueView rhs{compact_map_type(b.key_binding(), b.value_binding()), &b};
+            return a.value_binding().schema() == b.value_binding().schema() &&
+                   semantic_map_equals(a.value_binding().schema(), lhs, rhs);
+        }
+
+        bool equal_map_key_storage(const MapStorage &a, const MapStorage &b)
+        {
+            return semantic_set_equals(ValueView{compact_map_key_set_type(a.key_binding(), a.value_binding()), &a},
+                                       ValueView{compact_map_key_set_type(b.key_binding(), b.value_binding()), &b});
+        }
+    }  // namespace container_ops_detail
 
     std::size_t realized_detail::mapped_value_hash(ValueTypeRef target, const ValueView &value)
     {
@@ -453,6 +512,9 @@ namespace hgraph
             (bound.schema() == other_bound.schema() && bound.plan() == other_bound.plan() && bound.ops() == other_bound.ops())) {
             return bound.ops_ref().equals(data(), other.data());
         }
+        // Before the concrete values: each of the two can be of a subclass, and
+        // Python's ``==`` decides on those as well.
+        if (same_python_owned_bundle(bound, other_bound)) { return bound.ops_ref().equals(data(), other.data()); }
 
         auto lhs_concrete = concrete();
         auto rhs_concrete = other.concrete();
@@ -484,6 +546,18 @@ namespace hgraph
             if (bound == other_bound || (bound.schema() == other_bound.schema() && bound.plan() == other_bound.plan() &&
                                          bound.ops() == other_bound.ops())) {
                 return bound.ops_ref().compare(data(), other.data());
+            }
+            if (same_python_owned_bundle(bound, other_bound))
+            {
+                return bound.ops_ref().compare(data(), other.data());
+            }
+            // As in ``equals``: values of two classes have no order, in one
+            // layout or in two.
+            const auto lhs_concrete = concrete();
+            const auto rhs_concrete = other.concrete();
+            if (lhs_concrete.binding() != bound || rhs_concrete.binding() != other_bound)
+            {
+                return lhs_concrete.compare(rhs_concrete);
             }
             if (!value_schema_equivalent(schema(), other.schema())) { return std::partial_ordering::unordered; }
             return semantic_compare(*this, other);

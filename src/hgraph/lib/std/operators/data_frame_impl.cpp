@@ -118,8 +118,7 @@ namespace hgraph::stdlib
 
             [[nodiscard]] bool key_equal(const ValueView &lhs, const ValueView &rhs)
             {
-                return lhs.binding() == rhs.binding() &&
-                       lhs.binding().ops_ref().equals(lhs.data(), rhs.data());
+                return lhs.equals(rhs);
             }
 
             /**

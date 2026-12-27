@@ -491,7 +491,7 @@ namespace hgraph
                 key_schemas_storage_equivalent(value.schema(), target.schema()))
             {
                 ConvertedKeyView converted;
-                if (!try_convert_key_for_lookup(converted, target, value))
+                if (!convert_key(converted, target, value))
                 {
                     static_cast<void>(child.invalidate());
                     return;

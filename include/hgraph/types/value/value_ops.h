@@ -32,6 +32,19 @@
 
 namespace hgraph
 {
+    /**
+     * A layout cannot hold a value of its own schema, such as a closed Bundle
+     * of an earlier realization that gets a subclass registered since.
+     *
+     * Its own type, because a lookup takes this one refusal as "absent" and has
+     * to let every other failure out.
+     */
+    class HGRAPH_CLASS_EXPORT UnrepresentableValue : public std::invalid_argument
+    {
+      public:
+        using std::invalid_argument::invalid_argument;
+    };
+
     enum class ValueOpsKind : std::uint8_t
     {
         Invalid      = 0,
@@ -273,7 +286,7 @@ namespace hgraph
         {
             if (!accepts_source(binding, source))
             {
-                throw std::invalid_argument(
+                throw UnrepresentableValue(
                     "ValueOps::copy_assign_from received incompatible bindings: target " +
                     std::string{binding && binding.schema() ? binding.schema()->name() : "<invalid>"} +
                     ", source " +
@@ -291,7 +304,7 @@ namespace hgraph
         {
             if (!accepts_source(binding, source))
             {
-                throw std::invalid_argument(
+                throw UnrepresentableValue(
                     "ValueOps::move_assign_from received incompatible bindings: target " +
                     std::string{binding && binding.schema() ? binding.schema()->name() : "<invalid>"} +
                     ", source " +

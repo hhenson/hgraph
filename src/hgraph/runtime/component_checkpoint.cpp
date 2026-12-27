@@ -85,7 +85,12 @@ namespace hgraph
             (saved.graph_signature != GraphCheckpointCoordinator::signature(expected, revision) &&
              saved.graph_signature != GraphCheckpointCoordinator::signature(impl_->coordinator->shape(graph, true), revision)))
         {
-            throw std::runtime_error("component checkpoint: incompatible component, revision or graph signature");
+            const auto detail = impl_->coordinator->scalar_mismatch(graph, saved.graph);
+            throw std::runtime_error("component checkpoint: the image of '" + saved.component_id +
+                                     "' cannot be loaded into component '" + impl_->config->component_id +
+                                     "': incompatible component, revision or graph signature." + detail +
+                                     " Nothing was restored. Start without the image (no previous checkpoint)"
+                                     " to continue from an empty state.");
         }
         if (saved.cut >= impl_->start || saved.completed_until > impl_->start ||
             saved.cut >= saved.completed_until)

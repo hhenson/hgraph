@@ -7,6 +7,7 @@
 #include <hgraph/types/time_series/ts_data/set_view.h>
 #include <hgraph/types/utils/slot_observer.h>
 #include <hgraph/types/utils/value_slot_store.h>
+#include <hgraph/types/value/key_conversion.h>
 #include <hgraph/types/value/value.h>
 
 #include <cstddef>
@@ -24,40 +25,6 @@ namespace hgraph
         return lhs != nullptr && rhs != nullptr &&
                value_schema_without_storage(lhs) == value_schema_without_storage(rhs);
     }
-
-    /** A concrete key may also be a nominal descendant of the declared key.
-     * This directional test is for values, never for wiring two collections. */
-    [[nodiscard]] HGRAPH_EXPORT bool key_schema_accepted(const ValueTypeMetaData *candidate,
-                                                         const ValueTypeMetaData *declared) noexcept;
-
-    /** Stack-local holder for a borrowed or converted lookup key.
-     *  Non-copyable and non-movable so ``view`` may safely borrow ``owned``. */
-    struct ConvertedKeyView
-    {
-        ValueView                          view{};
-        std::optional<Value::storage_type> owned{};
-
-        ConvertedKeyView() = default;
-        ConvertedKeyView(const ConvertedKeyView &) = delete;
-        ConvertedKeyView &operator=(const ConvertedKeyView &) = delete;
-        ConvertedKeyView(ConvertedKeyView &&) = delete;
-        ConvertedKeyView &operator=(ConvertedKeyView &&) = delete;
-
-        [[nodiscard]] explicit operator bool() const noexcept { return view.has_value(); }
-    };
-
-    /**
-     * Convert ``key`` into ``target_binding`` for lookup without inventing a
-     * plain default key for unset indirect handles.
-     *
-     * Returns false when ``key`` is absent, has an unrelated schema, or is an
-     * unset indirect handle queried against a plain (non-indirect) target.
-     * Borrows layout-compatible bytes (including populated wrapped -> plain
-     * concrete payloads) without copying or allocating.
-     */
-    [[nodiscard]] HGRAPH_EXPORT bool try_convert_key_for_lookup(ConvertedKeyView &out,
-                                                                ValueTypeRef      target_binding,
-                                                                const ValueView  &key);
 
     /** Test a target key against a source SetView or MapView during whole-value replacement. */
     template <typename Collection>

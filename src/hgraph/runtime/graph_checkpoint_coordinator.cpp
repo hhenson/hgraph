@@ -4,6 +4,8 @@
 #include <hgraph/runtime/node_scheduler.h>
 #include <hgraph/manifest/canonical.h>
 #include <hgraph/manifest/schema_descriptor.h>
+#include <hgraph/types/metadata/type_registry.h>
+#include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/time_series_reference.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/util/scope.h>
@@ -809,6 +811,111 @@ namespace hgraph
         }
         const auto &bytes = writer.bytes();
         return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+    }
+
+    namespace
+    {
+        // A field can contain the polymorphic class several containers down.
+        // Stop at nominal and indirect edges so recursive schemas terminate.
+        bool has_polymorphic_member(const ValueTypeMetaData *type)
+        {
+            if (!type || type->is_indirect()) { return false; }
+            if (type->is_named_bundle())
+            {
+                return !TypeRegistry::instance().bundle_descendants(type, false).empty();
+            }
+            if (has_polymorphic_member(type->key_type) || has_polymorphic_member(type->element_type)) { return true; }
+            for (std::size_t i = 0; i < type->field_count; ++i)
+            {
+                if (has_polymorphic_member(type->fields[i].type)) { return true; }
+            }
+            return false;
+        }
+
+        std::string scalar_location(const ValueTypeMetaData *type)
+        {
+            const auto *provider = ValuePlanFactory::python_storage_provider();
+            const bool stored_object = provider && provider->python_bundle_schema && provider->python_bundle_schema(type);
+            std::string location{type->name()};
+            for (std::size_t i = 0; i < type->field_count; ++i)
+            {
+                const auto &field = type->fields[i];
+                // For an object's own equality function there may be no
+                // declared ignored field. In that case name only the class.
+                if (stored_object ? provider->excluded_from_comparison &&
+                                        provider->excluded_from_comparison(type, field.name)
+                                  : has_polymorphic_member(field.type))
+                {
+                    return location + "." + field.name;
+                }
+            }
+            return location;
+        }
+
+        // Use the canonical schema bytes already in the saved node contracts.
+        // No saved bytes are interpreted as text or used to construct a value.
+        using Signatures = std::unordered_multiset<std::string_view>;
+
+        std::string find_scalar(const ValueView &value, const Signatures &unmatched)
+        {
+            if (!value.has_value() || value.schema()->is_indirect()) { return {}; }
+            if (value.is_any()) { return find_scalar(value.as_any().get(), unmatched); }
+            if (value.schema()->is_named_bundle())
+            {
+                const auto bytes = manifest::value_descriptor(value.schema());
+                const std::string_view descriptor{reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+                if (std::ranges::any_of(unmatched, [&](auto signature) { return signature.find(descriptor) != signature.npos; }))
+                {
+                    return scalar_location(value.schema());
+                }
+                return {};
+            }
+            if (value.is_map())
+            {
+                for (const auto &[key, member] : value.as_map())
+                {
+                    if (auto name = find_scalar(key, unmatched); !name.empty()) { return name; }
+                    if (auto name = find_scalar(member, unmatched); !name.empty()) { return name; }
+                }
+            }
+            else if (const auto items = value.try_as_indexed())
+            {
+                for (std::size_t i = 0; i < items->size(); ++i)
+                {
+                    if (auto name = find_scalar(items->at(i), unmatched); !name.empty()) { return name; }
+                }
+            }
+            return {};
+        }
+    }
+
+    std::string GraphCheckpointCoordinator::scalar_mismatch(const GraphView &graph,
+                                                            const GraphCheckpointImage &saved) const
+    {
+        // A registration used to split a call in two. Subtract by signature,
+        // not ordinal: sharing the call shifts the ids of subsequent nodes.
+        Signatures unmatched;
+        for (const auto &node : saved.nodes) { unmatched.insert(node.signature); }
+        std::vector<std::size_t> selected;
+        for (std::size_t i = 0; i < graph.node_count(); ++i)
+        {
+            const auto node = graph.node_at(i);
+            if (!impl_->selected(node)) { continue; }
+            const auto &identity = node.checkpoint_identity();
+            auto match = unmatched.find(identity.recorded_signature());
+            if (match == unmatched.end()) { match = unmatched.find(identity.signature); }
+            if (match != unmatched.end()) { unmatched.erase(match); }
+            if (node.has_scalars()) { selected.push_back(i); }
+        }
+        if (unmatched.empty()) { return {}; }
+        for (const auto index : selected)
+        {
+            if (auto name = find_scalar(graph.node_at(index).scalars(), unmatched); !name.empty())
+            {
+                return " Check scalar " + name + ".";
+            }
+        }
+        return {};
     }
 
     GraphCheckpointImage GraphCheckpointCoordinator::shape(const GraphView &graph, bool released)

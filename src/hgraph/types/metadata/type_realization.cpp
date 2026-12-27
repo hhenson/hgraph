@@ -390,7 +390,7 @@ struct TypeRealizationSnapshot::Impl {
         const auto target_type =
             self.alternative_for_schema(source_type.schema());
         if (!target_type) {
-          throw std::invalid_argument(
+          throw UnrepresentableValue(
               "closed Bundle source alternative '" +
               std::string{source_type.schema() != nullptr
                               ? source_type.schema()->name()
@@ -421,7 +421,7 @@ struct TypeRealizationSnapshot::Impl {
         const auto target_type =
             self.alternative_for_schema(source_type.schema());
         if (!target_type || source_memory == nullptr) {
-          throw std::invalid_argument(
+          throw UnrepresentableValue(
               "closed Bundle source alternative '" +
               std::string{source_type.schema() != nullptr
                               ? source_type.schema()->name()

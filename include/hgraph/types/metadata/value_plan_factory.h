@@ -174,6 +174,12 @@ namespace hgraph
                 takes the retained-object entry: its own binding is the
                 direct representation). */
             bool (*python_bundle_schema)(const ValueTypeMetaData *schema) noexcept{nullptr};
+            /** Whether a value of ``type`` is stored as the Python object of a
+                Bundle. The schema does not say so: a borrowed ``TSB`` view has
+                the same one and other storage. */
+            bool (*python_bundle_storage)(ValueTypeRef type) noexcept{nullptr};
+            /** Dataclass fields excluded from equality, for checkpoint diagnostics only. */
+            bool (*excluded_from_comparison)(const ValueTypeMetaData *schema, const char *field){nullptr};
             /** The retained-value binding for a supported schema (interned). */
             ValueTypeRef (*retained_binding_for)(const ValueTypeMetaData *schema){nullptr};
             /** The storage plan of the retained-object holder (the cache field). */
