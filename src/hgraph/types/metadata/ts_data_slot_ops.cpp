@@ -813,9 +813,9 @@ namespace hgraph::ts_data_plan_factory_detail
                 ensure_delta_capacity();
             }
 
-            // A touch publishes the open window, which a stale touch joins
-            // (as TSSSlotStorage::touch). Every clock it stamps is the window's.
-            [[nodiscard]] bool touch(DateTime modified_time)
+            // A whole replacement needs a delta window and a valid key set
+            // even for an empty mapping. Its edits may still cancel.
+            void prepare_whole_write(DateTime modified_time)
             {
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
@@ -830,6 +830,13 @@ namespace hgraph::ts_data_plan_factory_detail
                         record_key_set_modified(delta_time_);
                     }
                 }
+            }
+
+            // A touch publishes the open window, which a stale touch joins
+            // (as TSSSlotStorage::touch). Every clock it stamps is the window's.
+            [[nodiscard]] bool touch(DateTime modified_time)
+            {
+                prepare_whole_write(modified_time);
                 // The explicit publication survives later inverse edits even
                 // when the window is already stamped, as on a TSS.
                 explicit_empty_tick_ = true;
@@ -4500,7 +4507,10 @@ namespace hgraph::ts_data_seams
         return SlotSeamAccess::map_items(context, memory, surface);
     }
 
-    bool tsd_touch(void *memory, DateTime modified_time) { return storage<TSDSlotStorage>(memory).touch(modified_time); }
+    void tsd_begin_replacement(void *memory, DateTime modified_time)
+    {
+        storage<TSDSlotStorage>(memory).prepare_whole_write(modified_time);
+    }
 
     bool tsd_finish_import(const void *memory, DateTime modified_time)
     {

@@ -628,6 +628,39 @@ TEST_CASE("python-user-nodes: a restoring TSS import keeps the parent delta and 
     CHECK_FALSE(module_loaded("_hgraph"));
 }
 
+TEST_CASE("python-user-nodes: empty dictionary replacements distinguish first validity from explicit touch")
+{
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    const auto t1 = tick(1), t2 = tick(2), t3 = tick(3);
+    nb::dict empty;
+    for (const bool touch : {false, true})
+    {
+        CAPTURE(touch);
+        TSOutput output{*registry.tsd(int_meta(), registry.ts(int_meta()))};
+        REQUIRE(from_python(output.view(t1).begin_mutation(t1), empty));
+        REQUIRE(output.view(t1).valid());
+        CHECK(output.view(t1).data_view().as_dict().key_set().modified(t1));
+        CHECK_FALSE(from_python(output.view(t2).begin_mutation(t2), empty));
+        CHECK(output.view(t2).last_modified_time() == t1);
+
+        // Restoring the empty dictionary cancels the insertion. Only an
+        // explicit touch between the writes should leave an empty tick.
+        auto out = output.view(t3);
+        auto dict = out.data_view().as_dict();
+        dict.begin_mutation(t3).set(Value{Int{0}}.view(), Value{Int{5}}.view());
+        REQUIRE(out.modified());
+        if (touch) { dict.begin_mutation(t3).touch(); }
+        CHECK_FALSE(from_python(out.begin_mutation(t3), empty));
+        CHECK(dict.empty());
+        CHECK(out.modified() == touch);
+        CHECK(out.last_modified_time() == (touch ? t3 : t1));
+        CHECK(delta_value_to_python(out.data_view(), t3).is_none() == !touch);
+    }
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
 TEST_CASE("python-user-nodes: cancelling TSS imports rewind the output")
 {
     ensure_interpreter();

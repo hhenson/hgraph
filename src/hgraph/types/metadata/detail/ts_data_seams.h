@@ -130,7 +130,7 @@ namespace hgraph::ts_data_seams
     [[nodiscard]] ValueTypeRef tsd_map_value_binding(const void *context, const void *memory, MapSurface surface) noexcept;
     [[nodiscard]] KeyValueRange<ValueView, ValueView> tsd_map_items(const void *context, const void *memory,
                                                                      MapSurface surface);
-    [[nodiscard]] bool tsd_touch(void *memory, DateTime modified_time);
+    void tsd_begin_replacement(void *memory, DateTime modified_time);
     [[nodiscard]] bool tsd_finish_import(const void *memory, DateTime modified_time);
     [[nodiscard]] SlotInsert tsd_insert_key(void *memory, const ValueView &key, DateTime modified_time);
     void tsd_remove_key(void *memory, const ValueView &key, DateTime modified_time);

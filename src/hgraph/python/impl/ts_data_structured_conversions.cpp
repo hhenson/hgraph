@@ -697,7 +697,7 @@ namespace hgraph::python_bridge
                                      nb::borrow<nb::object>(value_source));
             });
 
-            static_cast<void>(seams::tsd_touch(memory, modified_time));
+            seams::tsd_begin_replacement(memory, modified_time);
             for (const auto &[key, value_source] : entries)
             {
                 const auto result       = seams::tsd_insert_key(memory, key.view(), modified_time);
