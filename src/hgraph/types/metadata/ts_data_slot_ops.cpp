@@ -813,9 +813,9 @@ namespace hgraph::ts_data_plan_factory_detail
                 ensure_delta_capacity();
             }
 
-            // A touch publishes the open window, which a stale touch joins
-            // (as TSSSlotStorage::touch). Every clock it stamps is the window's.
-            [[nodiscard]] bool touch(DateTime modified_time)
+            // The first publication establishes key-set validity even when
+            // no keys were written. Only a touch requests an empty tick.
+            void prepare_publication(DateTime modified_time)
             {
                 validate_mutation_time(modified_time);
                 prepare_delta(modified_time);
@@ -830,6 +830,13 @@ namespace hgraph::ts_data_plan_factory_detail
                         record_key_set_modified(delta_time_);
                     }
                 }
+            }
+
+            // A touch publishes the open window, which a stale touch joins
+            // (as TSSSlotStorage::touch). Every clock it stamps is the window's.
+            [[nodiscard]] bool touch(DateTime modified_time)
+            {
+                prepare_publication(modified_time);
                 // The explicit publication survives later inverse edits even
                 // when the window is already stamped, as on a TSS.
                 explicit_empty_tick_ = true;
@@ -929,8 +936,11 @@ namespace hgraph::ts_data_plan_factory_detail
             // Child cancellation can rewind the dictionary during import.
             // Publish once for surviving value or membership edits, but leave
             // a fully cancelled window quiet.
-            [[nodiscard]] bool import_needs_publication(DateTime modified_time) const noexcept
+            [[nodiscard]] bool finish_import(DateTime modified_time)
             {
+                // An empty patch or replacement can reach here without any
+                // insert or removal having opened the window.
+                prepare_publication(modified_time);
                 return tracking_.last_modified_time != modified_time &&
                        (delta_time_ != modified_time || !dict_cancelled_at(modified_time));
             }
@@ -4500,11 +4510,9 @@ namespace hgraph::ts_data_seams
         return SlotSeamAccess::map_items(context, memory, surface);
     }
 
-    bool tsd_touch(void *memory, DateTime modified_time) { return storage<TSDSlotStorage>(memory).touch(modified_time); }
-
-    bool tsd_finish_import(const void *memory, DateTime modified_time)
+    bool tsd_finish_import(void *memory, DateTime modified_time)
     {
-        return storage<TSDSlotStorage>(memory).import_needs_publication(modified_time);
+        return storage<TSDSlotStorage>(memory).finish_import(modified_time);
     }
 
     SlotInsert tsd_insert_key(void *memory, const ValueView &key, DateTime modified_time)
