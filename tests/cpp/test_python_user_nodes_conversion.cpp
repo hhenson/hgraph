@@ -26,6 +26,7 @@
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/primitive_types.h>
 #include <hgraph/types/python_ops.h>
+#include <hgraph/types/time_series/ts_data/checkpoint.h>
 #include <hgraph/types/time_series/ts_output.h>
 #include <hgraph/types/time_series/ts_delta.h>
 #include <hgraph/types/value/value.h>
@@ -624,6 +625,86 @@ TEST_CASE("python-user-nodes: a restoring TSS import keeps the parent delta and 
     SECTION("dynamic list") { check(registry.tsl(members), false); }
     SECTION("dictionary replacement") { check(dict, false); }
     SECTION("dictionary patch") { check(dict, true); }
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
+TEST_CASE("python-user-nodes: empty dictionary replacements distinguish first validity from explicit touch")
+{
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    const auto t1 = tick(1), t2 = tick(2), t3 = tick(3);
+    nb::dict empty;
+    for (const bool touch : {false, true})
+    {
+        CAPTURE(touch);
+        TSOutput output{*registry.tsd(int_meta(), registry.ts(int_meta()))};
+        REQUIRE(from_python(output.view(t1).begin_mutation(t1), empty));
+        REQUIRE(output.view(t1).valid());
+        CHECK(output.view(t1).data_view().as_dict().key_set().modified(t1));
+        CHECK_FALSE(from_python(output.view(t2).begin_mutation(t2), empty));
+        CHECK(output.view(t2).last_modified_time() == t1);
+
+        // Restoring the empty dictionary cancels the insertion. Only an
+        // explicit touch between the writes should leave an empty tick.
+        auto out = output.view(t3);
+        auto dict = out.data_view().as_dict();
+        dict.begin_mutation(t3).set(Value{Int{0}}.view(), Value{Int{5}}.view());
+        REQUIRE(out.modified());
+        if (touch) { dict.begin_mutation(t3).touch(); }
+        CHECK_FALSE(from_python(out.begin_mutation(t3), empty));
+        CHECK(dict.empty());
+        CHECK(out.modified() == touch);
+        CHECK(out.last_modified_time() == (touch ? t3 : t1));
+        CHECK(delta_value_to_python(out.data_view(), t3).is_none() == !touch);
+    }
+    CHECK_FALSE(module_loaded("hgraph"));
+    CHECK_FALSE(module_loaded("_hgraph"));
+}
+
+TEST_CASE("python-user-nodes: an empty dictionary patch initializes both checkpoint clocks once")
+{
+    using namespace hgraph;
+    ensure_interpreter();
+    auto &registry = TypeRegistry::instance();
+    const auto *schema = registry.tsd(int_meta(), registry.ts(int_meta()));
+    const auto t1 = tick(1), t2 = tick(2);
+    TSOutput output{schema};
+    auto data = output.data_view();
+    auto keys = data.as_dict().key_set();
+    struct Subscriber final : Notifiable
+    {
+        std::vector<DateTime> times;
+        void notify(DateTime now) override { times.push_back(now); }
+    } parent, membership;
+    data.subscribe(&parent);
+    keys.subscribe(&membership);
+    auto unsubscribe = make_scope_exit([&] {
+        keys.unsubscribe(&membership);
+        data.unsubscribe(&parent);
+    });
+
+    nb::dict patch;
+    patch["modified"] = nb::dict{};
+    patch["removed"] = nb::list{};
+    REQUIRE(from_python(output.view(t1).begin_mutation(t1), patch));
+    CHECK(data.modified(t1));
+    CHECK(keys.modified(t1));
+
+    SECTION("whole replacement") { CHECK_FALSE(from_python(output.view(t2).begin_mutation(t2), nb::dict{})); }
+    SECTION("repeated patch") { CHECK_FALSE(from_python(output.view(t2).begin_mutation(t2), patch)); }
+    CHECK(data.last_modified_time() == t1);
+    CHECK(keys.last_modified_time() == t1);
+    CHECK(parent.times == std::vector<DateTime>{t1});
+    CHECK(membership.times == std::vector<DateTime>{t1});
+    CHECK(delta_value_to_python(data, t2).is_none());
+
+    TSOutput restored{schema};
+    auto restored_data = restored.data_view();
+    restore_ts_checkpoint(restored_data, capture_ts_checkpoint(data));
+    CHECK(restored_data.as_dict().empty());
+    CHECK(restored_data.last_modified_time() == t1);
+    CHECK(restored_data.as_dict().key_set().last_modified_time() == t1);
     CHECK_FALSE(module_loaded("hgraph"));
     CHECK_FALSE(module_loaded("_hgraph"));
 }
