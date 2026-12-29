@@ -415,13 +415,28 @@ def test_core_integration_tier_is_path_gated_and_excluded_from_the_wheel_matrix(
     assert runs("src/hgraph/runtime/push_source_node.cpp")
     assert runs("src/hgraph/python/bridge_state.cpp")
     assert runs("python/value_conversion.cpp")
-    assert runs("python/tests/test_push_source_queues.py")
-    assert runs("python/tests/test_spawn.py")
-    assert runs("python/tests/test_wiring_introspection_cache.py")
+    # Every file with a case that the wheel runs leave out, and no other for its own sake.
+    marked = {
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "python/tests").rglob("*.py")
+        if "pytest.mark." + "integration" in path.read_text(encoding="utf-8")
+    }
+    assert {
+        "python/tests/adaptors/data_frame/test_upstream_surface_parity.py",
+        "python/tests/test_lag_period.py",
+        "python/tests/test_push_source_queues.py",
+        "python/tests/test_spawn.py",
+        "python/tests/test_wiring_introspection_cache.py",
+    } <= marked
+    for path in sorted(marked):
+        assert runs(path), path
+    assert not runs("python/tests/test_packaging.py")
+    assert not runs("python/tests/test_removed.py")
     assert runs("include/hgraph/lib/std/component.h")
     assert runs("src/hgraph/lib/std/lower.cpp")
     assert runs("python/hgraph/adaptors/_async.py")
     assert runs("python/hgraph/adaptors/data_catalogue/catalogue.py")
+    assert runs("python/hgraph/adaptors/data_frame/_data_frame_operators.py")
     assert not runs("docs/source/index.rst")
     assert not runs("extensions/web/src/client.cpp")
     assert runs("extensions/web/src/asio_server.cpp", "web")
