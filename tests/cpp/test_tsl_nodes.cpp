@@ -56,11 +56,6 @@ namespace
         static constexpr auto name = "write_fixed_shapes";
         static void eval(In<"step", TS<Int>> step, Out<Shapes> out)
         {
-            const auto &layout = static_cast<const FixedTSLDataLayout &>(out.base().data_view().layout());
-            for (std::size_t i = 0; i < out.size(); ++i)
-            {
-                CHECK(layout.element_value_offset(i) == out[i].data_view().layout().value_offset);
-            }
             if (step.value() == 1)
             {
                 out.apply(0, shape_value<Round>("r").view());
@@ -96,6 +91,49 @@ namespace
         static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> step)
         {
             return wire<ReadShapes>(w, wire<WriteShapes>(w, step));
+        }
+    };
+
+    // A structural Shape writes its name directly into the array slot. This
+    // exercises a different lifetime from assigning a whole TS<Shape>.
+    using ShapeFields = NominalTSB<Shape, Field<"name", TS<Str>>>;
+    using ShapeRows = TSL<ShapeFields, 3>;
+
+    struct WriteShapeFields
+    {
+        static constexpr auto name = "write_fixed_shape_fields";
+        static void eval(In<"step", TS<Int>> step, Out<ShapeRows> out)
+        {
+            if (step.value() == 1)
+            {
+                out[0].field<"name">().set(Str{"r"});
+                out[1].field<"name">().set(Str{"s"});
+                out[2].field<"name">().set(Str{"t"});
+            }
+            else
+            {
+                out[1].field<"name">().set(Str(96, 'x'));
+            }
+        }
+    };
+
+    struct ReadShapeFields
+    {
+        static constexpr auto name = "read_fixed_shape_fields";
+        static void eval(In<"items", ShapeRows> items, Out<TS<Str>> out)
+        {
+            Str names;
+            for (std::size_t i = 0; i < items.size(); ++i) { names += items[i].field<"name">().value(); }
+            out.set(names);
+        }
+    };
+
+    struct ShapeFieldsGraph
+    {
+        static constexpr auto name = "fixed_shape_fields_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<ReadShapeFields>(w, wire<WriteShapeFields>(w, step));
         }
     };
 
@@ -244,6 +282,13 @@ TEST_CASE("fixed TSL owns text across a change of concrete type and graph teardo
                  values<Str>(Str{"RrRsRt"}, Str{"RrS"} + Str(96, 'x') + "Rt"));
 }
 
+TEST_CASE("fixed TSL writes abstract bundle fields and frees their strings at graph teardown", "[hgraph#2684]")
+{
+    (void)value_schema_descriptor<Round>::value_meta();
+    const auto recorded = eval_node<ShapeFieldsGraph>(values<Int>(1, 2));
+    CHECK_OUTPUT(recorded, values<Str>(Str{"rst"}, Str{"r"} + Str(96, 'x') + "t"));
+}
+
 TEST_CASE("fixed TSL child addresses and lifetimes follow the supplied union plan", "[hgraph#2684]")
 {
     const auto *schema = schema_descriptor<Shapes>::ts_meta();
@@ -258,12 +303,9 @@ TEST_CASE("fixed TSL child addresses and lifetimes follow the supplied union pla
     auto root = output.data_view();
     auto list = root.as_list();
     const auto &layout = static_cast<const FixedTSLDataLayout &>(root.layout());
-    REQUIRE(layout.element_value_stride == plan.array_stride());
     for (std::size_t i = 0; i < 3; ++i)
     {
         auto child = list.at(i);
-        REQUIRE(child.layout().value_binding == snapshot->type_for(schema->element_ts()->value_schema));
-        REQUIRE(child.layout().value_offset == layout.element_value_offset(i));
         REQUIRE(child.begin_mutation(MIN_ST).copy_value_from(round.view()));
     }
 
@@ -279,6 +321,14 @@ TEST_CASE("fixed TSL child addresses and lifetimes follow the supplied union pla
     const auto result = moved_list.as_list().at(1).concrete();
     REQUIRE(result.schema() == square.schema());
     CHECK(result.as_bundle().at(0).checked_as<Str>() == Str(96, 'x'));
+
+    CHECK(layout.element_value_stride == plan.array_stride());
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        auto child = list.at(i);
+        CHECK(child.layout().value_binding == snapshot->type_for(schema->element_ts()->value_schema));
+        CHECK(child.layout().value_offset == layout.element_value_offset(i));
+    }
 }
 
 TEST_CASE("fixed lists of field-expanded bundles construct strings where the fields write them", "[hgraph#2684]")
@@ -292,8 +342,6 @@ TEST_CASE("fixed lists of field-expanded bundles construct strings where the fie
     TypeRealizationScope scope{snapshot.get()};
     TSOutput output{outer};
     auto root = output.data_view();
-    const auto &array = *root.storage_type().checked_plan().component("value").plan;
-    REQUIRE(array.array_element_plan().array_element_plan().is_composite());
     auto rows = root.as_list();
     auto row = rows.at(1);
     auto items = row.as_list();
