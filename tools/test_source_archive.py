@@ -1,5 +1,6 @@
 """The source bundle cannot redirect writes or publish escaping archive entries."""
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from source_archive import write_archive
+from source_archive import write_archive, write_build_pack
 
 
 def archive(*members):
@@ -129,6 +130,44 @@ class SourceArchive(unittest.TestCase):
             result = subprocess.run([sys.executable, str(script), option], capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn('unrecognized arguments', result.stderr)
+
+    def test_build_pack_stages_and_packs_each_pinned_checkout(self):
+        build = self.root / 'build'
+        build.mkdir()
+        packages = (
+            '',
+            'external/hgraph_spec',
+            'external/hgraph_spec_audit',
+            'external/hgraph_spec_audit/spec',
+            'external/hgraph_spec_audit/stdlib',
+        )
+        expected = {
+            (Path('source') / package / 'tracked.txt').as_posix(): self.root / package
+            for package in packages
+        }
+        for package in packages[1:]:
+            checkout = self.root / package
+            checkout.mkdir(parents=True, exist_ok=True)
+            (checkout / '.git').touch()
+
+        def git_archive(command, *, cwd):
+            self.assertEqual(command[:3], ['git', 'archive', '--format=tar'])
+            self.assertEqual(command[-1], 'HEAD')
+            prefix = command[3].removeprefix('--prefix=')
+            name = prefix + 'tracked.txt'
+            self.assertEqual(cwd, expected[name])
+            return archive(tarfile.TarInfo(name))
+
+        # macOS tar can emit AppleDouble entries for fixture filesystem metadata.
+        with (patch.dict(os.environ, {'COPYFILE_DISABLE': '1'}),
+              patch('source_archive.subprocess.check_output', side_effect=git_archive)):
+            write_build_pack(self.root, build)
+
+        with tarfile.open(build / 'source.tar') as result:
+            self.assertEqual({member.name for member in result if member.isfile()}, set(expected))
+            for name in expected:
+                self.assertEqual(result.extractfile(name).read(), b'payload')
+                self.assertEqual((build / name).read_bytes(), b'payload')
 
 
 if __name__ == '__main__':
