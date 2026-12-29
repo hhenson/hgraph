@@ -225,7 +225,7 @@ rm -rf asan-pack
 '''
 platforms = ["linux"]
 arch = ["x86_64"]
-env = { CXX = "g++-14" }
+env = { CC = "gcc-14", CXX = "g++-14" }
 artifacts = ["$HGL_AI_BUILD_DIR/asan.tar.zst"]
 address_limit = false
 cargo_group = "asan"
@@ -233,7 +233,7 @@ parallel_safe = true
 memcap_gb = 68
 time = "120m"
 parser = "gcc"
-needs = ["step:setup", "tool:g++-14", "tool:zstd"]
+needs = ["step:setup", "tool:gcc-14", "tool:g++-14", "tool:zstd"]
 
 # --- Linux: the Python wheel ---
 [[step]]
@@ -256,14 +256,14 @@ set -- dist/hgraph-*-cp312-abi3-linux_x86_64.whl
 '''
 platforms = ["linux"]
 arch = ["x86_64"]
-env = { CXX = "g++-14" }
+env = { CC = "gcc-14", CXX = "g++-14" }
 artifacts = ["$HGL_AI_BUILD_DIR/dist/*.whl"]
 cargo_group = "wheel"
 parallel_safe = true
 memcap_gb = 28
 time = "90m"
 parser = "gcc"
-needs = ["step:setup", "tool:g++-14"]
+needs = ["step:setup", "tool:gcc-14", "tool:g++-14"]
 
 # --- macOS ---
 # As `setup`, with the wheels unpacked: no step here can download them.

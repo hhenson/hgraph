@@ -17,7 +17,7 @@ parallel_safe = true
 memcap_gb = 8
 time = "60m"
 parser = "ctest"
-needs = ["tool:tar", "tool:zstd", "tool:g++-14"]
+needs = ["tool:tar", "tool:zstd", "tool:gcc-14", "tool:g++-14"]
 
 # The Python suite and the installed Python extension and native consumers. Rust's and
 # Arrow's worker pools are bounded: on a host with many processors they exceed the cap.
@@ -26,14 +26,14 @@ name = "wheel-test"
 run = "tar -xf artifacts/setup/python.tar.gz && tar -xf artifacts/setup/source.tar && tar -xf artifacts/python-large/python-large.tar.gz && tests/packed/wheel-test"
 platforms = ["linux"]
 arch = ["x86_64"]
-env = { CXX = "g++-14", TOKIO_WORKER_THREADS = "2", RAYON_NUM_THREADS = "2" }
+env = { CC = "gcc-14", CXX = "g++-14", TOKIO_WORKER_THREADS = "2", RAYON_NUM_THREADS = "2" }
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
 cargo_group = "wheel"
 parallel_safe = true
 memcap_gb = 16
 time = "60m"
 parser = "junit"
-needs = ["tool:tar", "tool:g++-14"]
+needs = ["tool:tar", "tool:gcc-14", "tool:g++-14"]
 
 [[step]]
 name = "wheel-test-macos"
