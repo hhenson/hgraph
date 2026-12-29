@@ -102,22 +102,13 @@ set -eu
 cd "$HGL_AI_BUILD_DIR"
 rm -rf python source deps
 mkdir deps
-git -C "$HGL_AI_SRC" archive --prefix=source/ -o "$PWD/part.tar" HEAD
-tar -xf part.tar
-# The tests read the shared specification. `git archive` leaves submodules out.
-for path in external/hgraph_spec external/hgraph_spec_audit external/hgraph_spec_audit/spec external/hgraph_spec_audit/stdlib; do
-  [ -e "$HGL_AI_SRC/$path/.git" ] || { echo "error: the submodule $path is not checked out" >&2; exit 1; }
-  git -C "$HGL_AI_SRC/$path" archive --prefix="source/$path/" -o "$PWD/part.tar" HEAD
-  tar -xf part.tar
-done
-rm part.tar
-tar -cf source.tar source
 cp -R "$HGL_AI_SOURCE_DATE"/* deps/date
 cp -R "$HGL_AI_SOURCE_FMT"/* deps/fmt
 cp -R "$HGL_AI_SOURCE_SPDLOG"/* deps/spdlog
 cp -R "$HGL_AI_SOURCE_SIMDJSON"/* deps/simdjson
 cp -R "$HGL_AI_SOURCE_CATCH2"/* deps/catch2
 cp -R "$HGL_AI_SOURCE_PYTHON_LINUX/python" python
+python/bin/python3 "$HGL_AI_SRC/tools/source_archive.py" --build-pack
 uv="$HGL_AI_SOURCE_UV/uv-x86_64-unknown-linux-gnu/uv"
 export UV_CACHE_DIR="$PWD/uv-cache" UV_LINK_MODE=copy UV_NO_PROGRESS=1 UV_CONCURRENT_INSTALLS=4
 export UV_PYTHON="$PWD/python/bin/python3" UV_PYTHON_DOWNLOADS=never UV_BREAK_SYSTEM_PACKAGES=1
@@ -274,22 +265,13 @@ set -eu
 cd "$HGL_AI_BUILD_DIR"
 rm -rf python source deps
 mkdir deps
-git -C "$HGL_AI_SRC" archive --prefix=source/ -o "$PWD/part.tar" HEAD
-tar -xf part.tar
-# The tests read the shared specification. `git archive` leaves submodules out.
-for path in external/hgraph_spec external/hgraph_spec_audit external/hgraph_spec_audit/spec external/hgraph_spec_audit/stdlib; do
-  [ -e "$HGL_AI_SRC/$path/.git" ] || { echo "error: the submodule $path is not checked out" >&2; exit 1; }
-  git -C "$HGL_AI_SRC/$path" archive --prefix="source/$path/" -o "$PWD/part.tar" HEAD
-  tar -xf part.tar
-done
-rm part.tar
-tar -cf source.tar source
 cp -R "$HGL_AI_SOURCE_DATE"/* deps/date
 cp -R "$HGL_AI_SOURCE_FMT"/* deps/fmt
 cp -R "$HGL_AI_SOURCE_SPDLOG"/* deps/spdlog
 cp -R "$HGL_AI_SOURCE_SIMDJSON"/* deps/simdjson
 cp -R "$HGL_AI_SOURCE_PYTHON_MACOS/python" python
 chmod -R u+w python deps
+python/bin/python3 "$HGL_AI_SRC/tools/source_archive.py" --build-pack
 site="$PWD/python/lib/python3.12/site-packages"
 env | sed -n 's/^HGL_AI_SOURCE_PY_[A-Z0-9_]*=//p' | while IFS= read -r wheel; do
   cp -R "$wheel/." "$site/"

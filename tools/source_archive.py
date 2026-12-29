@@ -1,5 +1,6 @@
-"""Export HEAD and pinned shared inputs to dist/hgraph-source.tar.gz."""
+"""Export HEAD and pinned shared inputs to dist/hgraph-source.tar.gz or a build pack."""
 import argparse
+from collections.abc import Iterator
 from contextlib import ExitStack
 import io
 import os
@@ -87,21 +88,38 @@ def write_archive(root: Path, archives: list[bytes]) -> Path:
     return output
 
 
-def main() -> None:
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    subprocess.run([sys.executable, str(ROOT / 'tools/shared_artifacts.py'), '--check'], check=True)
+def export_sources(root: Path, prefix: str, *, release: bool) -> Iterator[bytes]:
     # Fixed package paths and prefixes are not CLI or manifest inputs.
     packages = ('', 'external/hgraph_spec',
                 'external/hgraph_spec_audit', 'external/hgraph_spec_audit/spec',
                 'external/hgraph_spec_audit/stdlib')
-    archives = []
     for package in packages:
-        checkout = ROOT / package
-        subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], cwd=checkout, check=True)
-        prefix = 'hgraph/' + (package + '/' if package else '')
-        archives.append(subprocess.check_output(
-            ['git', 'archive', '--format=tar', '--prefix=' + prefix, 'HEAD'], cwd=checkout))
-    print(write_archive(ROOT, archives))
+        checkout = root / package
+        if release:
+            subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], cwd=checkout, check=True)
+        elif package and not (checkout / '.git').exists():
+            raise SystemExit(f'error: the submodule {package} is not checked out')
+        package_prefix = prefix + (package + '/' if package else '')
+        yield subprocess.check_output(
+            ['git', 'archive', '--format=tar', '--prefix=' + package_prefix, 'HEAD'], cwd=checkout)
+
+
+def write_build_pack(root: Path, directory: Path) -> None:
+    for archive in export_sources(root, 'source/', release=False):
+        subprocess.run(['tar', '-xf', '-'], cwd=directory, input=archive, check=True)
+    subprocess.run(['tar', '-cf', 'source.tar', 'source'], cwd=directory, check=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--build-pack', action='store_true',
+                        help='stage source/ and write source.tar in the current build directory')
+    if parser.parse_args().build_pack:
+        write_build_pack(ROOT, Path.cwd())
+        return
+
+    subprocess.run([sys.executable, str(ROOT / 'tools/shared_artifacts.py'), '--check'], check=True)
+    print(write_archive(ROOT, list(export_sources(ROOT, 'hgraph/', release=True))))
 
 
 if __name__ == '__main__':
