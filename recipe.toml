@@ -2,12 +2,12 @@
 # what is packed here, on a host with no checkout.
 #
 # Linux: the C++ libraries and tests with AddressSanitizer, and the Python wheel.
-# macOS: the Python wheel. Python is 3.12 only. GitHub covers the rest: Windows, other
+# macOS and Windows: the Python wheel. Python is 3.12 only. GitHub covers the rest: other
 # Python versions, and at a release the extensions (kafka, analytics, web, persistence),
 # which no step here builds.
 #
-# A step has no home. On macOS it has no network either. So Python, the packages and the C++
-# libraries are the sources below, which the builder checks. A Linux host needs g++-14, the
+# On Linux and macOS a step has no home, and on macOS no network. So Python, the packages and
+# the C++ libraries are the sources below, which the builder checks. A Linux host needs g++-14, the
 # compiler of GitHub's builds, with binutils and zstd; a Mac needs Apple's command line
 # tools. v2's recipe is recipes/hgraph.toml of hgl-ai; the memory limits are its figures.
 repo = "hgraph"
@@ -373,3 +373,71 @@ memcap_gb = 16
 time = "90m"
 parser = "clang"
 needs = ["step:setup-macos"]
+
+# --- Windows ---
+# A builder on Windows runs each step in PowerShell from the checkout, one after the other.
+# It stages no source and no submodule, so these steps download them: Python and the packages
+# with uv, by uv.lock where the wheel's tests use them. A host needs git, cmake, uv and Visual
+# Studio's C++ tools. tests/packed/windows.ps1 is what the steps share.
+# The name `pack` is the builder's: the tester reads tests.toml from that step.
+[[step]]
+name = "pack"
+run = '''Get-Item tests.toml, tests/packed/*.ps1 | ForEach-Object Name'''
+platforms = ["windows"]
+arch = ["x86_64"]
+artifacts = ["tests.toml", "tests/packed/*.ps1"]
+memcap_gb = 1
+time = "5m"
+parser = "lines"
+
+# As `setup`: the tests read the shared specification. Text files keep their line ends.
+[[step]]
+name = "setup-windows"
+run = '''
+. tests/packed/windows.ps1
+$env:GIT_CONFIG_COUNT = "1"; $env:GIT_CONFIG_KEY_0 = "core.autocrlf"; $env:GIT_CONFIG_VALUE_0 = "false"
+Run git submodule update --quiet --init --recursive
+$out = $env:HGL_AI_BUILD_DIR -replace "\\", "/"
+Run git archive --prefix=source/ -o "$out/part.tar" HEAD
+Run tar -xf "$out/part.tar" -C $out
+foreach ($path in @(git submodule --quiet foreach --recursive 'echo $displaypath')) {
+  Run git -C $path archive "--prefix=source/$path/" -o "$out/part.tar" HEAD
+  Run tar -xf "$out/part.tar" -C $out
+}
+if (-not (Test-Path "$out/source/external/hgraph_spec_audit/spec/*")) { throw "a submodule is empty" }
+Remove-Item "$out/part.tar"
+Run tar -cf "$out/source.tar" -C $out source
+'''
+platforms = ["windows"]
+arch = ["x86_64"]
+artifacts = ["$HGL_AI_BUILD_DIR/source.tar"]
+memcap_gb = 4
+time = "20m"
+parser = "lines"
+needs = ["tool:git", "tool:tar"]
+
+[[step]]
+name = "wheel-windows"
+run = '''
+. tests/packed/windows.ps1
+Set-Location $env:HGL_AI_BUILD_DIR
+Run uv venv --quiet --managed-python --python 3.12 build-venv
+$python = "$PWD/build-venv/Scripts/python.exe"
+Run uv pip install --quiet --python $python --only-binary :all: ninja==1.13.0 build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
+Enter-Msvc
+$env:PATH = "$PWD/build-venv/Scripts;$env:PATH"
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CMAKE_ARGS = "-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF"
+Run $python -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$PWD/wheel-build" --outdir dist source
+$wheel = Get-One "dist/hgraph-*-cp312-abi3-win_amd64.whl"
+Run $python source/tools/audit_distribution.py $wheel
+Run "$PWD/build-venv/Scripts/abi3audit.exe" --strict $wheel
+'''
+platforms = ["windows"]
+arch = ["x86_64"]
+env = { CMAKE_BUILD_PARALLEL_LEVEL = "12" }
+artifacts = ["$HGL_AI_BUILD_DIR/dist/*.whl"]
+memcap_gb = 28
+time = "120m"
+parser = "msvc"
+needs = ["step:setup-windows", "tool:git", "tool:cmake", "tool:uv"]
