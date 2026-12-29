@@ -1,5 +1,6 @@
 """The source bundle cannot redirect writes or publish escaping archive entries."""
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -157,7 +158,9 @@ class SourceArchive(unittest.TestCase):
             self.assertEqual(cwd, expected[name])
             return archive(tarfile.TarInfo(name))
 
-        with patch('source_archive.subprocess.check_output', side_effect=git_archive):
+        # macOS tar can emit AppleDouble entries for fixture filesystem metadata.
+        with (patch.dict(os.environ, {'COPYFILE_DISABLE': '1'}),
+              patch('source_archive.subprocess.check_output', side_effect=git_archive)):
             write_build_pack(self.root, build)
 
         with tarfile.open(build / 'source.tar') as result:
