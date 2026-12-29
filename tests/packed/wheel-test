@@ -1,0 +1,17 @@
+#!/bin/sh
+# Tests the packed wheel, from the directory where python/ and source/ are unpacked: the
+# Python suite, then the installed Python extension and native consumers.
+set -eu
+root=$(pwd -P)
+py="$root/python/bin/python3"
+site="$root/python/lib/python3.12/site-packages"
+set -- "$root"/artifacts/wheel*/hgraph-*.whl
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "wheel-test: error: expected one hgraph wheel: $*" >&2; exit 1; }
+# Unpacked beside pyarrow, where the extension looks for Arrow.
+"$py" -m zipfile -e "$1" "$site"
+export PATH="$site/cmake/data/bin:$root/python/bin:$PATH"
+cd source
+"$py" -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
+"$py" -m pytest python/tests -q -m "not wip" --junitxml="$HGL_AI_BUILD_DIR/pytest.xml"
+"$py" tests/python_extension_consumer/check.py
+"$py" tests/install_consumer/check.py

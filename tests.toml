@@ -1,0 +1,47 @@
+# The tests of hgraph on hgl-ai v3 (file.tester.tests.v1), run on what recipe.toml packs, on
+# a host with no checkout. Each step runs in an empty copy of the pack, which has the
+# tracked tests/. No shell reads a command: it is programs joined by `&&`.
+repo = "hgraph"
+unit = "repository"
+
+# Leaks are a run of their own (docs/source/developer_guide/debugging.rst).
+[[step]]
+name = "asan-test"
+run = "tar -xf artifacts/setup/python.tar.gz && tar -xf artifacts/setup/source.tar && tar -xf artifacts/asan/asan.tar.zst && tests/packed/asan-test"
+platforms = ["linux"]
+env = { ASAN_OPTIONS = "detect_leaks=0:halt_on_error=1:abort_on_error=1" }
+address_limit = false
+cargo_group = "asan"
+parallel_safe = true
+memcap_gb = 8
+time = "60m"
+parser = "ctest"
+needs = ["tool:tar", "tool:zstd", "tool:g++-15"]
+
+# The Python suite and the installed Python extension and native consumers. Rust's and
+# Arrow's worker pools are bounded: on a host with many processors they exceed the cap.
+[[step]]
+name = "wheel-test"
+run = "tar -xf artifacts/setup/python.tar.gz && tar -xf artifacts/setup/source.tar && tar -xf artifacts/python-large/python-large.tar.gz -C python/lib/python3.12/site-packages && tests/packed/wheel-test"
+platforms = ["linux"]
+env = { CXX = "g++-15", TOKIO_WORKER_THREADS = "2", RAYON_NUM_THREADS = "2" }
+artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
+cargo_group = "wheel"
+parallel_safe = true
+memcap_gb = 16
+time = "60m"
+parser = "junit"
+needs = ["tool:tar", "tool:g++-15"]
+
+[[step]]
+name = "wheel-test-macos"
+run = "tar -xf artifacts/setup-macos/python.tar.gz && tar -xf artifacts/setup-macos/source.tar && tar -xf artifacts/python-large-macos/python-large.tar.gz -C python/lib/python3.12/site-packages && tests/packed/wheel-test"
+platforms = ["macos"]
+env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0" }
+artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
+cargo_group = "wheel"
+parallel_safe = true
+memcap_gb = 4
+time = "60m"
+parser = "junit"
+needs = ["tool:tar"]
