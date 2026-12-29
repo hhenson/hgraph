@@ -7,8 +7,9 @@ py="$root/python/bin/python3"
 site="$root/python/lib/python3.12/site-packages"
 set -- "$root"/artifacts/wheel*/hgraph-*.whl
 [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "wheel-test: error: expected one hgraph wheel: $*" >&2; exit 1; }
-# Unpacked beside pyarrow, where the extension looks for Arrow.
-"$py" -m zipfile -e "$1" "$site"
+# Installed, so that its needs and its Python version are checked against the packed ones.
+"$py" -m pip install --no-index --no-cache-dir --no-compile --break-system-packages \
+  --disable-pip-version-check "$1"
 export PATH="$site/cmake/data/bin:$root/python/bin:$PATH"
 cd source
 "$py" -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"

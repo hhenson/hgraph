@@ -6,6 +6,6 @@ root=$(pwd -P)
 site="$root/python/lib/python3.12/site-packages"
 # CTest's files name the directory of the build.
 find asan -name '*.cmake' -exec sed -i "s|@ROOT@|$root|g" {} +
-export LD_LIBRARY_PATH="$site/pyarrow"
+export LD_LIBRARY_PATH="$root/asan/tests/cpp:$site/pyarrow"
 exec "$site/cmake/data/bin/ctest" --test-dir asan --output-on-failure --no-tests=error \
   --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-2}"

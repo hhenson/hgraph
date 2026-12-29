@@ -7,9 +7,9 @@
 # which no step here builds.
 #
 # A step has no home. On macOS it has no network either. So Python, the packages and the C++
-# libraries are the sources below, which the builder checks. A host needs g++-14 (the
-# compiler of GitHub's builds), binutils and zstd (Linux), or Apple's command line tools (macOS). v2's recipe is recipes/hgraph.toml of
-# hgl-ai; the memory limits are its figures.
+# libraries are the sources below, which the builder checks. A Linux host needs g++-14, the
+# compiler of GitHub's builds, with binutils and zstd; a Mac needs Apple's command line
+# tools. v2's recipe is recipes/hgraph.toml of hgl-ai; the memory limits are its figures.
 repo = "hgraph"
 unit = "repository"
 
@@ -90,9 +90,10 @@ source = [
 
 # --- What the other steps share ---
 # python/  CPython with the packages. It works from any directory.
-# source/  the tracked files. Compiled from here and not from the checkout, each path is the
-#          same relative to the build directory, so a later build gets this one's objects
-#          from ccache. It has no .git, so no commit is compiled in.
+# source/  the tracked files, with those of the submodules. Compiled from here and not from
+#          the checkout, each path is the same relative to the build directory, so a later
+#          build gets this one's objects from ccache. It has no .git, so no commit is
+#          compiled in.
 # deps/    the C++ libraries, at fixed paths for the same reason.
 [[step]]
 name = "setup"
@@ -101,8 +102,16 @@ set -eu
 cd "$HGL_AI_BUILD_DIR"
 rm -rf python source deps
 mkdir deps
-git -C "$HGL_AI_SRC" archive --prefix=source/ HEAD > source.tar
-tar -xf source.tar
+git -C "$HGL_AI_SRC" archive --prefix=source/ -o "$PWD/part.tar" HEAD
+tar -xf part.tar
+# The tests read the shared specification. `git archive` leaves submodules out.
+for path in external/hgraph_spec external/hgraph_spec_audit external/hgraph_spec_audit/spec external/hgraph_spec_audit/stdlib; do
+  [ -e "$HGL_AI_SRC/$path/.git" ] || { echo "error: the submodule $path is not checked out" >&2; exit 1; }
+  git -C "$HGL_AI_SRC/$path" archive --prefix="source/$path/" -o "$PWD/part.tar" HEAD
+  tar -xf part.tar
+done
+rm part.tar
+tar -cf source.tar source
 cp -R "$HGL_AI_SOURCE_DATE"/* deps/date
 cp -R "$HGL_AI_SOURCE_FMT"/* deps/fmt
 cp -R "$HGL_AI_SOURCE_SPDLOG"/* deps/spdlog
@@ -128,10 +137,10 @@ bad = [s["name"] for s in load("recipe.toml")["source"]
 if bad:
     sys.exit("error: recipe.toml has another wheel than uv.lock: " + ", ".join(bad))
 '
-tar -cf - --exclude='python/lib/python3.12/site-packages/connectorx*' --exclude='python/lib/python3.12/site-packages/deltalake*' --exclude='python/lib/python3.12/site-packages/_polars_runtime*' \
-  python | gzip -1 > python.tar.gz
+tar -I 'gzip -1' -cf python.tar.gz --exclude='python/lib/python3.12/site-packages/connectorx*' --exclude='python/lib/python3.12/site-packages/deltalake*' --exclude='python/lib/python3.12/site-packages/_polars_runtime*' python
 '''
 platforms = ["linux"]
+arch = ["x86_64"]
 artifacts = ["$HGL_AI_BUILD_DIR/python.tar.gz", "$HGL_AI_BUILD_DIR/source.tar"]
 cargo_group = "setup"
 parallel_safe = true
@@ -145,10 +154,11 @@ needs = ["tool:git", "tool:tar", "source:python-linux", "source:uv", "source:dat
 [[step]]
 name = "python-large"
 run = """
-cd "$HGL_AI_BUILD_DIR/python/lib/python3.12/site-packages" &&
-tar -cf - connectorx* deltalake* _polars_runtime* | gzip -1 > "$HGL_AI_BUILD_DIR/python-large.tar.gz"
+cd "$HGL_AI_BUILD_DIR" &&
+tar -I 'gzip -1' -cf python-large.tar.gz python/lib/python3.12/site-packages/connectorx* python/lib/python3.12/site-packages/deltalake* python/lib/python3.12/site-packages/_polars_runtime*
 """
 platforms = ["linux"]
+arch = ["x86_64"]
 artifacts = ["$HGL_AI_BUILD_DIR/python-large.tar.gz"]
 cargo_group = "python-large"
 parallel_safe = true
@@ -179,24 +189,42 @@ cmake -S source -B asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBU
   -DFETCHCONTENT_SOURCE_DIR_FMT="$PWD/deps/fmt" -DFETCHCONTENT_SOURCE_DIR_SPDLOG="$PWD/deps/spdlog" \
   -DFETCHCONTENT_SOURCE_DIR_SIMDJSON="$PWD/deps/simdjson" -DFETCHCONTENT_SOURCE_DIR_CATCH2="$PWD/deps/catch2"
 cmake --build asan
-# What CTest runs, the worker program and the headers that one test preprocesses.
-{
-  ctest --test-dir asan --show-only=json-v1 | grep -o "$PWD/asan/tests/cpp/hgraph_[a-z_]*" | sed "s|^$PWD/||"
-  echo asan/tests/cpp/hgraph_distributed_worker_host
-  find asan -name '*.cmake' -o -name '*.so' -o -path '*/generated*' -name '*.h*'
-  find deps -name '*.h' -o -name '*.hpp'
-} | sort -u | while IFS= read -r file; do [ ! -f "$file" ] || printf '%s\n' "$file"; done > asan.files
+# What CTest runs, the worker program and the headers that one test preprocesses. A file that
+# is missing here fails the step.
 rm -rf asan-pack asan.tar.zst
-mkdir asan-pack
-tar -cf - -T asan.files | tar -xf - -C asan-pack
-find asan-pack/asan -name '*.cmake' -exec sed -i "s|$PWD|@ROOT@|g" {} +
+ctest --test-dir asan --show-only=json-v1 > asan.json
+python/bin/python3 - <<'PACK'
+import json, os, shutil
+from pathlib import Path
+
+here = os.getcwd() + "/"
+listing = Path("asan.json").read_text()
+tests = json.loads(listing[listing.index("{"):])["tests"]
+programs = {t["command"][0].removeprefix(here) for t in tests}
+programs = {p for p in programs if not p.startswith("python/")} | {"asan/tests/cpp/hgraph_distributed_worker_host"}
+assert {"asan/tests/cpp/hgraph_unit_tests", "asan/tests/cpp/hgraph_integration_tests"} <= programs, programs
+libraries, cmake = list(Path("asan").rglob("*.so")), list(Path("asan").rglob("*.cmake"))
+headers = [p for p in Path("asan").rglob("*.h*") if "generated" in str(p)]
+headers += [p for p in Path("deps").rglob("*.h*")]
+assert libraries and cmake and headers
+for path in [*map(Path, programs), *libraries, *cmake, *headers]:
+    if not path.is_dir():
+        to = "asan-pack" / path
+        to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(path, to)
+for path in cmake:
+    to = "asan-pack" / path
+    to.write_text(to.read_text().replace(here[:-1], "@ROOT@"))
+print("packed", len(tests), "tests,", len(programs), "programs")
+PACK
 # Reports name lines in the large program alone: with all debug information the archive
 # exceeds the 256 MiB of a step.
 find asan-pack/asan/tests/cpp -type f -perm -u+x ! -name '*.*' ! -name hgraph_unit_tests -exec strip --strip-debug {} +
-tar -cf - -C asan-pack asan deps | zstd -q -9 -T"$CMAKE_BUILD_PARALLEL_LEVEL" -o asan.tar.zst
+tar -I "zstd -q -9 -T$CMAKE_BUILD_PARALLEL_LEVEL" -cf asan.tar.zst -C asan-pack asan deps
 rm -rf asan-pack
 '''
 platforms = ["linux"]
+arch = ["x86_64"]
 env = { CXX = "g++-14" }
 artifacts = ["$HGL_AI_BUILD_DIR/asan.tar.zst"]
 address_limit = false
@@ -205,7 +233,7 @@ parallel_safe = true
 memcap_gb = 68
 time = "120m"
 parser = "gcc"
-needs = ["step:setup", "tool:g++-14", "tool:zstd", "source:ccache-linux"]
+needs = ["step:setup", "tool:g++-14", "tool:zstd"]
 
 # --- Linux: the Python wheel ---
 [[step]]
@@ -227,6 +255,7 @@ set -- dist/hgraph-*-cp312-abi3-linux_x86_64.whl
 [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "wheel: error: expected one cp312 abi3 wheel: $*" >&2; exit 1; }
 '''
 platforms = ["linux"]
+arch = ["x86_64"]
 env = { CXX = "g++-14" }
 artifacts = ["$HGL_AI_BUILD_DIR/dist/*.whl"]
 cargo_group = "wheel"
@@ -234,7 +263,7 @@ parallel_safe = true
 memcap_gb = 28
 time = "90m"
 parser = "gcc"
-needs = ["step:setup", "tool:g++-14", "source:ccache-linux"]
+needs = ["step:setup", "tool:g++-14"]
 
 # --- macOS ---
 # As `setup`, with the wheels unpacked: no step here can download them.
@@ -245,8 +274,16 @@ set -eu
 cd "$HGL_AI_BUILD_DIR"
 rm -rf python source deps
 mkdir deps
-git -C "$HGL_AI_SRC" archive --prefix=source/ HEAD > source.tar
-tar -xf source.tar
+git -C "$HGL_AI_SRC" archive --prefix=source/ -o "$PWD/part.tar" HEAD
+tar -xf part.tar
+# The tests read the shared specification. `git archive` leaves submodules out.
+for path in external/hgraph_spec external/hgraph_spec_audit external/hgraph_spec_audit/spec external/hgraph_spec_audit/stdlib; do
+  [ -e "$HGL_AI_SRC/$path/.git" ] || { echo "error: the submodule $path is not checked out" >&2; exit 1; }
+  git -C "$HGL_AI_SRC/$path" archive --prefix="source/$path/" -o "$PWD/part.tar" HEAD
+  tar -xf part.tar
+done
+rm part.tar
+tar -cf source.tar source
 cp -R "$HGL_AI_SOURCE_DATE"/* deps/date
 cp -R "$HGL_AI_SOURCE_FMT"/* deps/fmt
 cp -R "$HGL_AI_SOURCE_SPDLOG"/* deps/spdlog
@@ -260,10 +297,10 @@ done
 cp "$site"/ninja-*.data/scripts/ninja python/bin/ninja
 chmod +x python/bin/ninja "$site"/cmake/data/bin/*
 python/bin/python3 -c 'import numpy, pandas, polars, pyarrow; print("python", pyarrow.__version__)'
-tar -cf - --exclude='python/lib/python3.12/site-packages/connectorx*' --exclude='python/lib/python3.12/site-packages/deltalake*' --exclude='python/lib/python3.12/site-packages/_polars_runtime*' \\
-  python | gzip -1 > python.tar.gz
+tar --options gzip:compression-level=1 -czf python.tar.gz --exclude='python/lib/python3.12/site-packages/connectorx*' --exclude='python/lib/python3.12/site-packages/deltalake*' --exclude='python/lib/python3.12/site-packages/_polars_runtime*' python
 """
 platforms = ["macos"]
+arch = ["aarch64"]
 artifacts = ["$HGL_AI_BUILD_DIR/python.tar.gz", "$HGL_AI_BUILD_DIR/source.tar"]
 cargo_group = "setup"
 parallel_safe = true
@@ -292,10 +329,11 @@ needs = [
 [[step]]
 name = "python-large-macos"
 run = """
-cd "$HGL_AI_BUILD_DIR/python/lib/python3.12/site-packages" &&
-tar -cf - connectorx* deltalake* _polars_runtime* | gzip -1 > "$HGL_AI_BUILD_DIR/python-large.tar.gz"
+cd "$HGL_AI_BUILD_DIR" &&
+tar --options gzip:compression-level=1 -czf python-large.tar.gz python/lib/python3.12/site-packages/connectorx* python/lib/python3.12/site-packages/deltalake* python/lib/python3.12/site-packages/_polars_runtime*
 """
 platforms = ["macos"]
+arch = ["aarch64"]
 artifacts = ["$HGL_AI_BUILD_DIR/python-large.tar.gz"]
 cargo_group = "python-large"
 parallel_safe = true
@@ -326,6 +364,7 @@ python/bin/python3 source/tools/audit_distribution.py "$1"
 python/bin/python3 -m abi3audit --strict "$1"
 '''
 platforms = ["macos"]
+arch = ["aarch64"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0" }
 artifacts = ["$HGL_AI_BUILD_DIR/dist/*.whl"]
 cargo_group = "wheel"
@@ -333,4 +372,4 @@ parallel_safe = true
 memcap_gb = 16
 time = "90m"
 parser = "clang"
-needs = ["step:setup-macos", "source:ccache-macos"]
+needs = ["step:setup-macos"]
