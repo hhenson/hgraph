@@ -441,9 +441,12 @@ target_link_libraries(hgraph_distributed_worker_host PRIVATE hgraph::core)
 hgraph_enable_private_pch(hgraph_distributed_worker_host)
 
 # The tests spawn that program by path, and must not be able to run against a
-# stale one.
+# stale one. Tests that run away from this build directory give a path relative
+# to CTest's working directory instead.
+set(HGRAPH_TEST_WORKER_PROGRAM "$<TARGET_FILE:hgraph_distributed_worker_host>"
+    CACHE STRING "Path of the worker program compiled into the tests")
 target_compile_definitions(hgraph_stdlib_test_objects PRIVATE
-    HGRAPH_TEST_WORKER_PROGRAM="$<TARGET_FILE:hgraph_distributed_worker_host>"
+    HGRAPH_TEST_WORKER_PROGRAM="${HGRAPH_TEST_WORKER_PROGRAM}"
 )
 add_dependencies(hgraph_stdlib_test_objects hgraph_distributed_worker_host)
 
@@ -539,7 +542,7 @@ hgraph_add_test_objects(hgraph_integration_test_objects
     test_spawn_process_failures.cpp
 )
 target_compile_definitions(hgraph_integration_test_objects PRIVATE
-    HGRAPH_TEST_WORKER_PROGRAM="$<TARGET_FILE:hgraph_distributed_worker_host>"
+    HGRAPH_TEST_WORKER_PROGRAM="${HGRAPH_TEST_WORKER_PROGRAM}"
 )
 add_dependencies(hgraph_integration_test_objects hgraph_distributed_worker_host)
 hgraph_add_test_executable(hgraph_integration_tests $<TARGET_OBJECTS:hgraph_integration_test_objects>)
