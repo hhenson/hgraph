@@ -121,7 +121,8 @@ namespace hgraph::ts_data_plan_factory_detail
                                                             const MemoryUtils::StoragePlan &root_plan,
                                                             std::size_t value_offset,
                                                             std::size_t aux_offset,
-                                                            bool root_record = false);
+                                                            bool root_record = false,
+                                                            ValueTypeRef storage_binding = {});
 
     /**
      * What a canonical (schema-only) plan or type takes from the active graph:
@@ -149,6 +150,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
     [[nodiscard]] const TSDataOps &fixed_structured_ts_data_ops(const TSValueTypeMetaData      &schema,
                                                                 const MemoryUtils::StoragePlan &plan,
+                                                                const MemoryUtils::StoragePlan &value_plan,
                                                                 TypeRole role,
                                                                 std::size_t value_offset, std::size_t aux_offset,
                                                                 std::size_t tracking_offset,

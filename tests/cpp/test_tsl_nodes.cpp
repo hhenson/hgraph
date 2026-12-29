@@ -13,11 +13,14 @@
 #include <hgraph/lib/testing/record_replay.h>
 #include <hgraph/runtime/runtime.h>
 #include <hgraph/types/graph_wiring.h>
+#include <hgraph/types/metadata/ts_data_plan_factory.h>
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/static_node.h>
 #include <hgraph/types/time_series/output_mutation.h>
 #include <hgraph/types/time_series/ts_delta.h>
+#include <hgraph/types/value/value_builder.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -30,6 +33,71 @@ namespace
 {
     using namespace hgraph;
     using namespace hgraph::testing;  // `none`, eval_node, replay, record, set_delta, list_delta
+
+    using Shape = NominalBundle<"tests.fixed_shapes", "Shape", true, BundleParents<>, BundleArguments<>,
+                                Field<"name", Str>>;
+    using Round = NominalBundle<"tests.fixed_shapes", "Round", false, BundleParents<Shape>, BundleArguments<>,
+                                Field<"name", Str>, Field<"radius", Float>>;
+    using Square = NominalBundle<"tests.fixed_shapes", "Square", false, BundleParents<Shape>, BundleArguments<>,
+                                 Field<"name", Str>, Field<"side", Float>>;
+    using Shapes = TSL<TS<Shape>, 3>;
+
+    template <typename Alternative>
+    Value shape_value(const Str &name)
+    {
+        BundleBuilder fields{ValuePlanFactory::instance().type_for(value_schema_descriptor<Alternative>::value_meta())};
+        fields.set(0, Value{name}.view());
+        fields.set(1, Value{Float{2.0}}.view());
+        return fields.build();
+    }
+
+    struct WriteShapes
+    {
+        static constexpr auto name = "write_fixed_shapes";
+        static void eval(In<"step", TS<Int>> step, Out<Shapes> out)
+        {
+            const auto &layout = static_cast<const FixedTSLDataLayout &>(out.base().data_view().layout());
+            for (std::size_t i = 0; i < out.size(); ++i)
+            {
+                CHECK(layout.element_value_offset(i) == out[i].data_view().layout().value_offset);
+            }
+            if (step.value() == 1)
+            {
+                out.apply(0, shape_value<Round>("r").view());
+                out.apply(1, shape_value<Round>("s").view());
+                out.apply(2, shape_value<Round>("t").view());
+            }
+            else
+            {
+                out.apply(1, shape_value<Square>(Str(96, 'x')).view());
+            }
+        }
+    };
+
+    struct ReadShapes
+    {
+        static constexpr auto name = "read_fixed_shapes";
+        static void eval(In<"shapes", Shapes> shapes, Out<TS<Str>> out)
+        {
+            Str result;
+            for (std::size_t i = 0; i < shapes.size(); ++i)
+            {
+                const auto child = shapes[i].base().value().concrete();
+                result += child.schema() == value_schema_descriptor<Round>::value_meta() ? "R" : "S";
+                result += child.as_bundle().at(0).checked_as<Str>();
+            }
+            out.set(result);
+        }
+    };
+
+    struct ShapeGraph
+    {
+        static constexpr auto name = "fixed_shapes_graph";
+        static Port<TS<Str>> compose(Wiring &w, Port<TS<Int>> step)
+        {
+            return wire<ReadShapes>(w, wire<WriteShapes>(w, step));
+        }
+    };
 
     // TS<Int> -> TSL<TS<Int>, 2>: child 0 = value, child 1 = value * 10. Exercises both
     // Out<TSL> forms — the flat `set(i, v)` and the per-child `out[i].set(v)`.
@@ -166,6 +234,75 @@ namespace
         }
     };
 }  // namespace
+
+TEST_CASE("fixed TSL owns text across a change of concrete type and graph teardown", "[hgraph#2684]")
+{
+    // Register both alternatives before the graph captures its closed union.
+    (void)value_schema_descriptor<Round>::value_meta();
+    (void)value_schema_descriptor<Square>::value_meta();
+    CHECK_OUTPUT(eval_node<ShapeGraph>(values<Int>(1, 2)),
+                 values<Str>(Str{"RrRsRt"}, Str{"RrS"} + Str(96, 'x') + "Rt"));
+}
+
+TEST_CASE("fixed TSL child addresses and lifetimes follow the supplied union plan", "[hgraph#2684]")
+{
+    const auto *schema = schema_descriptor<Shapes>::ts_meta();
+    const auto round = shape_value<Round>("r");
+    const auto square = shape_value<Square>(Str(96, 'x'));
+    const auto snapshot = TypeRealizationSnapshot::capture(TypeRegistry::instance());
+    const auto binding = snapshot->type_for(schema->value_schema);
+    const auto &plan = binding.checked_plan();
+    // Resolve explicitly, outside a realization scope. The base schema alone
+    // has neither the tag nor enough space for the largest alternative.
+    TSOutput output{TSDataPlanFactory::instance().output_type_for(schema, binding)};
+    auto root = output.data_view();
+    auto list = root.as_list();
+    const auto &layout = static_cast<const FixedTSLDataLayout &>(root.layout());
+    REQUIRE(layout.element_value_stride == plan.array_stride());
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        auto child = list.at(i);
+        REQUIRE(child.layout().value_binding == snapshot->type_for(schema->element_ts()->value_schema));
+        REQUIRE(child.layout().value_offset == layout.element_value_offset(i));
+        REQUIRE(child.begin_mutation(MIN_ST).copy_value_from(round.view()));
+    }
+
+    using Owner = MemoryUtils::ErasedOwner<>;
+    auto copy = Owner::owning_copy(plan, MemoryUtils::advance(root.data(), layout.value_offset));
+    auto moved = Owner::owning_constructed(plan, [&](void *dst) { plan.move_construct(dst, copy.data()); });
+    auto middle = list.at(1);
+    REQUIRE(middle.begin_mutation(MIN_ST + TimeDelta{1}).copy_value_from(square.view()));
+    const ValueView moved_list{binding, moved.data()};
+    CHECK(moved_list.as_list().at(1).concrete().schema() == round.schema());
+    plan.copy_assign(copy.data(), MemoryUtils::advance(root.data(), layout.value_offset));
+    plan.move_assign(moved.data(), copy.data());
+    const auto result = moved_list.as_list().at(1).concrete();
+    REQUIRE(result.schema() == square.schema());
+    CHECK(result.as_bundle().at(0).checked_as<Str>() == Str(96, 'x'));
+}
+
+TEST_CASE("fixed lists of field-expanded bundles construct strings where the fields write them", "[hgraph#2684]")
+{
+    auto &registry = TypeRegistry::instance();
+    const auto *shape = value_schema_descriptor<Shape>::value_meta();
+    (void)value_schema_descriptor<Round>::value_meta();
+    const auto *inner = registry.tsl(registry.tsb(shape), 3);
+    const auto *outer = registry.tsl(inner, 2);
+    const auto snapshot = TypeRealizationSnapshot::capture(registry);
+    TypeRealizationScope scope{snapshot.get()};
+    TSOutput output{outer};
+    auto root = output.data_view();
+    const auto &array = *root.storage_type().checked_plan().component("value").plan;
+    REQUIRE(array.array_element_plan().array_element_plan().is_composite());
+    auto rows = root.as_list();
+    auto row = rows.at(1);
+    auto items = row.as_list();
+    auto item = items.at(2);
+    auto fields = item.as_bundle();
+    auto name = fields.at("name");
+    REQUIRE(name.begin_mutation(MIN_ST).copy_value_from(Value{Str(96, 'z')}.view()));
+    CHECK(name.value().checked_as<Str>() == Str(96, 'z'));
+}
 
 TEST_CASE("tsl: list_delta map and positional forms agree (canonical Value)")
 {
