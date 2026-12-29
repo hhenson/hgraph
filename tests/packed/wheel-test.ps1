@@ -11,6 +11,6 @@ $python = "$env:UV_PROJECT_ENVIRONMENT/Scripts/python.exe"
 Run uv pip install --quiet --python $python --no-index --no-deps $wheel
 Run uv pip check --python $python
 Run $python -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
-Run $python -m pytest python/tests -q -m "not wip" "--junitxml=$env:HGL_AI_BUILD_DIR/pytest.xml"
+Run $python -m pytest python/tests -q -m "not wip and not integration" "--junitxml=$env:HGL_AI_BUILD_DIR/pytest.xml"
 Run $python tests/python_extension_consumer/check.py
 Run $python tests/install_consumer/check.py

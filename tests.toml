@@ -20,8 +20,9 @@ time = "60m"
 parser = "ctest"
 needs = ["tool:tar", "tool:zstd", "tool:gcc-14", "tool:g++-14"]
 
-# The Python suite and the installed Python extension and native consumers. Rust's and
-# Arrow's worker pools are bounded: on a host with many processors they exceed the cap.
+# The Python suite, without the tests marked integration, and the installed Python extension
+# and native consumers. Rust's and Arrow's worker pools are bounded: on a host with many
+# processors they exceed the cap.
 [[step]]
 name = "wheel-test"
 run = "tar -xf artifacts/setup/python.tar.gz && tar -xf artifacts/setup/source.tar && tar -xf artifacts/python-large/python-large.tar.gz && tests/packed/wheel-test"
