@@ -11,12 +11,6 @@ foreach ($name in @{ ProgramFiles = "ProgramFiles"; "ProgramFiles(x86)" = "Progr
   }
 }
 
-# The tester names its directories in the form \\?\C:\..., in which a "/" is no separator.
-foreach ($item in @(Get-ChildItem env:)) {
-  if ($item.Value.StartsWith("\\?\")) { Set-Item "env:$($item.Name)" $item.Value.Substring(4) }
-}
-Set-Location -LiteralPath ($PWD.ProviderPath -replace "^\\\\\?\\", "")
-
 # Runs a program and fails if it fails. What it writes to stderr is no error of its own.
 function Run {
   $program = $args[0]
