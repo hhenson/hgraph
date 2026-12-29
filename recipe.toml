@@ -390,23 +390,27 @@ memcap_gb = 1
 time = "5m"
 parser = "lines"
 
-# As `setup`: the tests read the shared specification. Text files keep their line ends.
+# As `setup`: the tests read the shared specification. Text files keep their line ends:
+# `input` also takes a checkout with CRLF for unchanged.
+# tools/source_archive.py takes a submodule that is not checked out as empty, and has its
+# own list of them. So each one that git names must be at its commit, and in the archive.
 [[step]]
 name = "setup-windows"
 run = '''
 . tests/packed/windows.ps1
-$env:GIT_CONFIG_COUNT = "1"; $env:GIT_CONFIG_KEY_0 = "core.autocrlf"; $env:GIT_CONFIG_VALUE_0 = "false"
+$env:GIT_CONFIG_COUNT = "1"; $env:GIT_CONFIG_KEY_0 = "core.autocrlf"; $env:GIT_CONFIG_VALUE_0 = "input"
 Run git submodule update --quiet --init --recursive
-$out = $env:HGL_AI_BUILD_DIR -replace "\\", "/"
-Run git archive --prefix=source/ -o "$out/part.tar" HEAD
-Run tar -xf "$out/part.tar" -C $out
-foreach ($path in @(git submodule --quiet foreach --recursive 'echo $displaypath')) {
-  Run git -C $path archive "--prefix=source/$path/" -o "$out/part.tar" HEAD
-  Run tar -xf "$out/part.tar" -C $out
+$submodules = @(Run git submodule status --recursive)
+if (-not $submodules -or $submodules -match "^[^ ]") { throw "a submodule is not at its commit: $submodules" }
+Run uv run --quiet --no-project --managed-python --python 3.12 tools/source_archive.py
+Set-Location $env:HGL_AI_BUILD_DIR
+New-Item -ItemType Directory source | Out-Null
+Run tar -xf "$env:HGL_AI_SRC/dist/hgraph-source.tar.gz" --strip-components=1 -C source
+foreach ($line in $submodules) {
+  $path = $line.Trim().Split(" ")[1]
+  if (-not (Test-Path "source/$path/*")) { throw "the archive has no $path" }
 }
-if (-not (Test-Path "$out/source/external/hgraph_spec_audit/spec/*")) { throw "a submodule is empty" }
-Remove-Item "$out/part.tar"
-Run tar -cf "$out/source.tar" -C $out source
+Run tar -cf source.tar source
 '''
 platforms = ["windows"]
 arch = ["x86_64"]
@@ -414,7 +418,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/source.tar"]
 memcap_gb = 4
 time = "20m"
 parser = "lines"
-needs = ["tool:git", "tool:tar"]
+needs = ["tool:git", "tool:tar", "tool:uv"]
 
 [[step]]
 name = "wheel-windows"
@@ -427,6 +431,11 @@ Run uv pip install --quiet --python $python --only-binary :all: ninja==1.13.0 bu
 Enter-Msvc
 $env:PATH = "$PWD/build-venv/Scripts;$env:PATH"
 $env:CMAKE_GENERATOR = "Ninja"
+# The jobs that the builder gives the step. One that gives none: 12 fit memcap_gb.
+if (-not $env:CMAKE_BUILD_PARALLEL_LEVEL) {
+  $env:CMAKE_BUILD_PARALLEL_LEVEL = [Math]::Min([Environment]::ProcessorCount, 12)
+}
+Write-Output "compile jobs: $env:CMAKE_BUILD_PARALLEL_LEVEL"
 $env:CMAKE_ARGS = "-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF"
 Run $python -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$PWD/wheel-build" --outdir dist source
 $wheel = Get-One "dist/hgraph-*-cp312-abi3-win_amd64.whl"
@@ -435,9 +444,9 @@ Run "$PWD/build-venv/Scripts/abi3audit.exe" --strict $wheel
 '''
 platforms = ["windows"]
 arch = ["x86_64"]
-env = { CMAKE_BUILD_PARALLEL_LEVEL = "12" }
 artifacts = ["$HGL_AI_BUILD_DIR/dist/*.whl"]
 memcap_gb = 28
+jobs = 12
 time = "120m"
 parser = "msvc"
 needs = ["step:setup-windows", "tool:git", "tool:cmake", "tool:uv"]

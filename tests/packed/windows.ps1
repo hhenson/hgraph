@@ -11,27 +11,36 @@ foreach ($name in @{ ProgramFiles = "ProgramFiles"; "ProgramFiles(x86)" = "Progr
   }
 }
 
-# Runs a program and fails if it fails. What it writes to stderr is no error of its own.
+# Runs a program. Fails if it is not found, does not start or fails. What it writes to
+# stderr is no error of its own.
 function Run {
-  $program = $args[0]
+  $program = @(Get-Command $args[0] -CommandType Application)[0].Source
   $rest = @($args | Select-Object -Skip 1)
   $ErrorActionPreference = "Continue"
+  $global:LASTEXITCODE = $null # stays so where the program does not start
   & $program @rest
   if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" }
 }
 
-# Takes over the variables of Visual Studio's developer prompt.
+# Takes over the variables of the developer prompt of Visual Studio 2026, which the
+# consumers' checks name too, and logs the compiler.
 function Enter-Msvc {
   $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-  $vs = & $vswhere -products * -latest -property installationPath `
+  $vs = & $vswhere -products * -version "[18,19)" -latest -property installationPath `
     -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
-  if (-not $vs) { throw "Visual Studio's C++ tools for x64 are not installed" }
-  $lines = & $env:COMSPEC /d /s /c "`"$vs\Common7\Tools\VsDevCmd.bat`" -no_logo -arch=x64 -host_arch=x64 && set"
-  if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed ($LASTEXITCODE)" }
+  if (-not $vs) { throw "the C++ tools for x64 of Visual Studio 2026 are not installed" }
+  $lines = & $env:COMSPEC /d /s /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+  if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat failed ($LASTEXITCODE)" }
   foreach ($line in $lines) {
     if ($line -match "^([^=]+)=(.*)$") {
       [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2])
     }
+  }
+  $cl = (Get-Command cl.exe -CommandType Application)[0].Source
+  $banner = @(& $env:COMSPEC /d /c "cl.exe 2>&1")[0]
+  Write-Output "compiler: $cl", $banner
+  if ($banner -notmatch "\b(\d+\.\d+)\.\d+.* x64$" -or [version]$Matches[1] -lt [version]"19.51") {
+    throw "expected MSVC 19.51 or newer for x64"
   }
 }
 

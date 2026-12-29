@@ -9,6 +9,7 @@ import fnmatch
 from http import client as http_client
 import json
 import os
+from pathlib import Path
 import re
 import sys
 from typing import Any
@@ -16,6 +17,7 @@ from urllib import error as urllib_error
 from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
+ROOT = Path(__file__).resolve().parents[1]
 GITHUB_API_MAX_PR_FILES = 3000
 GITHUB_API_PAGE_SIZE = 100
 GITHUB_API_TIMEOUT_SECONDS = 15
@@ -23,7 +25,8 @@ _REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 TIER_PATTERNS: dict[str, tuple[str, ...]] = {
-    # The integration-marked cases of the core Python suite.
+    # The integration-marked cases of the core Python suite. A changed test file with such a
+    # case selects the tier by itself (see _is_marked_core_test).
     "core": (
         "include/hgraph/lib/std/**",
         "include/hgraph/python/**",
@@ -34,6 +37,7 @@ TIER_PATTERNS: dict[str, tuple[str, ...]] = {
         "python/hgraph/_wiring/**",
         "python/hgraph/adaptors/_async.py",
         "python/hgraph/adaptors/data_catalogue/**",
+        "python/hgraph/adaptors/data_frame/**",
         "python/hgraph/adaptors/delta/**",
         "python/hgraph/adaptors/perspective/**",
         "python/hgraph/adaptors/sql/**",
@@ -42,9 +46,6 @@ TIER_PATTERNS: dict[str, tuple[str, ...]] = {
         "python/tests/adaptors/perspective/**",
         "python/tests/adaptors/sql/**",
         "python/tests/adaptors/tornado/**",
-        "python/tests/test_push_source_queues.py",
-        "python/tests/test_spawn.py",
-        "python/tests/test_wiring_introspection_cache.py",
         "src/hgraph/lib/std/**",
         "src/hgraph/python/**",
         "src/hgraph/runtime/**",
@@ -108,6 +109,19 @@ def _matches(path: str, pattern: str) -> bool:
     return fnmatch.fnmatchcase(normalized, pattern)
 
 
+def _is_marked_core_test(path: str) -> bool:
+    """Whether a changed file of the core suite has a case marked integration.
+
+    The wheel runs leave those cases out, so only this tier runs them.
+    """
+    if not _matches(path, "python/tests/**") or not path.endswith(".py"):
+        return False
+    try:
+        return "mark.integration" in (ROOT / path).read_text(encoding="utf-8")
+    except FileNotFoundError:  # The change removes the file.
+        return False
+
+
 def should_run(
     tier: str,
     changed_paths: Iterable[str],
@@ -128,6 +142,8 @@ def should_run(
         if (normalized := _normalize(path))
     ]
     if not normalized_paths:
+        return True
+    if tier == "core" and any(map(_is_marked_core_test, normalized_paths)):
         return True
     return any(
         _matches(path, pattern)
