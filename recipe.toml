@@ -25,9 +25,9 @@ source = [
   { name = "ccache-linux", url = "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-linux-x86_64-musl-static.tar.gz", sha256 = "0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2" },
   { name = "ccache-macos", url = "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz", sha256 = "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72" },
 
-  # The wheels that macOS installs, unpacked: the extra `test` and the build tools, at the
-  # versions of uv.lock where it has them. A change of uv.lock there comes here too. Linux
-  # reads uv.lock itself.
+  # The wheels that macOS installs, unpacked: the extra `test` and the build tools. Linux
+  # reads uv.lock itself, and `setup` there refuses a wheel here that is not in uv.lock,
+  # where uv.lock has its package. A package that is new in the extra is added by hand.
   { name = "py-abi3audit", url = "https://files.pythonhosted.org/packages/75/a8/4bbc458cc2dcb14b0a13be9593bb70f7d424c8244e632e16dbf4aa6cb778/abi3audit-0.0.26-py3-none-any.whl", sha256 = "b94b774984e50ec03481c1dda88c48079f6baec870b263bf7f5e7415feb8802d" },
   { name = "py-abi3info", url = "https://files.pythonhosted.org/packages/d1/43/982c1a3084bc6237a49c806931e461e9e9518e2515332b6d05e9b65ca317/abi3info-2026.9.25-py3-none-any.whl", sha256 = "d5cbf46f358a4e0cafa171572adb67e5dce14a1b316e3c9f577234dbafcd5214" },
   { name = "py-arro3-core", url = "https://files.pythonhosted.org/packages/c0/b5/bff1842ed8dbb2134b004f78c52d977b52a6df1d9389b1284aad02bf4d93/arro3_core-0.8.1-cp311-abi3-macosx_11_0_arm64.whl", sha256 = "463db0b7f698abc19f4274d6df697560bc9c19463cfdbd01094bb0fa6ddd1206" },
@@ -36,8 +36,8 @@ source = [
   { name = "py-botocore", url = "https://files.pythonhosted.org/packages/21/be/38af8e96f3d200c9d34eab8e9f69a4468388ed6030ea04ff012974e5af5a/botocore-1.43.67-py3-none-any.whl", sha256 = "48ab8e9fac26fbc2a700d57010251003e6a5f731cf74d8540fb796bc8f3fc0ef" },
   { name = "py-build", url = "https://files.pythonhosted.org/packages/0d/fe/6bea5c9162869c5beba5d9c8abbed835ec85bf1ec1fba05a3822325c45f3/build-1.5.0-py3-none-any.whl", sha256 = "13f3eecb844759ab66efec90ca17639bbf14dc06cb2fdf37a9010322d9c50a6f" },
   { name = "py-cattrs", url = "https://files.pythonhosted.org/packages/e8/cf/22794a399d99480486120e26e879ef008e21f5e85274c2ed591d568bb326/cattrs-26.2.1-py3-none-any.whl", sha256 = "a12aaa3453dc8f633a815293179f08b7421ed18d2575c459c3c736f840beac24" },
-  { name = "py-certifi", url = "https://files.pythonhosted.org/packages/6d/39/5eec3296860b94ac20bb8ed807725b88f6adfab3f343df592afd975f5f86/certifi-2026.11.20-py3-none-any.whl", sha256 = "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f" },
-  { name = "py-charset-normalizer", url = "https://files.pythonhosted.org/packages/c6/3b/df144a2ee54de30605fb046b80c5948dca47499383e5efecfbca3c46c2f7/charset_normalizer-3.5.3-cp312-cp312-macosx_10_13_universal2.whl", sha256 = "92bf85ecec3ad6374ae50d870bd1deb34de12bc1158b5fd09036d4c435c6f58c" },
+  { name = "py-certifi", url = "https://files.pythonhosted.org/packages/c4/51/29046e48f693c54e5b7412216d447a1d8362c9653148d98c02cdf65fa733/certifi-2026.10.19-py3-none-any.whl", sha256 = "42d35340cc5b9ba78e818ddbff0c5b1c2b779de448a340fd1b989f5fa8670e1b" },
+  { name = "py-charset-normalizer", url = "https://files.pythonhosted.org/packages/70/4a/ecbd131485c07fcdfad54e28946d513e3da22ef3b4bd854dcafae54ec739/charset_normalizer-3.4.9-cp312-cp312-macosx_10_13_universal2.whl", sha256 = "45b0cc4e3556cd875e09102988d1ab8356c998b596c9fced84547c8138b487a0" },
   { name = "py-cmake", url = "https://files.pythonhosted.org/packages/30/5a/578888a6713994abfd97db756c937ce5ced44fa6280e7b7d452eebb8aa83/cmake-4.4.2-py3-none-macosx_10_10_universal2.whl", sha256 = "7a0279d3006c961ba1d62fe4383919ebcb7b770fb3357f6ae1309ca89210183b" },
   { name = "py-connectorx", url = "https://files.pythonhosted.org/packages/23/5c/e1e82bcb235fa52280696b01a975535800c0b8c3c12af7c5ddbb42a39010/connectorx-0.4.5-cp312-cp312-macosx_11_0_arm64.whl", sha256 = "27539e03408705f318572b163c419572a114fdc9baf4d1e6cd746bb87f573cf2" },
   { name = "py-deltalake", url = "https://files.pythonhosted.org/packages/cb/57/7ef2f9ea436d90bc8797fd4c0a6d1df43865d0fe716525e847678582a114/deltalake-1.6.2-cp310-abi3-macosx_11_0_arm64.whl", sha256 = "6dd5efcf165c5418a02afe6de4b9d88c268c6c4eae2a4c38d40eab72bc69c8ee" },
@@ -45,11 +45,11 @@ source = [
   { name = "py-duckdb", url = "https://files.pythonhosted.org/packages/bf/5c/bf02da0b354fe83cca4f95a4fbf762181af466f7d551ab2a093f7698882a/duckdb-1.5.5-cp312-cp312-macosx_11_0_arm64.whl", sha256 = "f0b88535a5d86fdd63dba6ea02ab68c003dfb9e4892b11256ef24c4da208baae" },
   { name = "py-frozendict", url = "https://files.pythonhosted.org/packages/38/74/f94141b38a51a553efef7f510fc213894161ae49b88bffd037f8d2a7cb2f/frozendict-2.4.7-py3-none-any.whl", sha256 = "972af65924ea25cf5b4d9326d549e69a9a4918d8a76a9d3a7cd174d98b237550" },
   { name = "py-hypothesis", url = "https://files.pythonhosted.org/packages/8d/e5/120642320291d8d117a83491d93527149ddbd15e56399274741fc4bd3a9a/hypothesis-6.165.2-cp312-cp312-macosx_11_0_arm64.whl", sha256 = "306763ce7186e08ee30dba409b320873d1afc54adf76b44c6bf83b5867d17359" },
-  { name = "py-idna", url = "https://files.pythonhosted.org/packages/30/a7/caf58945e4b58d65a2e1600a58874c054186ed409c4ea39de423a0862dcb/idna-3.22-py3-none-any.whl", sha256 = "31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4" },
+  { name = "py-idna", url = "https://files.pythonhosted.org/packages/1e/5e/d4e9f1a599fb8e573b7b87160658329fbf28d19eac2718f51fc3def3aa5a/idna-3.18-py3-none-any.whl", sha256 = "7f952cbe720b688055e3f87de14f5c3e5fdaa8bc3928985c4077ca689de849a2" },
   { name = "py-iniconfig", url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl", sha256 = "f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12" },
   { name = "py-jmespath", url = "https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl", sha256 = "a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64" },
   { name = "py-kaitaistruct", url = "https://files.pythonhosted.org/packages/4a/4a/cf14bf3b1f5ffb13c69cf5f0ea78031247790558ee88984a8bdd22fae60d/kaitaistruct-0.11-py2.py3-none-any.whl", sha256 = "5c6ce79177b4e193a577ecd359e26516d1d6d000a0bffd6e1010f2a46a62a561" },
-  { name = "py-markdown-it-py", url = "https://files.pythonhosted.org/packages/18/9e/fe8e0e95757f448e97099819bdfcd0efeea28b85abb4944c13fa9165fe16/markdown_it_py-4.4.0-py3-none-any.whl", sha256 = "54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad" },
+  { name = "py-markdown-it-py", url = "https://files.pythonhosted.org/packages/b3/81/4da04ced5a082363ecfa159c010d200ecbd959ae410c10c0264a38cac0f5/markdown_it_py-4.2.0-py3-none-any.whl", sha256 = "9f7ebbcd14fe59494226453aed97c1070d83f8d24b6fc3a3bcf9a38092641c4a" },
   { name = "py-mdurl", url = "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl", sha256 = "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8" },
   { name = "py-nanobind", url = "https://files.pythonhosted.org/packages/39/8d/cec69a0a804711fd89f47fad92cd2a438a1ceaafd9dabaf3b8b403b5cbba/nanobind-2.13.0-py3-none-any.whl", sha256 = "9268d7201eaf5519ae61b7a83175f2af77088cb4b99dd3ce5b00550f697da7b7" },
   { name = "py-ninja", url = "https://files.pythonhosted.org/packages/3c/74/d02409ed2aa865e051b7edda22ad416a39d81a84980f544f8de717cab133/ninja-1.13.0-py3-none-macosx_10_9_universal2.whl", sha256 = "fa2a8bfc62e31b08f83127d1613d10821775a0eb334197154c4d6067b7068ff1" },
@@ -116,6 +116,18 @@ export UV_PYTHON="$PWD/python/bin/python3" UV_PYTHON_DOWNLOADS=never UV_BREAK_SY
 "$uv" pip install --only-binary :all: --require-hashes -r requirements.txt
 "$uv" pip install --only-binary :all: cmake==4.4.2 ninja==1.13.0 build==1.5.0 scikit-build-core==1.0.3 nanobind==2.13.0
 rm -rf uv-cache
+# Both files are the change's own, so one change can raise them together.
+python/bin/python3 -c '
+import sys, tomllib
+load = lambda name: tomllib.load(open("source/" + name, "rb"))
+lock = {}
+for p in load("uv.lock")["package"]:
+    lock.setdefault(p["name"], set()).update(w["hash"] for w in p.get("wheels", []))
+bad = [s["name"] for s in load("recipe.toml")["source"]
+       if s["name"][:3] == "py-" and "sha256:" + s["sha256"] not in lock.get(s["name"][3:], {"sha256:" + s["sha256"]})]
+if bad:
+    sys.exit("error: recipe.toml has another wheel than uv.lock: " + ", ".join(bad))
+'
 tar -cf - --exclude='python/lib/python3.12/site-packages/connectorx*' --exclude='python/lib/python3.12/site-packages/deltalake*' --exclude='python/lib/python3.12/site-packages/_polars_runtime*' \
   python | gzip -1 > python.tar.gz
 '''
