@@ -1,6 +1,7 @@
 # The tests of hgraph on hgl-ai v3 (file.tester.tests.v1), run on what recipe.toml packs, on
 # a host with no checkout. Each step runs in an empty copy of the pack, which has the
-# tracked tests/. No shell reads a command: it is programs joined by `&&`.
+# tracked tests/, on Windows the scripts of tests/packed/ alone. On Linux and macOS no shell
+# reads a command: it is programs joined by `&&`.
 repo = "hgraph"
 unit = "repository"
 
@@ -19,8 +20,9 @@ time = "60m"
 parser = "ctest"
 needs = ["tool:tar", "tool:zstd", "tool:gcc-14", "tool:g++-14"]
 
-# The Python suite and the installed Python extension and native consumers. Rust's and
-# Arrow's worker pools are bounded: on a host with many processors they exceed the cap.
+# The Python suite, without the tests marked integration, and the installed Python extension
+# and native consumers. Rust's and Arrow's worker pools are bounded: on a host with many
+# processors they exceed the cap.
 [[step]]
 name = "wheel-test"
 run = "tar -xf artifacts/setup/python.tar.gz && tar -xf artifacts/setup/source.tar && tar -xf artifacts/python-large/python-large.tar.gz && tests/packed/wheel-test"
@@ -48,3 +50,19 @@ memcap_gb = 4
 time = "60m"
 parser = "junit"
 needs = ["tool:tar"]
+
+# Windows runs the script in PowerShell. It makes its Python environment from uv.lock, so the
+# host needs uv and the network, and Visual Studio for the consumers.
+[[step]]
+name = "wheel-test-windows"
+run = "& ./tests/packed/wheel-test.ps1"
+platforms = ["windows"]
+arch = ["x86_64"]
+artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
+env = { TOKIO_WORKER_THREADS = "2", RAYON_NUM_THREADS = "2" }
+cargo_group = "wheel"
+parallel_safe = true
+memcap_gb = 16
+time = "60m"
+parser = "junit"
+needs = ["tool:tar", "tool:uv", "tool:cmake"]

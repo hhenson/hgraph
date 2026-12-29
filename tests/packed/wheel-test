@@ -13,6 +13,6 @@ set -- "$root"/artifacts/wheel*/hgraph-*.whl
 export PATH="$site/cmake/data/bin:$root/python/bin:$PATH"
 cd source
 "$py" -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
-"$py" -m pytest python/tests -q -m "not wip" --junitxml="$HGL_AI_BUILD_DIR/pytest.xml"
+"$py" -m pytest python/tests -q -m "not wip and not integration" --junitxml="$HGL_AI_BUILD_DIR/pytest.xml"
 "$py" tests/python_extension_consumer/check.py
 "$py" tests/install_consumer/check.py

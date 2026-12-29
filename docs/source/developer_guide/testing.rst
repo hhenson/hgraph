@@ -99,7 +99,8 @@ must end the graph too: the test signals that the work is done, not that it gave
 the expected answer, and asserts the answer afterwards. The wheel matrix leaves
 these cases out. ``release-wheels.yml`` runs them once per platform when
 ``tools/ci_path_gate.py`` selects the ``core`` tier for the changed paths, and
-always for a release. The full local gate (``-m "not wip"``) includes them, and
+always for a release. A changed test file with a marked case selects it by itself;
+the sources that such a case covers are listed there. The full local gate (``-m "not wip"``) includes them, and
 ``-m integration`` runs them alone.
 
 The web extension's ``test_bad_input.py`` serves on a real socket and carries the

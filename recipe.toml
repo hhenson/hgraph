@@ -2,12 +2,12 @@
 # what is packed here, on a host with no checkout.
 #
 # Linux: the C++ libraries and tests with AddressSanitizer, and the Python wheel.
-# macOS: the Python wheel. Python is 3.12 only. GitHub covers the rest: Windows, other
+# macOS and Windows: the Python wheel. Python is 3.12 only. GitHub covers the rest: other
 # Python versions, and at a release the extensions (kafka, analytics, web, persistence),
 # which no step here builds.
 #
-# A step has no home. On macOS it has no network either. So Python, the packages and the C++
-# libraries are the sources below, which the builder checks. A Linux host needs g++-14, the
+# On Linux and macOS a step has no home, and on macOS no network. So Python, the packages and
+# the C++ libraries are the sources below, which the builder checks. A Linux host needs g++-14, the
 # compiler of GitHub's builds, with binutils and zstd; a Mac needs Apple's command line
 # tools. v2's recipe is recipes/hgraph.toml of hgl-ai; the memory limits are its figures.
 repo = "hgraph"
@@ -373,3 +373,80 @@ memcap_gb = 16
 time = "90m"
 parser = "clang"
 needs = ["step:setup-macos"]
+
+# --- Windows ---
+# A builder on Windows runs each step in PowerShell from the checkout, one after the other.
+# It stages no source and no submodule, so these steps download them: Python and the packages
+# with uv, by uv.lock where the wheel's tests use them. A host needs git, cmake, uv and Visual
+# Studio's C++ tools. tests/packed/windows.ps1 is what the steps share.
+# The name `pack` is the builder's: the tester reads tests.toml from that step.
+[[step]]
+name = "pack"
+run = '''Get-Item tests.toml, tests/packed/*.ps1 | ForEach-Object Name'''
+platforms = ["windows"]
+arch = ["x86_64"]
+artifacts = ["tests.toml", "tests/packed/*.ps1"]
+memcap_gb = 1
+time = "5m"
+parser = "lines"
+
+# As `setup`: the tests read the shared specification. Text files keep their line ends:
+# `input` also takes a checkout with CRLF for unchanged.
+# tools/source_archive.py takes a submodule that is not checked out as empty, and has its
+# own list of them. So each one that git names must be at its commit, and in the archive.
+[[step]]
+name = "setup-windows"
+run = '''
+. tests/packed/windows.ps1
+$env:GIT_CONFIG_COUNT = "1"; $env:GIT_CONFIG_KEY_0 = "core.autocrlf"; $env:GIT_CONFIG_VALUE_0 = "input"
+Run git submodule update --quiet --init --recursive
+$submodules = @(Run git submodule status --recursive)
+if (-not $submodules -or $submodules -match "^[^ ]") { throw "a submodule is not at its commit: $submodules" }
+Run uv run --quiet --no-project --managed-python --python 3.12 tools/source_archive.py
+Set-Location $env:HGL_AI_BUILD_DIR
+New-Item -ItemType Directory source | Out-Null
+Run tar -xf "$env:HGL_AI_SRC/dist/hgraph-source.tar.gz" --strip-components=1 -C source
+foreach ($line in $submodules) {
+  $path = $line.Trim().Split(" ")[1]
+  if (-not (Test-Path "source/$path/*")) { throw "the archive has no $path" }
+}
+Run tar -cf source.tar source
+'''
+platforms = ["windows"]
+arch = ["x86_64"]
+artifacts = ["$HGL_AI_BUILD_DIR/source.tar"]
+memcap_gb = 4
+time = "20m"
+parser = "lines"
+needs = ["tool:git", "tool:tar", "tool:uv"]
+
+[[step]]
+name = "wheel-windows"
+run = '''
+. tests/packed/windows.ps1
+Set-Location $env:HGL_AI_BUILD_DIR
+Run uv venv --quiet --managed-python --python 3.12 build-venv
+$python = "$PWD/build-venv/Scripts/python.exe"
+Run uv pip install --quiet --python $python --only-binary :all: ninja==1.13.0 build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
+Enter-Msvc
+$env:PATH = "$PWD/build-venv/Scripts;$env:PATH"
+$env:CMAKE_GENERATOR = "Ninja"
+# The jobs that the builder gives the step. One that gives none: 12 fit memcap_gb.
+if (-not $env:CMAKE_BUILD_PARALLEL_LEVEL) {
+  $env:CMAKE_BUILD_PARALLEL_LEVEL = [Math]::Min([Environment]::ProcessorCount, 12)
+}
+Write-Output "compile jobs: $env:CMAKE_BUILD_PARALLEL_LEVEL"
+$env:CMAKE_ARGS = "-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF"
+Run $python -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$PWD/wheel-build" --outdir dist source
+$wheel = Get-One "dist/hgraph-*-cp312-abi3-win_amd64.whl"
+Run $python source/tools/audit_distribution.py $wheel
+Run "$PWD/build-venv/Scripts/abi3audit.exe" --strict $wheel
+'''
+platforms = ["windows"]
+arch = ["x86_64"]
+artifacts = ["$HGL_AI_BUILD_DIR/dist/*.whl"]
+memcap_gb = 28
+jobs = 12
+time = "120m"
+parser = "msvc"
+needs = ["step:setup-windows", "tool:git", "tool:cmake", "tool:uv"]
