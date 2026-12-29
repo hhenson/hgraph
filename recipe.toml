@@ -7,8 +7,8 @@
 # which no step here builds.
 #
 # A step has no home. On macOS it has no network either. So Python, the packages and the C++
-# libraries are the sources below, which the builder checks. A host needs g++-15, binutils and
-# zstd (Linux), or Apple's command line tools (macOS). v2's recipe is recipes/hgraph.toml of
+# libraries are the sources below, which the builder checks. A host needs g++-14 (the
+# compiler of GitHub's builds), binutils and zstd (Linux), or Apple's command line tools (macOS). v2's recipe is recipes/hgraph.toml of
 # hgl-ai; the memory limits are its figures.
 repo = "hgraph"
 unit = "repository"
@@ -197,7 +197,7 @@ tar -cf - -C asan-pack asan deps | zstd -q -9 -T"$CMAKE_BUILD_PARALLEL_LEVEL" -o
 rm -rf asan-pack
 '''
 platforms = ["linux"]
-env = { CXX = "g++-15" }
+env = { CXX = "g++-14" }
 artifacts = ["$HGL_AI_BUILD_DIR/asan.tar.zst"]
 address_limit = false
 cargo_group = "asan"
@@ -205,7 +205,7 @@ parallel_safe = true
 memcap_gb = 68
 time = "120m"
 parser = "gcc"
-needs = ["step:setup", "tool:g++-15", "tool:zstd", "source:ccache-linux"]
+needs = ["step:setup", "tool:g++-14", "tool:zstd", "source:ccache-linux"]
 
 # --- Linux: the Python wheel ---
 [[step]]
@@ -227,14 +227,14 @@ set -- dist/hgraph-*-cp312-abi3-linux_x86_64.whl
 [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "wheel: error: expected one cp312 abi3 wheel: $*" >&2; exit 1; }
 '''
 platforms = ["linux"]
-env = { CXX = "g++-15" }
+env = { CXX = "g++-14" }
 artifacts = ["$HGL_AI_BUILD_DIR/dist/*.whl"]
 cargo_group = "wheel"
 parallel_safe = true
 memcap_gb = 28
 time = "90m"
 parser = "gcc"
-needs = ["step:setup", "tool:g++-15", "source:ccache-linux"]
+needs = ["step:setup", "tool:g++-14", "source:ccache-linux"]
 
 # --- macOS ---
 # As `setup`, with the wheels unpacked: no step here can download them.
