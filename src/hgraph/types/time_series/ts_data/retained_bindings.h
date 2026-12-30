@@ -22,7 +22,10 @@ namespace hgraph::detail
         struct Route
         {
             TimeSeriesReference target;
+            // The endpoint may follow another producer while we are stopped.
+            TimeSeriesReference producer;
             DateTime sample_time;
+            DateTime producer_time;
             bool sampled;
             bool writes_parent;
             bool producer_notified;

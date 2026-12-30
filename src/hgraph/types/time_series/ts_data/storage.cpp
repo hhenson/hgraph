@@ -144,8 +144,14 @@ namespace hgraph
                 // The producer can disappear while the position is stopped.
                 // Embedded siblings can share a view base but have distinct links.
                 const auto producer = link.producer_view();
-                routes_.insert_or_assign(&link, Route{TimeSeriesReference{link.target_output()},
-                    link.last_sample_time, link.state_.sampled_binding, link.state_.writes_parent_output,
+                TimeSeriesReference prior;
+                if (link.producer_output().bound() && !link.target_output().same_as(link.producer_output()))
+                {
+                    prior = TimeSeriesReference{link.producer_output()};
+                }
+                routes_.insert_or_assign(&link, Route{TimeSeriesReference{link.target_output()}, std::move(prior),
+                    link.last_sample_time, producer.valid() ? producer.tracking().last_modified_time : MIN_DT,
+                    link.state_.sampled_binding, link.state_.writes_parent_output,
                     link.state_.producer_notified, producer.valid() && producer.has_current_value()});
                 link.state_.retained_route = true;
             });
@@ -163,7 +169,26 @@ namespace hgraph
                     link.discard_retained_route();
                     return;
                 }
-                link.resume_retained_route(*target_link_schema(view), route.target.target_output().view(now));
+                const auto &schema = *target_link_schema(view);
+                const auto target = route.target.target_output().view(now);
+                const auto *relay = target_link_storage(target.data_view());
+                const auto prior = route.producer.has_output() ? route.producer.target_output() : TSOutputHandle{};
+                if (relay && relay->tracks_producer() && !prior.same_as(keyed_link_producer(target.data_view())))
+                {
+                    // Reconstruct the old side of the move before sampling the
+                    // relay. The destination can hold a value from an earlier
+                    // cycle, or a clear that predates this binding.
+                    if (prior.bound())
+                    {
+                        link.resume_retained_route(schema, prior.view(now));
+                        link.last_sample_time = route.sample_time;
+                        link.state_.producer_notified = route.producer_notified;
+                    }
+                    link.bind_sampled(schema, target, now);
+                    link.state_.writes_parent_output = route.writes_parent;
+                    return;
+                }
+                link.resume_retained_route(schema, target);
                 link.last_sample_time = route.sample_time;
                 link.state_.sampled_binding = route.sampled;
                 link.state_.writes_parent_output = route.writes_parent;
@@ -173,7 +198,12 @@ namespace hgraph
                 const auto producer = link.producer_view();
                 if (!producer.valid()) { return; }
                 const bool cleared = route.had_value && producer.tracking().cleared_at(now);
-                if (cleared || (producer.modified(now) && link.tracking.last_modified_time != now))
+                // A shrink can leave the list vacant. Its public clock then
+                // hides the structural edit, even though the raw clock advanced.
+                const bool vacant_resize = producer.schema()->is_unbounded_tsl() &&
+                    producer.tracking().last_modified_time == now && !producer.has_current_value() &&
+                    (route.producer_time != now || route.had_value);
+                if (cleared || vacant_resize || (producer.modified(now) && link.tracking.last_modified_time != now))
                 {
                     link.state_.notify(now);
                 }

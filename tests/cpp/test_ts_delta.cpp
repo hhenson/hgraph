@@ -3497,17 +3497,26 @@ TEST_CASE("keeping a sampled dictionary move replays removals from the previous 
   TSOutput first{dict}, second{dict}, replica{schema};
   copy_put(first.data_view(), 7, 11, t1);
   copy_put(second.data_view(), 8, 22, t1);
+  TSOutput relay{TSEndpointSchema::peered(dict)};
   TSOutput source{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
   auto start = source.view(t1);
   start.as_list().resize(1);
-  start.indexed_child_at(0).bind_forwarding_target(first.view(t1));
   apply_delta(replica.view(t1), dynamic_list_delta<CopyInner>(
       {{0, dict_delta<Int, TS<Int>>({{7, 11}})}}, {}, 1).view());
 
   auto current = source.view(t2);
   auto list = current.as_list();
-  list.at(0).bind_forwarding_target_sampled(second.view(t2));
-  list.resize(0);
+  SECTION("sample before the cut") {
+    start.indexed_child_at(0).bind_forwarding_target(first.view(t1));
+    list.at(0).bind_forwarding_target_sampled(second.view(t2));
+    list.resize(0);
+  }
+  SECTION("a relay moves while the position is absent") {
+    relay.view(t1).bind_forwarding_target(first.view(t1));
+    start.indexed_child_at(0).bind_forwarding_target(relay.view(t1));
+    list.resize(0);
+    relay.view(t2).bind_forwarding_target_sampled(second.view(t2));
+  }
   list.resize(1, TSLRegrowth::Keep);
   const Value delta{current.delta_value()};
   apply_delta(replica.view(t2), delta.view());

@@ -362,6 +362,45 @@ namespace
         return positions;
     }
 
+    TEST_CASE("A kept position samples a producer selected by its relay during truncation", "[non-keyed-forwarding]")
+    {
+        const auto peer = TSEndpointSchema::peered(ts_type<N>());
+        TSOutput first{ts_type<N>()}, second{ts_type<N>()}, relay{peer};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
+        TSOutput replica{ts_type<DynList>()};
+        apply_delta(first.view(MIN_ST), Value{Int{11}}.view());
+        apply_delta(second.view(MIN_ST), Value{Int{22}}.view());
+        relay.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(first.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(relay.view(MIN_ST));
+        apply_delta(replica.view(MIN_ST), start.delta_value());
+
+        const auto now = MIN_ST + MIN_TD;
+        auto current = list.view(now);
+        auto positions = current.as_list();
+        positions.resize(1);
+        const bool clear_before_move = GENERATE(false, true);
+        if (clear_before_move) { REQUIRE(second.view(now).begin_mutation(now).invalidate()); }
+        relay.view(now).bind_forwarding_target_sampled(second.view(now));
+        positions.resize(2, TSLRegrowth::Keep);
+        if (clear_before_move)
+        {
+            CHECK_FALSE(positions.at(1).valid());
+            CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
+            return;
+        }
+        CHECK(positions.at(1).modified());
+        CHECK(modified_positions(current) == std::vector<Int>{1});
+        apply_delta(replica.view(now), current.delta_value());
+        CHECK(replica.view(now).indexed_child_at(1).value().checked_as<Int>() == 22);
+        const auto later = now + MIN_TD;
+        apply_delta(second.view(later), Value{Int{33}}.view());
+        CHECK(list.view(later).indexed_child_at(1).modified());
+    }
+
     TEST_CASE("Growing list forwarding forgets notifications when a relay expires", "[non-keyed-forwarding]")
     {
         const bool two_hops = GENERATE(false, true);
@@ -846,10 +885,13 @@ namespace
         apply_delta(replay.view(MIN_ST), start.delta_value());
 
         const auto now = MIN_ST + MIN_TD;
+        const bool cut = GENERATE(false, true);
+        auto output = list.view(now);
+        if (cut) { output.as_list().resize(1); }
         auto child = nested.view(now);
         child.as_list().resize(1);
         REQUIRE_FALSE(child.valid());
-        auto output = list.view(now);
+        if (cut) { output.as_list().resize(2, TSLRegrowth::Keep); }
         REQUIRE(modified_positions(output) == std::vector<Int>{1});
         const auto modified = output.delta_value().as_bundle().at("modified").as_map();
         const auto edit = modified.at(Value{Int{1}}.view()).as_bundle();
