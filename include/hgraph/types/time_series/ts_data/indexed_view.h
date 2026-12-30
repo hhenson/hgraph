@@ -97,8 +97,10 @@ namespace hgraph
         [[nodiscard]] KeyValueRange<std::size_t, TSDataView> removed_items(DateTime evaluation_time) const;
         /** Child view for a live OR retained (removed this cycle) index. */
         [[nodiscard]] TSDataView retained_at(std::size_t index) const;
-        /** Grow or truncate the live list. Throws on a shape without ``resize``. */
-        void resize(std::size_t size, DateTime modified_time) const;
+        /** Grow or truncate the live list. Keep restores retained positions
+            from this window unchanged. Throws on a shape without ``resize``. */
+        void resize(std::size_t size, DateTime modified_time,
+                    TSLRegrowth regrowth = TSLRegrowth::Reset) const;
 
       protected:
         IndexedTSDataView(TSDataView view, TSTypeKind expected_kind);

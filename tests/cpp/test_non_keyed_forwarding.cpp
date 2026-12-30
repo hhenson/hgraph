@@ -362,15 +362,106 @@ namespace
         return positions;
     }
 
+    struct ForwardingWakeCounter final : Notifiable
+    {
+        void notify(DateTime) override { ++calls; }
+        int calls{0};
+    };
+
+    TEST_CASE("Restoring a relay and its follower is quiet in either list order", "[non-keyed-forwarding]")
+    {
+        const std::size_t relay = GENERATE(0u, 1u);
+        const auto follower = 1 - relay;
+        CAPTURE(relay);
+        ForwardingWakeCounter wakes;
+        TSOutput producer{ts_type<N>()};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
+        apply_delta(producer.view(MIN_ST), Value{Int{11}}.view());
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(relay).bind_forwarding_target(producer.view(MIN_ST));
+        initial.at(follower).bind_forwarding_target(initial.at(relay));
+        REQUIRE(initial.at(follower).value().checked_as<Int>() == 11);
+        initial.at(follower).subscribe(&wakes);
+
+        const auto now = MIN_ST + MIN_TD;
+        auto current = list.view(now);
+        auto positions = current.as_list();
+        positions.resize(0);
+        positions.resize(2, TSLRegrowth::Keep);
+        positions.at(follower).unsubscribe(&wakes);
+        CHECK(wakes.calls == 0);
+        CHECK(positions.at(relay).last_modified_time() == MIN_ST);
+        CHECK(positions.at(follower).last_modified_time() == MIN_ST);
+        CHECK(positions.at(follower).value().checked_as<Int>() == 11);
+        CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
+    }
+
+    TEST_CASE("A kept position samples a producer selected by its relay during truncation", "[non-keyed-forwarding]")
+    {
+        const auto peer = TSEndpointSchema::peered(ts_type<N>());
+        TSOutput sibling{ts_type<N>()}, first{ts_type<N>()}, second{ts_type<N>()}, relay{peer};
+        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
+        TSOutput replica{ts_type<DynList>()};
+        // Keep the aggregate valid even when both relay producers clear.
+        apply_delta(sibling.view(MIN_ST), Value{Int{4}}.view());
+        apply_delta(first.view(MIN_ST), Value{Int{11}}.view());
+        apply_delta(second.view(MIN_ST), Value{Int{22}}.view());
+        relay.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+        auto start = list.view(MIN_ST);
+        auto initial = start.as_list();
+        initial.resize(2);
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(relay.view(MIN_ST));
+        apply_delta(replica.view(MIN_ST), start.delta_value());
+        REQUIRE(replica.view(MIN_ST).indexed_child_at(1).value().checked_as<Int>() == 11);
+
+        const auto now = MIN_ST + MIN_TD;
+        auto current = list.view(now);
+        auto positions = current.as_list();
+        positions.resize(1);
+        enum class Clear { None, BeforeMove, AfterMove };
+        const auto clear = GENERATE(Clear::None, Clear::BeforeMove, Clear::AfterMove);
+        const bool clear_detached = GENERATE(false, true);
+        CAPTURE(clear, clear_detached);
+        if (clear == Clear::BeforeMove) { REQUIRE(second.view(now).begin_mutation(now).invalidate()); }
+        relay.view(now).bind_forwarding_target_sampled(second.view(now));
+        if (clear == Clear::AfterMove) { REQUIRE(second.view(now).begin_mutation(now).invalidate()); }
+        if (clear_detached) { REQUIRE(first.view(now).begin_mutation(now).invalidate()); }
+        positions.resize(2, TSLRegrowth::Keep);
+        apply_delta(replica.view(now), current.delta_value());
+        if (clear != Clear::None)
+        {
+            CHECK_FALSE(positions.at(1).valid());
+            auto replay = replica.view(now);
+            REQUIRE(replay.as_list().size() == 2);
+            auto replayed = replay.indexed_child_at(1);
+            if (clear == Clear::BeforeMove)
+            {
+                CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
+                CHECK(replayed.value().checked_as<Int>() == 11);
+            }
+            else
+            {
+                CHECK(current.delta_value().equals(dynamic_list_delta<N>({}, {1}).view()));
+                CHECK_FALSE(replayed.valid());
+            }
+            return;
+        }
+        CHECK(positions.at(1).modified());
+        CHECK(modified_positions(current) == std::vector<Int>{1});
+        CHECK(replica.view(now).indexed_child_at(1).value().checked_as<Int>() == 22);
+        const auto later = now + MIN_TD;
+        apply_delta(second.view(later), Value{Int{33}}.view());
+        CHECK(list.view(later).indexed_child_at(1).modified());
+    }
+
     TEST_CASE("Growing list forwarding forgets notifications when a relay expires", "[non-keyed-forwarding]")
     {
         const bool two_hops = GENERATE(false, true);
         CAPTURE(two_hops);
-        struct Counter final : Notifiable
-        {
-            void notify(DateTime) override { ++calls; }
-            int calls{0};
-        } wakes;
+        ForwardingWakeCounter wakes;
         TSOutput sibling{ts_type<N>()}, first{ts_type<N>()}, second{ts_type<N>()};
         TSOutput surviving{TSEndpointSchema::peered(ts_type<N>())};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
@@ -459,11 +550,7 @@ namespace
         using DictList = TSL<Dict>;
         const bool two_hops = GENERATE(false, true);
         CAPTURE(two_hops);
-        struct Counter final : Notifiable
-        {
-            void notify(DateTime) override { ++calls; }
-            int calls{0};
-        } wakes;
+        ForwardingWakeCounter wakes;
         TSOutput sibling{ts_type<Dict>()}, producer{ts_type<Dict>()};
         TSOutput surviving{TSEndpointSchema::peered(ts_type<Dict>())};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DictList>(), TSEndpointSchema::peered(ts_type<Dict>()))};
@@ -509,11 +596,7 @@ namespace
     {
         const int hops = GENERATE(0, 1, 2);
         CAPTURE(hops);
-        struct Counter final : Notifiable
-        {
-            void notify(DateTime) override { ++calls; }
-            int calls{0};
-        } wakes;
+        ForwardingWakeCounter wakes;
         TSOutput sibling{ts_type<N>()};
         TSOutput near_relay{TSEndpointSchema::peered(ts_type<N>())};
         TSOutput far_relay{TSEndpointSchema::peered(ts_type<N>())};
@@ -846,10 +929,13 @@ namespace
         apply_delta(replay.view(MIN_ST), start.delta_value());
 
         const auto now = MIN_ST + MIN_TD;
+        const bool cut = GENERATE(false, true);
+        auto output = list.view(now);
+        if (cut) { output.as_list().resize(1); }
         auto child = nested.view(now);
         child.as_list().resize(1);
         REQUIRE_FALSE(child.valid());
-        auto output = list.view(now);
+        if (cut) { output.as_list().resize(2, TSLRegrowth::Keep); }
         REQUIRE(modified_positions(output) == std::vector<Int>{1});
         const auto modified = output.delta_value().as_bundle().at("modified").as_map();
         const auto edit = modified.at(Value{Int{1}}.view()).as_bundle();

@@ -1771,7 +1771,8 @@ namespace hgraph::detail
             });
         }
 
-        void target_link_resize(const void *context, void *memory, std::size_t size, DateTime modified_time)
+        void target_link_resize(const void *context, void *memory, std::size_t size,
+                                DateTime modified_time, TSLRegrowth regrowth)
         {
             const auto *link = target_link_storage_at(*static_cast<const TSInputTargetLinkContext *>(context), memory);
             if (link == nullptr || !link->target_output().bound())
@@ -1779,7 +1780,7 @@ namespace hgraph::detail
                 throw std::logic_error("TSInput target-link list resize requires a bound target output");
             }
             auto target = link->target_output().view(modified_time);
-            target.as_list().resize(size);
+            target.as_list().resize(size, regrowth);
         }
 
         [[nodiscard]] TSWDataView target_link_window_view(const void *context, const void *memory)
@@ -2544,6 +2545,10 @@ namespace hgraph::detail
                     const auto *link = target_link_storage_at(*target_context, memory);
                     return link != nullptr ? link->dynamic_storage_metrics()
                                            : DynamicStorageMetrics{};
+                },
+                .discard_child_history = [](const void *context, void *memory, DateTime, bool) noexcept {
+                    const auto &ctx = *static_cast<const TSInputTargetLinkContext *>(context);
+                    if (auto *link = target_link_storage_at(ctx, memory)) { link->discard_retained_route(); }
                 },
                 .cancel_child_modified = &target_link_cancel_child_modified,
             };

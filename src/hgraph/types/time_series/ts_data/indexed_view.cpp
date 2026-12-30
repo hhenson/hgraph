@@ -292,14 +292,14 @@ namespace hgraph
         return TSDataView{element_type, element_memory};
     }
 
-    void IndexedTSDataView::resize(std::size_t size, DateTime modified_time) const
+    void IndexedTSDataView::resize(std::size_t size, DateTime modified_time, TSLRegrowth regrowth) const
     {
         const auto &ops = indexed_ops();
         if (ops.resize_impl == nullptr)
         {
             throw std::logic_error("IndexedTSDataView::resize requires a dynamic list");
         }
-        ops.resize_impl(ops.context, base().mutable_data(), size, modified_time);
+        ops.resize_impl(ops.context, base().mutable_data(), size, modified_time, regrowth);
     }
 
     IndexedTSDataView::IndexedTSDataView(TSDataView view, TSTypeKind expected_kind)
