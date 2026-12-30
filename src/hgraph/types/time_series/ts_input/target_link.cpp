@@ -2417,12 +2417,18 @@ namespace hgraph::detail
         bind_impl(schema, output, MIN_DT, BindMode::Resume);
     }
 
+    void TSInputTargetLinkStorage::resume_moved_route(const TSValueTypeMetaData &schema,
+                                                     const TSOutputView &relay, DateTime now)
+    {
+        bind_impl(schema, relay, now, BindMode::ResumeSample);
+    }
+
     bool TSInputTargetLinkStorage::bind_impl(const TSValueTypeMetaData &schema,
                                             const TSOutputView &output,
                                             DateTime modified_time,
                                             BindMode mode)
     {
-        const bool sampled = mode == BindMode::Sample;
+        const bool sampled = mode == BindMode::Sample || mode == BindMode::ResumeSample;
         const bool replay_source_time = mode == BindMode::Replay || mode == BindMode::QuietReplay;
         if (!output_view_bound(output))
         {
@@ -2522,6 +2528,18 @@ namespace hgraph::detail
         const bool cancelled =
             sampled && (tracks_keyed_producer() || prior_cycle_record) &&
             structural_ops_->cancel_transition(*this, modified_time);
+        if (mode == BindMode::ResumeSample && !cancelled)
+        {
+            // Detaching the old producer cleared its notification history.
+            // Import only evidence witnessed on the relay's new route, before
+            // followers or synchronous readers can inspect the withdrawal.
+            const auto *relay = target_link_storage(target.data_view());
+            if (relay && relay->tracking.last_modified_time == modified_time)
+            {
+                state.producer_notified = relay->state_.producer_notified;
+                if (relay->last_sample_time == modified_time) { last_sample_time = modified_time; }
+            }
+        }
         if (!previous_producer.same_as(producer)) { structural_ops_->producer_changed(*this, modified_time); }
         const bool current_valid = sampled && (tracked ? producer.view(modified_time).valid() : output.valid());
         const bool publish = sampled && !cancelled &&

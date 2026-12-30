@@ -8,6 +8,7 @@
 
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace hgraph
 {
@@ -160,7 +161,7 @@ namespace hgraph
         void RetainedBindings::revive(const TSDataView &root, TSLRegrowth mode, DateTime now)
         {
             if (routes_.empty()) { return; }
-            visit_live_links(root, [&](const TSDataView &view, TSInputTargetLinkStorage &link) {
+            const auto restore = [&](const TSDataView &view, TSInputTargetLinkStorage &link) {
                 auto entry = routes_.extract(&link);
                 if (entry.empty() || !link.state_.retained_route || link.bound()) { return; }
                 const auto &route = entry.mapped();
@@ -184,7 +185,7 @@ namespace hgraph
                         link.last_sample_time = route.sample_time;
                         link.state_.producer_notified = route.producer_notified;
                     }
-                    link.bind_sampled(schema, target, now);
+                    link.resume_moved_route(schema, target, now);
                     link.state_.writes_parent_output = route.writes_parent;
                     return;
                 }
@@ -206,6 +207,36 @@ namespace hgraph
                 if (cleared || vacant_resize || (producer.modified(now) && link.tracking.last_modified_time != now))
                 {
                     link.state_.notify(now);
+                }
+            };
+
+            // A relay in the same tail can still be stopped when its follower
+            // returns. Restore the live part of the chain producer first so
+            // temporary vacancy cannot publish a withdrawal. MAX_DT excludes
+            // positions still outside the new extent, even in this window.
+            std::vector<TSDataView> pending;
+            visit_live_links(root, [&](const TSDataView &view, TSInputTargetLinkStorage &link) {
+                auto current = view.borrowed_ref();
+                auto *cursor = &link;
+                while (mode == TSLRegrowth::Keep && cursor->state_.retained_route && !cursor->bound())
+                {
+                    const auto it = routes_.find(cursor);
+                    if (it == routes_.end() || !it->second.target.has_output()) { break; }
+                    auto target = it->second.target.target_output().data_view();
+                    auto *relay = mutable_target_link_storage(target);
+                    if (!relay || !relay->state_.retained_route || !routes_.contains(relay) ||
+                        !ts_data_enclosing_slots_alive(target, MAX_DT)) { break; }
+                    if (pending.size() >= routes_.size()) { throw std::logic_error("Retained forwarding cycle"); }
+                    pending.push_back(std::move(current));
+                    current = std::move(target);
+                    cursor = relay;
+                }
+                restore(current, *cursor);
+                while (!pending.empty())
+                {
+                    const auto &follower = pending.back();
+                    restore(follower, *mutable_target_link_storage(follower));
+                    pending.pop_back();
                 }
             });
         }

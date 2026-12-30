@@ -357,6 +357,7 @@ namespace hgraph::detail
         void unbind_noexcept() noexcept;
         void discard_retained_route() noexcept;
         void resume_retained_route(const TSValueTypeMetaData &schema, const TSOutputView &output);
+        void resume_moved_route(const TSValueTypeMetaData &schema, const TSOutputView &relay, DateTime now);
         /** Unbind a link whose graph stops at ``time``. What it showed stays on
             record for the rest of that cycle, so a consumer that moved away
             from it reports its change against that. */
@@ -465,7 +466,7 @@ namespace hgraph::detail
                                  const TSInputTargetLinkStructuralOps &structural_ops) noexcept;
 
         void set_structural_ops(const TSInputTargetLinkStructuralOps &structural_ops) noexcept;
-        enum class BindMode { Replay, QuietReplay, Current, Sample, Resume };
+        enum class BindMode { Replay, QuietReplay, Current, Sample, Resume, ResumeSample };
         bool bind_impl(const TSValueTypeMetaData &schema, const TSOutputView &output,
                        DateTime modified_time, BindMode mode);
         void detach_target(bool retain_structural_target, DateTime modified_time);
