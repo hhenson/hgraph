@@ -4,6 +4,7 @@
 #include "impl/target_link_structural_storage.h"
 #include "target_link_ops.h"
 #include "../../metadata/detail/ts_data_seams.h"
+#include "../detail/ts_input_seams.h"
 #include "../ts_data/deferred_publish.h"
 #include "../ts_data/ownership.h"
 
@@ -2528,22 +2529,30 @@ namespace hgraph::detail
         const bool cancelled =
             sampled && (tracks_keyed_producer() || prior_cycle_record) &&
             structural_ops_->cancel_transition(*this, modified_time);
+        bool witnessed_withdrawal = false;
         if (mode == BindMode::ResumeSample && !cancelled)
         {
             // Detaching the old producer cleared its notification history.
             // Import only evidence witnessed on the relay's new route, before
             // followers or synchronous readers can inspect the withdrawal.
-            const auto *relay = target_link_storage(target.data_view());
+            const auto endpoint = target.data_view();
+            const auto *relay = target_link_storage(endpoint);
             if (relay && relay->tracking.last_modified_time == modified_time)
             {
                 state.producer_notified = relay->state_.producer_notified;
                 if (relay->last_sample_time == modified_time) { last_sample_time = modified_time; }
+                // The old producer may have cleared since the move. The
+                // relay's witnessed edit still belongs in the parent delta.
+                witnessed_withdrawal = ts_input_seams::target_link_vacant_edit(
+                    endpoint.ops().context, endpoint.data(), producer.data_view(), modified_time) !=
+                    ts_input_seams::VacantEdit::None;
             }
         }
         if (!previous_producer.same_as(producer)) { structural_ops_->producer_changed(*this, modified_time); }
         const bool current_valid = sampled && (tracked ? producer.view(modified_time).valid() : output.valid());
         const bool publish = sampled && !cancelled &&
-                             (current_valid || previous_was_valid || (tracked && prior_was_published(*this, modified_time)));
+                             (current_valid || previous_was_valid || witnessed_withdrawal ||
+                              (tracked && prior_was_published(*this, modified_time)));
         if (publish)
         {
             if (current_valid) { last_sample_time = modified_time; }

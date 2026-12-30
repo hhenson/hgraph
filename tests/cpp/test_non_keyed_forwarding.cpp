@@ -401,18 +401,21 @@ namespace
     TEST_CASE("A kept position samples a producer selected by its relay during truncation", "[non-keyed-forwarding]")
     {
         const auto peer = TSEndpointSchema::peered(ts_type<N>());
-        TSOutput first{ts_type<N>()}, second{ts_type<N>()}, relay{peer};
+        TSOutput sibling{ts_type<N>()}, first{ts_type<N>()}, second{ts_type<N>()}, relay{peer};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
         TSOutput replica{ts_type<DynList>()};
+        // Keep the aggregate valid even when both relay producers clear.
+        apply_delta(sibling.view(MIN_ST), Value{Int{4}}.view());
         apply_delta(first.view(MIN_ST), Value{Int{11}}.view());
         apply_delta(second.view(MIN_ST), Value{Int{22}}.view());
         relay.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
         initial.resize(2);
-        initial.at(0).bind_forwarding_target(first.view(MIN_ST));
+        initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
         initial.at(1).bind_forwarding_target(relay.view(MIN_ST));
         apply_delta(replica.view(MIN_ST), start.delta_value());
+        REQUIRE(replica.view(MIN_ST).indexed_child_at(1).value().checked_as<Int>() == 11);
 
         const auto now = MIN_ST + MIN_TD;
         auto current = list.view(now);
@@ -420,15 +423,20 @@ namespace
         positions.resize(1);
         enum class Clear { None, BeforeMove, AfterMove };
         const auto clear = GENERATE(Clear::None, Clear::BeforeMove, Clear::AfterMove);
+        const bool clear_detached = GENERATE(false, true);
+        CAPTURE(clear, clear_detached);
         if (clear == Clear::BeforeMove) { REQUIRE(second.view(now).begin_mutation(now).invalidate()); }
         relay.view(now).bind_forwarding_target_sampled(second.view(now));
         if (clear == Clear::AfterMove) { REQUIRE(second.view(now).begin_mutation(now).invalidate()); }
+        if (clear_detached) { REQUIRE(first.view(now).begin_mutation(now).invalidate()); }
         positions.resize(2, TSLRegrowth::Keep);
         apply_delta(replica.view(now), current.delta_value());
         if (clear != Clear::None)
         {
             CHECK_FALSE(positions.at(1).valid());
-            auto replayed = replica.view(now).indexed_child_at(1);
+            auto replay = replica.view(now);
+            REQUIRE(replay.as_list().size() == 2);
+            auto replayed = replay.indexed_child_at(1);
             if (clear == Clear::BeforeMove)
             {
                 CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
