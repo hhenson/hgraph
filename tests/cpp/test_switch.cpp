@@ -3735,10 +3735,12 @@ namespace
         std::vector<bool>           in_place;
     };
 
-    /** Select branch 0, 1 and 0 again, and check that each stopped
-        ``NestedLifecycleNode`` lives until the switch after it. */
-    template <typename Branch>
-    SwitchStorageRun run_alternating_switch()
+    /** Run the switch that ``wire_switch`` makes from the key and the source.
+        The keys select one branch, another one and the first again. Checks that
+        each stopped ``NestedLifecycleNode`` lives until the switch after it. */
+    template <typename Key, typename WireSwitch>
+    SwitchStorageRun run_alternating_switch(WireSwitch wire_switch, const std::vector<std::optional<Key>> &keys,
+                                            const std::vector<std::optional<Int>> &source_values)
     {
         stdlib::register_standard_operators();
         NestedLifecycleCounters::reset();
@@ -3746,15 +3748,15 @@ namespace
         SwitchStorageRun                     result;
         std::vector<NestedLifecycleSnapshot> lifecycle;
         Wiring                               w;
-        auto key      = wire<stdlib::replay_impl, TS<Int>>(w, Str{"key"});
+        auto key      = wire<stdlib::replay_impl, TS<Key>>(w, Str{"key"});
         auto source   = wire<stdlib::replay_impl, TS<Int>>(w, Str{"source"});
-        auto switched = AlternatingSwitch<Branch>::compose(w, key, source);
+        Port<TS<Int>> switched = wire_switch(w, key, source);
         wire_switch_storage_recorder(w, switched.erased(), key.erased(), result.stored_counts,
                                      result.active_addresses, &lifecycle, &result.in_place);
 
         GraphBuilder gb = std::move(w).finish();
-        set_replay_values(gb.global_state(), "key", values<Int>(0, 1, 0));
-        set_replay_values(gb.global_state(), "source", values<Int>(1, 2, 3));
+        set_replay_values(gb.global_state(), "key", keys);
+        set_replay_values(gb.global_state(), "source", source_values);
         {
             GraphExecutorBuilder eb;
             eb.graph_builder(std::move(gb)).start_time(MIN_ST).end_time(MIN_ST + TimeDelta{10});
@@ -4221,7 +4223,17 @@ TEST_CASE("switch_: switching back reuses the old slot with a fresh branch graph
 
 TEST_CASE("switch_: alternating branches reuse two fixed graph addresses")
 {
-    const auto run = run_alternating_switch<LifecycleBranch>();
+    using namespace hgraph;
+    const auto run = run_alternating_switch<Str>(
+        [](Wiring &w, Port<TS<Str>> key, Port<TS<Int>> source) {
+            return wire<stdlib::switch_>(
+                       w, key,
+                       stdlib::switch_cases({{Value{Str{"a"}}, fn<NestedLifecycleNode>()},
+                                             {Value{Str{"b"}}, fn<NestedLifecycleNode>()}}),
+                       source)
+                .as<TS<Int>>();
+        },
+        values<Str>(Str{"a"}, Str{"b"}, Str{"a"}), values<Int>(1, 2, 3));
     // A plain branch keeps the switch's fixed memory and allocates no graph.
     CHECK(run.in_place == std::vector<bool>{true, true, true});
     REQUIRE(run.active_addresses.size() == 3);
@@ -4231,7 +4243,10 @@ TEST_CASE("switch_: alternating branches reuse two fixed graph addresses")
 
 TEST_CASE("switch_: a branch that holds a switch owns its storage and is retired like a plain one")
 {
-    const auto run = run_alternating_switch<LifecycleInNestedSwitch>();
+    using namespace hgraph;
+    // The source is held across both swaps: each new branch samples it.
+    const auto run = run_alternating_switch<Int>(&AlternatingSwitch<LifecycleInNestedSwitch>::compose,
+                                                 values<Int>(0, 1, 0), values<Int>(1, none, none));
     CHECK(run.in_place == std::vector<bool>{false, false, false});
 }
 
