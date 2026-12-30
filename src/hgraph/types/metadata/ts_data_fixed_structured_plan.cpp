@@ -204,7 +204,23 @@ namespace hgraph::ts_data_plan_factory_detail
         const TSValueTypeMetaData &schema,
         ValueTypeRef value_binding)
     {
-        if (schema.kind != TSTypeKind::TSB || !value_binding)
+        if (!value_binding) { return value_binding; }
+        if (schema.kind == TSTypeKind::TSL && !schema.is_unbounded_tsl())
+        {
+            // The array owns exactly the storage its embedded child writes.
+            // A TSB expands into fields even when its scalar owner is a
+            // tagged union. Carry that projection through every fixed extent.
+            const auto *child = schema.element_ts();
+            if (child == nullptr || !is_fixed_structured_ts_data(*child)) { return value_binding; }
+            const auto *indexed = checked_value_ops<IndexedValueOps>(
+                value_binding, "TSDataPlanFactory: fixed TSL value");
+            const auto element = indexed->element_binding(indexed->context, nullptr, 0);
+            if (!element) { throw std::logic_error("TSDataPlanFactory: fixed TSL element binding is unresolved"); }
+            const auto projected = fixed_value_storage_binding(*child, element);
+            if (projected == element) { return value_binding; }
+            return ValuePlanFactory::instance().realized_fixed_list_type_for(schema.value_schema, projected);
+        }
+        if (schema.kind != TSTypeKind::TSB)
         {
             return value_binding;
         }
@@ -454,7 +470,8 @@ namespace hgraph::ts_data_plan_factory_detail
                                               const MemoryUtils::StoragePlan &root_plan,
                                               std::size_t value_offset,
                                               std::size_t aux_offset,
-                                              bool root_record)
+                                              bool root_record,
+                                              ValueTypeRef storage_binding)
     {
         if (role != TypeRole::Data && role != TypeRole::Input && role != TypeRole::Output)
             throw std::invalid_argument("embedded TSData storage requires a time-series role");
@@ -508,8 +525,9 @@ namespace hgraph::ts_data_plan_factory_detail
         const auto tracking_offset = aux_offset + tracking_offset_in_aux(aux_plan);
         if (scalar)
         {
-            const auto value_type = realized_value_binding(schema.value_schema);
-            const auto delta_type = realized_value_binding(schema.delta_value_schema);
+            const auto value_type = storage_binding ? storage_binding : realized_value_binding(schema.value_schema);
+            const auto delta_type = schema.delta_value_schema == schema.value_schema
+                                        ? value_type : realized_value_binding(schema.delta_value_schema);
             if (!value_type || !delta_type)
                 throw std::logic_error("embedded scalar TSData value bindings are not resolved");
             const auto &ops = atomic_ts_data_ops(schema.kind, value_type, delta_type, root_plan,
@@ -518,11 +536,17 @@ namespace hgraph::ts_data_plan_factory_detail
                 schema, role, root_plan, ops, fixed_record_label(schema, role, false))};
         }
 
-        const auto value_type = fixed_value_storage_binding(schema);
+        const auto value_type = storage_binding ? storage_binding : fixed_value_storage_binding(schema);
         if (!value_type) throw std::logic_error("embedded fixed TSData value binding is not resolved");
 
         const auto &value_plan = value_type.checked_plan();
+        // Resolve children from the binding that supplied the allocation. An
+        // explicit realization need not be the ambient one at this point.
+        const auto *indexed = checked_value_ops<IndexedValueOps>(value_type, "embedded fixed TSData");
         const auto count = fixed_element_count(schema);
+        const auto list_element = schema.kind == TSTypeKind::TSL && count != 0
+                                      ? indexed->element_binding(indexed->context, nullptr, 0)
+                                      : ValueTypeRef{};
         std::vector<TSRoleTypeRef> element_types;
         std::vector<std::size_t> element_data_offsets;
         element_types.reserve(count);
@@ -534,8 +558,11 @@ namespace hgraph::ts_data_plan_factory_detail
                 throw std::logic_error("embedded fixed TSData element schema is not resolved");
             const auto child_value_offset = value_offset + fixed_element_value_offset(schema, value_plan, index);
             const auto child_aux_offset = aux_offset + fixed_element_aux_offset(schema, aux_plan, index);
+            const auto child_binding = schema.kind == TSTypeKind::TSL
+                                           ? list_element : indexed->element_binding(indexed->context, nullptr, index);
+            if (!child_binding) { throw std::logic_error("embedded fixed TSData child binding is not resolved"); }
             const auto child_type = embedded_ts_storage_type(*element_schema, role, root_plan,
-                                                             child_value_offset, child_aux_offset);
+                                                             child_value_offset, child_aux_offset, false, child_binding);
             element_data_offsets.push_back(child_type.plan() == &root_plan ? 0 : child_aux_offset);
             element_types.push_back(child_type);
         }
@@ -550,7 +577,7 @@ namespace hgraph::ts_data_plan_factory_detail
         // Pointer binding: the returned reference is to an interned long-lived context, but
         // GCC's -Wdangling-reference heuristic flags a reference bound from a call that also
         // receives temporaries (the moved vectors).
-        const auto *ops = &fixed_structured_ts_data_ops(schema, root_plan, role, value_offset, aux_offset,
+        const auto *ops = &fixed_structured_ts_data_ops(schema, root_plan, value_plan, role, value_offset, aux_offset,
                                                         tracking_offset, std::move(element_types),
                                                         std::move(element_data_offsets), empty_tsl_element_type, root_record);
         return TSRoleTypeRef{

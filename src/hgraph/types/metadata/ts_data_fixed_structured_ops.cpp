@@ -84,7 +84,8 @@ namespace hgraph::ts_data_plan_factory_detail
         bool                           projected_value_surface{false};
         std::size_t                    validity_offset{ListValidity::unknown};
 
-        FixedTSDataContext(const TSValueTypeMetaData &schema_, const MemoryUtils::StoragePlan &plan_, TypeRole role_,
+        FixedTSDataContext(const TSValueTypeMetaData &schema_, const MemoryUtils::StoragePlan &plan_,
+                           const MemoryUtils::StoragePlan &value_plan, TypeRole role_,
                            std::size_t value_offset, std::size_t aux_offset, std::size_t tracking_offset,
                            std::vector<TSRoleTypeRef> element_type_cache,
                            std::vector<std::size_t> element_data_offset_cache,
@@ -168,7 +169,7 @@ namespace hgraph::ts_data_plan_factory_detail
                     list_layout.element_type   = empty_tsl_element_type;
                     list_layout.element_layout = indexed_layout;
                 }
-                configure_list_layout(aux_offset, element_type_cache.size());
+                configure_list_layout(value_plan, aux_offset, element_type_cache.size());
             }
 
             configure_ts_ops();
@@ -341,16 +342,16 @@ namespace hgraph::ts_data_plan_factory_detail
                                                    : static_cast<TSDataLayout &>(list_layout);
         }
 
-        void configure_list_layout(std::size_t aux_offset, std::size_t element_count)
+        void configure_list_layout(const MemoryUtils::StoragePlan &value_plan,
+                                   std::size_t aux_offset, std::size_t element_count)
         {
             list_layout.element_count = element_count;
 
-            const auto value_plan = ValuePlanFactory::instance().plan_for(schema->value_schema);
-            if (value_plan == nullptr || !value_plan->is_array())
+            if (!value_plan.is_array())
             {
                 throw std::logic_error("TSDataPlanFactory: fixed TSL value plan must be an array");
             }
-            list_layout.element_value_stride = value_plan->array_stride();
+            list_layout.element_value_stride = value_plan.array_stride();
 
             const auto &aux_plan           = ts_data_aux_plan(*schema);
             const auto *validity = aux_plan.find_component("list_validity");
@@ -1765,6 +1766,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
     [[nodiscard]] FixedTSDataContext &fixed_ts_data_context(const TSValueTypeMetaData      &schema,
                                                             const MemoryUtils::StoragePlan &plan,
+                                                            const MemoryUtils::StoragePlan &value_plan,
                                                             TypeRole role,
                                                             std::size_t value_offset, std::size_t aux_offset,
                                                             std::size_t tracking_offset,
@@ -1782,7 +1784,7 @@ namespace hgraph::ts_data_plan_factory_detail
             return *it->second;
         }
 
-        auto  context = std::make_unique<FixedTSDataContext>(schema, plan, role, value_offset, aux_offset, tracking_offset,
+        auto  context = std::make_unique<FixedTSDataContext>(schema, plan, value_plan, role, value_offset, aux_offset, tracking_offset,
                                                              std::move(element_types), std::move(element_data_offsets),
                                                              empty_tsl_element_type);
         auto *result  = context.get();
@@ -1793,6 +1795,7 @@ namespace hgraph::ts_data_plan_factory_detail
 
     [[nodiscard]] const TSDataOps &fixed_structured_ts_data_ops(const TSValueTypeMetaData      &schema,
                                                                 const MemoryUtils::StoragePlan &plan,
+                                                                const MemoryUtils::StoragePlan &value_plan,
                                                                 TypeRole role,
                                                                 std::size_t value_offset, std::size_t aux_offset,
                                                                 std::size_t tracking_offset,
@@ -1802,7 +1805,7 @@ namespace hgraph::ts_data_plan_factory_detail
                                                                 bool root_record)
     {
         auto &context =
-            fixed_ts_data_context(schema, plan, role, value_offset, aux_offset, tracking_offset, std::move(element_types),
+            fixed_ts_data_context(schema, plan, value_plan, role, value_offset, aux_offset, tracking_offset, std::move(element_types),
                                   std::move(element_data_offsets), empty_tsl_element_type, root_record);
         return context.ops;
     }
