@@ -3384,6 +3384,112 @@ TEST_CASE("a bundle checks an unbound scalar link before ticking its first field
   CHECK_FALSE(to.modified(t2));
 }
 
+TEST_CASE("a saved list child written during truncation contributes to the replayed delta") {
+  const auto *schema = schema_descriptor<TSL<TS<Int>>>::ts_meta();
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  for (bool rewrite : {false, true}) {
+    CAPTURE(rewrite);
+    TSOutput source{schema}, replica{schema};
+    TSInput input{TSInputBuilderFactory::checked_builder_for(*schema, TSEndpointSchema::peered(schema))};
+    input.view(nullptr, t1).bind_output(source.view(t1));
+    const auto initial = dynamic_list_delta<TS<Int>>({{0, 11}}, {}, 1);
+    apply_delta(source.view(t1), initial.view());
+    apply_delta(replica.view(t1), initial.view());
+
+    auto current = source.view(t2);
+    auto list = current.as_list();
+    auto saved = list.at(0);
+    list.resize(0);
+    REQUIRE(saved.begin_mutation(t2).copy_value_from(Value{Int{22}}.view()));
+    CHECK(current.delta_value().as_bundle().at("modified").as_map().empty());
+    list.resize(1, TSLRegrowth::Keep);
+    if (rewrite) {
+      static_cast<void>(list.at(0).begin_mutation(t2).copy_value_from(Value{Int{33}}.view()));
+    }
+    const auto delta = capture_delta(input.view(nullptr, t2));
+    CHECK(delta.view().as_bundle().at("removed").as_set().size() == 0);
+    CHECK(delta.view().as_bundle().at("modified").as_map().size() == 1);
+    apply_delta(replica.view(t2), delta.view());
+    CHECK(replica.view(t2).indexed_child_at(0).value().checked_as<Int>() == (rewrite ? 33 : 22));
+  }
+}
+
+TEST_CASE("keeping a growing list position reconnects direct and nested forwarding children") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  const auto *scalar = schema_descriptor<TS<Int>>::ts_meta();
+  const auto *row = schema_descriptor<TSL<TS<Int>, 2>>::ts_meta();
+  const auto peer = TSEndpointSchema::peered(scalar);
+  for (bool nested : {false, true}) {
+    CAPTURE(nested);
+    const auto *schema = TypeRegistry::instance().tsl(nested ? row : scalar);
+    TSOutput producer{scalar}, sibling{scalar};
+    TSOutput output{TSEndpointSchema::non_peered_list(
+        schema, nested ? TSEndpointSchema::non_peered_list(row, peer) : peer)};
+    auto leaf = [&](DateTime time) {
+      auto child = output.view(time).indexed_child_at(0);
+      if (nested) { return child.indexed_child_at(0); }
+      return child;
+    };
+    apply_delta(producer.view(t1), Value{Int{11}}.view());
+    auto initial = output.view(t1);
+    initial.as_list().resize(1);
+    leaf(t1).bind_forwarding_target(producer.view(t1));
+    if (nested) {
+      apply_delta(sibling.view(t1), Value{Int{77}}.view());
+      initial.indexed_child_at(0).indexed_child_at(1).bind_forwarding_target(sibling.view(t1));
+    }
+    REQUIRE(leaf(t1).valid());
+    auto current = output.view(t2);
+    auto list = current.as_list();
+    list.resize(0);
+    list.resize(1, TSLRegrowth::Keep);
+    REQUIRE(leaf(t2).forwarding_bound());
+    CHECK(leaf(t2).value().checked_as<Int>() == 11);
+    CHECK(leaf(t2).last_modified_time() == t1);
+    if (nested) {
+      CHECK(current.indexed_child_at(0).indexed_child_at(1).value().checked_as<Int>() == 77);
+    }
+    CHECK(current.delta_value().as_bundle().at("modified").as_map().empty());
+    apply_delta(producer.view(t3), Value{Int{22}}.view());
+    CHECK(leaf(t3).modified());
+    CHECK(leaf(t3).value().checked_as<Int>() == 22);
+    CHECK(output.view(t3).modified());
+  }
+}
+
+TEST_CASE("keeping a forwarding dictionary restores its producer only while it is alive") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  const auto *dict = schema_descriptor<CopyInner>::ts_meta();
+  const auto *schema = TypeRegistry::instance().tsl(dict);
+  std::optional<TSOutput> producer{std::in_place, dict};
+  copy_put(producer->data_view(), 7, 11, t1);
+  TSOutput output{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
+  auto initial = output.view(t1);
+  auto children = initial.as_list();
+  children.resize(1);
+  children.at(0).bind_forwarding_target(producer->view(t1));
+  auto current = output.view(t2);
+  auto list = current.as_list();
+  list.resize(0);
+  SECTION("live producer") {
+    list.resize(1, TSLRegrowth::Keep);
+    REQUIRE(list.at(0).forwarding_bound());
+    CHECK(list.at(0).value().equals(producer->view(t2).value()));
+    CHECK_FALSE(list.at(0).modified());
+    copy_put(producer->data_view(), 8, 22, t3);
+    CHECK(output.view(t3).indexed_child_at(0).modified());
+  }
+  SECTION("expired producer") {
+    producer.reset();
+    list.resize(1, TSLRegrowth::Keep);
+    CHECK_FALSE(list.at(0).forwarding_bound());
+  }
+  SECTION("default growth") {
+    list.resize(1);
+    CHECK_FALSE(list.at(0).forwarding_bound());
+  }
+}
+
 TEST_CASE("a whole list write checks forwarding dictionaries before writing or resizing (hgraph#2430)") {
   const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
   const auto *dict = schema_descriptor<CopyInner>::ts_meta();

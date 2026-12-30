@@ -15,8 +15,8 @@ namespace hgraph
     struct TSDataOps;
     struct TSParentLink;
 
-    // 31: current-state delta projection on producer storage.
-    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 34;
+    // 35: indexed resize takes a regrowth policy.
+    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 35;
 
     class HGRAPH_CLASS_EXPORT TSRoleTypeRef
     {

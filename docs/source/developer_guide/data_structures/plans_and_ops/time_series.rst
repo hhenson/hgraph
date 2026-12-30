@@ -221,8 +221,9 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     ``Output`` roles. Data and Output select mutable role-specific ops; an
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
-    ``TS_DATA_OPS_ABI_VERSION`` is 34. Rebuild native extensions against TS
-    ABI 34 and value ABI 13. ABI 34 adds ``moved_delta_to_python_impl``, the
+    ``TS_DATA_OPS_ABI_VERSION`` is 35. Rebuild native extensions against TS
+    ABI 35 and value ABI 13. ABI 35 adds the ``TSLRegrowth`` argument to
+    ``IndexedTSDataOps::resize_impl``. ABI 34 adds ``moved_delta_to_python_impl``, the
     Python delta of a position that a link moved
     (see :doc:`../../python_bridge`). ABI 33 adds ``key_removed_impl`` to the set ops
     (see "TSS Storage" below). ABI 32 adds ``sample_has_delta``: false for a
@@ -440,9 +441,12 @@ TSData implementation families
     then appears in ``removed``. Native writers can call
     ``list.resize(length, TSLRegrowth::Keep)`` on the output view to preserve
     retained values, validity and modification times without notifying child
-    readers. Only positions still missing count as truncated. New positions
-    start empty. The next window roll invalidates observers of the remaining
-    truncated children and only then destroys them; there is no separate retired-child side channel. Because
+    readers. Forwarding positions reconnect to their original targets if
+    those targets still exist. Writes through saved child views while a
+    position is absent appear in the delta if it returns with ``Keep``.
+    Only positions still missing count as truncated. New positions start
+    empty. The next window roll invalidates observers of the remaining
+    truncated children and only then destroys them. Because
     a new index must be attributed to the delta window, growth needs an
     evaluation time: it goes through the timed ``resize`` /
     ``ensure_indexed_child_at(index, time)``, never the untimed accessor. The

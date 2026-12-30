@@ -1,6 +1,7 @@
 #include <hgraph/types/time_series/ts_data/storage.h>
 
 #include "ownership.h"
+#include "retained_bindings.h"
 #include <hgraph/types/time_series/ts_input/target_link.h>
 
 #include <hgraph/util/scope.h>
@@ -111,6 +112,66 @@ namespace hgraph
         {
             child.bind_parent(parent, child_id);
             attach_owned_ts_data_parents(child.borrowed_ref());
+        }
+
+        namespace
+        {
+            template <typename Visit>
+            void visit_live_links(const TSDataView &root, const Visit &visit)
+            {
+                const auto &ops = root.ops();
+                if (ops.is_target_link)
+                {
+                    if (auto *link = mutable_target_link_storage(root)) { visit(root, *link); }
+                    return;
+                }
+                const auto *owner = ops.ownership_ops;
+                if (!owner) { return; }
+                const auto count = owner->child_count(ops.context, root.data());
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    const auto child = owner->child_at(ops.context, const_cast<void *>(root.data()), i);
+                    if (!child.type || !child.data || child.retained_after_removal) { continue; }
+                    visit_live_links(TSDataView{child.type, child.data}, visit);
+                }
+            }
+        }
+
+        void RetainedBindings::remember(const TSDataView &root)
+        {
+            visit_live_links(root, [&](const TSDataView &, TSInputTargetLinkStorage &link) {
+                if (!link.bound()) { return; }
+                // The producer can disappear while the position is stopped.
+                // Embedded siblings can share a view base but have distinct links.
+                routes_.insert_or_assign(&link, Route{TimeSeriesReference{link.target_output()},
+                    link.last_sample_time, link.state_.sampled_binding, link.state_.writes_parent_output});
+            });
+        }
+
+        void RetainedBindings::revive(const TSDataView &root, TSLRegrowth mode, DateTime now)
+        {
+            if (routes_.empty()) { return; }
+            visit_live_links(root, [&](const TSDataView &view, TSInputTargetLinkStorage &link) {
+                auto entry = routes_.extract(&link);
+                if (entry.empty() || mode == TSLRegrowth::Reset || link.bound()) { return; }
+                const auto &route = entry.mapped();
+                if (!route.target.has_output()) { return; }
+                const auto target = route.target.target_output().view(now);
+                // A timeless bind reconnects followers without sampling a move.
+                // Replay a real producer tick missed during the cut normally.
+                const bool missed = target.modified() && link.tracking.last_modified_time != now;
+                link.bind(*target_link_schema(view), target, !missed);
+                link.last_sample_time = route.sample_time;
+                link.state_.sampled_binding = route.sampled;
+                link.state_.writes_parent_output = route.writes_parent;
+            });
+        }
+
+        DynamicStorageMetrics RetainedBindings::dynamic_storage_metrics() const noexcept
+        {
+            const auto bytes = routes_.size() * sizeof(decltype(routes_)::value_type);
+            return {.live_bytes = bytes, .reserved_bytes = bytes +
+                (routes_.bucket_count() > 1 ? routes_.bucket_count() * sizeof(void *) : 0)};
         }
 
         void stop_owned_ts_data_tree(TSDataView root) noexcept
