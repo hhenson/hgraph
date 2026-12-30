@@ -80,7 +80,7 @@ namespace hgraph::ts_data_plan_factory_detail
          * is opened lazily by the first mutation at a newer time, using the
          * same monotonic rule as the TSD slot store, and rolling it is what
          * invalidates and destroys the retained tail. Within one window a
-         * re-grow brings the retained child back without its old values,
+         * re-grow by default brings the child back without its old values,
          * exactly as TSD reinsertion does (hgraph#2448).
          *
          * The physical extent is therefore ``max(live_size_, previous_size_)``
@@ -426,12 +426,13 @@ namespace hgraph::ts_data_plan_factory_detail
             {
                 if (this->size() != 0 || !elements_.empty())
                     throw std::invalid_argument("dynamic list checkpoint requires fresh storage");
-                grow_to(size, element_type);
+                grow_to(size, element_type, TSLRegrowth::Reset);
                 previous_size_ = size;
             }
 
             /** Set the live list length, growing or truncating. */
-            void resize(std::size_t size, TSRoleTypeRef element_type, DateTime modified_time)
+            void resize(std::size_t size, TSRoleTypeRef element_type, DateTime modified_time,
+                        TSLRegrowth regrowth = TSLRegrowth::Reset)
             {
                 if (modified_time == MIN_DT)
                 {
@@ -440,7 +441,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 validity_.changed();
                 prepare_delta(modified_time);
-                if (size > this->size()) { grow_to(size, element_type); }
+                if (size > this->size()) { grow_to(size, element_type, regrowth); }
                 else if (size < this->size()) { truncate_to(size); }
             }
 
@@ -544,7 +545,7 @@ namespace hgraph::ts_data_plan_factory_detail
                 } while (index != first);
             }
 
-            void grow_to(std::size_t size, TSRoleTypeRef element_type)
+            void grow_to(std::size_t size, TSRoleTypeRef element_type, TSLRegrowth regrowth)
             {
                 if (element_type.record() == nullptr)
                     throw std::logic_error("dynamic TSL elements require canonical TypeRecords");
@@ -584,12 +585,15 @@ namespace hgraph::ts_data_plan_factory_detail
                 }
                 live_size_ = static_cast<std::int64_t>(size);
                 auto size_rollback = UnwindCleanupGuard([&] { live_size_ = static_cast<std::int64_t>(old_size); });
-                // A position grown again is a new member (hgraph#2448): the
-                // values it held before the cut go. It is live by now, so the
-                // delta names a position that lost its value.
-                for (std::size_t index = old_size; index < std::min(size, old_extent); ++index)
+                // By default a returning position is a new member (#2448).
+                // Keep leaves the child untouched, including any earlier edits
+                // in this window. Whole-owner resets above still apply.
+                if (regrowth == TSLRegrowth::Reset)
                 {
-                    detail::invalidate_replaced_value(TSDataView{element_type_, child_memory(index)}, delta_time());
+                    for (std::size_t index = old_size; index < std::min(size, old_extent); ++index)
+                    {
+                        detail::invalidate_replaced_value(TSDataView{element_type_, child_memory(index)}, delta_time());
+                    }
                 }
                 if (modified_snapshot_ && !modified_snapshot_->slots.empty())
                 {
@@ -1208,9 +1212,9 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
             static void dynamic_resize(const void *context, void *memory, std::size_t size,
-                                       DateTime modified_time)
+                                       DateTime modified_time, TSLRegrowth regrowth)
             {
-                storage(memory).resize(size, ctx(context)->element_type, modified_time);
+                storage(memory).resize(size, ctx(context)->element_type, modified_time, regrowth);
             }
 
             [[nodiscard]] static IndexedStructuralDelta dynamic_structural_delta(

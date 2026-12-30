@@ -435,10 +435,14 @@ TSData implementation families
     size is the current length when it differs from the opening length.
     Truncated children are stopped at removal time and RETAINED for the rest of
     the delta window, so ``removed_values()`` can read their last value and a
-    re-grow inside the same window resurrects the same child without its old
-    values, exactly as ``TSD`` reinsertion does. A position that comes back and
-    is not written is in the delta's ``removed`` set. The next window roll invalidates their observers and only
-    then destroys them; there is no separate retired-child side channel. Because
+    re-grow inside the same window reuses the same child. By default it loses
+    its old values, as on ``TSD`` reinsertion. An unwritten returning position
+    then appears in ``removed``. Native writers can call
+    ``list.resize(length, TSLRegrowth::Keep)`` on the output view to preserve
+    retained values, validity and modification times without notifying child
+    readers. Only positions still missing count as truncated. New positions
+    start empty. The next window roll invalidates observers of the remaining
+    truncated children and only then destroys them; there is no separate retired-child side channel. Because
     a new index must be attributed to the delta window, growth needs an
     evaluation time: it goes through the timed ``resize`` /
     ``ensure_indexed_child_at(index, time)``, never the untimed accessor. The

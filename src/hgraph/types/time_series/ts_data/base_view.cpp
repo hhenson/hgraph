@@ -351,7 +351,7 @@ TSDataView TSDataView::ensure_indexed_child_at(std::size_t index,
     const auto &indexed = static_cast<const IndexedTSDataOps &>(table);
     if (indexed.resize_impl != nullptr) {
       indexed.resize_impl(table.context, mutable_data(), index + 1,
-                          modified_time);
+                          modified_time, TSLRegrowth::Reset);
       return indexed_child_at(index);
     }
     static_cast<void>(table.mutable_indexed_child_memory_impl(

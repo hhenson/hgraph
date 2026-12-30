@@ -40,6 +40,9 @@ namespace hgraph
     class TSWDataView;
     class TSWDataMutationView;
 
+    /** How growth treats positions truncated earlier in this delta window. */
+    enum class TSLRegrowth : std::uint8_t { Reset, Keep };
+
     inline constexpr std::size_t TS_DATA_NO_CHILD_ID = static_cast<std::size_t>(-1);
 
     /**
