@@ -99,19 +99,26 @@ struct SwitchNodeContext {
 [[nodiscard]] MemoryUtils::StorageLayout
 switch_graph_slot_layout(const SwitchNodeSpec &spec) {
   MemoryUtils::StorageLayout layout{.size = 1, .alignment = 1};
-  const auto include_layout = [&](const SingleNestedGraphNodeSpec &branch) {
-    const auto branch_layout = branch.graph_builder.nested_storage_layout();
+  const auto include_layout = [&](const SwitchBranch &branch) {
+    if (branch.compose) {
+      return;
+    }
+    // Compiles the nested type of every precompiled branch while wiring: a
+    // graph that cannot be nested is refused here, and the copies made at
+    // activation start with the compiled type.
+    const auto branch_layout =
+        branch.spec.graph_builder.nested_storage_layout();
+    if (branch.owns_graph_storage) {
+      return;
+    }
     layout.size = std::max(layout.size, branch_layout.size);
     layout.alignment = std::max(layout.alignment, branch_layout.alignment);
   };
   for (const SwitchBranch &branch : spec.branches) {
-    if (!branch.owns_graph_storage) {
-      include_layout(branch.spec);
-    }
+    include_layout(branch);
   }
-  if (spec.default_branch.has_value() &&
-      !spec.default_branch->owns_graph_storage) {
-    include_layout(spec.default_branch->spec);
+  if (spec.default_branch.has_value()) {
+    include_layout(*spec.default_branch);
   }
   return layout;
 }

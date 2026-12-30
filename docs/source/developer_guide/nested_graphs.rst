@@ -143,12 +143,14 @@ Three artifacts, one per phase:
   ``NestedGraphOutputBinding``) and boundary schemas. Produced once at wiring
   time; owned by the nested node's (interned, program-lifetime) context. This is
   the C++ realisation of the RFC's *child-graph template*.
-- **Child graph instance** (runtime): a ``GraphValue`` created in caller-owned
-  memory by the external-storage overload of ``make_nested_graph``. ``nested_``
-  owns exactly one planned region; ``switch_`` owns two fixed regions (one
-  active and one stopped previous instance) for branches without a nested graph,
-  and every other branch instance owns its memory; keyed operators own stable
-  dynamic slots. There is no separate instance class — per-instance state is the
+- **Child graph instance** (runtime): a ``GraphValue``, constructed in one of
+  two ways. The external-storage overload of ``make_nested_graph`` places it in
+  memory that the operator owns: the one planned region of ``nested_``, the two
+  fixed regions of ``switch_`` (one active and one stopped previous instance),
+  or a stable dynamic slot of a keyed operator. The overload without external
+  memory lets the ``GraphValue`` allocate and own its storage: ``switch_``
+  branches that hold a nested graph, and deferred ``switch_`` and ``map_``
+  children. There is no separate instance class — per-instance state is the
   operator's own storage struct.
 
 
@@ -158,7 +160,7 @@ Storage sizing and lifetime
 ``GraphBuilder::nested_storage_layout()`` returns the exact size and alignment
 of one child graph, including its runtime header, nodes, node state, inputs and
 outputs. Nested operators use that layout rather than allowing ``GraphValue``
-to allocate its payload independently:
+to allocate its payload independently, except where noted below:
 
 - ``nested_`` adds one raw child region to the node's ``StoragePlan``;
 - ``switch_`` adds an array of two raw regions, each using the maximum size and
@@ -198,6 +200,15 @@ A/B protocol, and with it the readability of the retired branch, is unchanged.
 branch that owns its storage pays one graph allocation and one release per
 activation. Its bytes are reported as the switch's dynamic bytes, not in the
 parent's plan.
+
+This bounds the fixed memory that is asked for up front, and the memory of a
+chain that has started once: both grow linearly with the nesting depth. It is
+no such bound for every running graph. Each switch retains its stopped branch
+until its next switch, and that branch retains what its own switches held. When
+the switches of a chain change or reload independently, both slots of a level
+can hold a populated subtree, so the retained memory can exceed one chain and
+in the worst case doubles with each level that did so. Only branches that ran
+are ever held.
 
 No other nested node multiplies its child's layout in its own:
 
