@@ -137,7 +137,7 @@ namespace hgraph::detail
 
         void forwarding_unbind_noexcept(TSInputTargetLinkStorage &owner) noexcept
         {
-            forwarding_storage(owner).move_record.reset();
+            if (!owner.state_.retained_route) { forwarding_storage(owner).move_record.reset(); }
         }
 
         void forwarding_source_invalidated(TSInputTargetLinkStorage &owner,

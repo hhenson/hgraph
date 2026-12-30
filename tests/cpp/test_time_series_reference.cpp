@@ -18,6 +18,7 @@
 #include <hgraph/types/time_series_reference.h>
 #include <hgraph/types/utils/memory_utils.h>
 #include <hgraph/types/utils/counted_mutex.h>
+#include <hgraph/types/value/specialized_views.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/lib/testing/eval_node.h>
 #include <hgraph/lib/testing/check_output.h>
@@ -2552,6 +2553,161 @@ namespace
         hgraph::Value stored{value};
         auto mutation = output.view(time).indexed_child_at(index).begin_mutation(time);
         REQUIRE(mutation.copy_value_from(stored.view()));
+    }
+}
+
+TEST_CASE("Growing list writers can keep retained children without waking their readers", "[reference]")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *scalar = registry.ts(integer);
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    const Value key{std::int32_t{7}};
+    const Value value{std::int32_t{42}};
+
+    auto check = [&](const TSValueTypeMetaData *schema, auto seed) {
+        ExpandedPeerNotifications direct, through_ref;
+        TSOutput output{*registry.tsl(schema)};
+        auto initial = output.view(t1);
+        auto children = initial.as_list();
+        children.resize(1);
+        auto child = children.at(0);
+        seed(child);
+        REQUIRE(child.valid());
+        REQUIRE(child.last_modified_time() == t1);
+        const Value before{child.value()};
+        const TimeSeriesReference saved{child};
+        auto reader = saved.target_output().view(t2);
+        child.subscribe(&direct);
+        reader.subscribe(&through_ref);
+
+        auto current = output.view(t2);
+        auto list = current.as_list();
+        list.resize(0);
+        list.resize(1, TSLRegrowth::Keep);
+
+        REQUIRE(saved.has_output());
+        REQUIRE(list.at(0).data_view().data() == child.data_view().data());
+        CHECK(list.at(0).valid());
+        CHECK(list.at(0).last_modified_time() == t1);
+        CHECK_FALSE(reader.modified());
+        CHECK((reader.value() == before.view()));
+        CHECK(direct.count == 0);
+        CHECK(through_ref.count == 0);
+        CHECK_FALSE(list.size_modified().has_value());
+        CHECK(range_count(list.removed_positions()) == 0);
+        CHECK(range_count(list.modified_items()) == 0);
+        auto delta = current.delta_value().as_bundle();
+        CHECK(delta.at("removed").as_set().size() == 0);
+        CHECK(delta.at("modified").as_map().size() == 0);
+        CHECK_FALSE(delta.at("size_modified").has_value());
+        child.unsubscribe(&direct);
+        reader.unsubscribe(&through_ref);
+    };
+
+    SECTION("growing list")
+    {
+        check(registry.tsl(scalar), [&](TSOutputView &child) {
+            auto inner = child.as_list();
+            inner.resize(1);
+            REQUIRE(inner.at(0).begin_mutation(t1).copy_value_from(value.view()));
+        });
+    }
+    SECTION("empty growing list")
+    {
+        check(registry.tsl(scalar), [](TSOutputView &child) {
+            child.as_list().resize(0);
+        });
+    }
+    SECTION("empty fixed list")
+    {
+        check(registry.tsl(scalar, 0), [&](TSOutputView &child) {
+            child.begin_mutation(t1).mark_empty_delta();
+        });
+    }
+    SECTION("dictionary")
+    {
+        check(registry.tsd(integer, scalar), [&](TSOutputView &child) {
+            auto dict = child.data_view().as_dict();
+            auto mutation = dict.begin_mutation(t1);
+            REQUIRE(mutation.at(key.view()).begin_mutation(t1).copy_value_from(value.view()));
+        });
+    }
+    SECTION("bundle")
+    {
+        check(registry.tsb("RetainedListBundle", {{"item", scalar}}), [&](TSOutputView &child) {
+            REQUIRE(child.indexed_child_at(0).begin_mutation(t1).copy_value_from(value.view()));
+        });
+    }
+}
+
+TEST_CASE("Growing list regrowth reports only net losses and subsequent writes")
+{
+    using namespace hgraph;
+    auto &registry = TypeRegistry::instance();
+    const auto *scalar = registry.ts(registry.register_scalar<std::int32_t>("int32"));
+    const auto t1 = MIN_ST;
+    const auto t2 = t1 + TimeDelta{1};
+    ExpandedPeerNotifications observer;
+    TSOutput output{*registry.tsl(scalar)};
+    auto initial = output.view(t1);
+    auto children = initial.as_list();
+    children.resize(2);
+    set_indexed_child_value(output, 0, 11, t1);
+    set_indexed_child_value(output, 1, 22, t1);
+    auto current = output.view(t2);
+    auto list = current.as_list();
+    SECTION("partial return followed by a write")
+    {
+        list.at(0).subscribe(&observer);
+        list.resize(0);
+        list.resize(1, TSLRegrowth::Keep);
+        CHECK(observer.count == 0);
+        CHECK(list.size_modified() == 1);
+        CHECK(collect_range(list.removed_positions()) == std::vector<std::size_t>{1});
+        CHECK(range_count(list.modified_items()) == 0);
+        auto delta = current.delta_value().as_bundle();
+        const Value lost{std::int64_t{1}};
+        CHECK(delta.at("removed").as_set().size() == 1);
+        CHECK(delta.at("removed").as_set().contains(lost.view()));
+        CHECK(delta.at("modified").as_map().size() == 0);
+        CHECK(list.retained_at(1).value().checked_as<std::int32_t>() == 22);
+        set_indexed_child_value(output, 0, 33, t2);
+        CHECK(observer.count == 1);
+        CHECK(list.at(0).modified());
+        CHECK(list.at(0).value().checked_as<std::int32_t>() == 33);
+        auto updates = collect_range(list.modified_items());
+        REQUIRE(updates.size() == 1);
+        CHECK(updates.front().first == 0);
+        list.at(0).unsubscribe(&observer);
+    }
+    SECTION("growth past the retained extent")
+    {
+        list.resize(0);
+        list.resize(3, TSLRegrowth::Keep);
+        CHECK(list.at(0).value().checked_as<std::int32_t>() == 11);
+        CHECK(list.at(1).value().checked_as<std::int32_t>() == 22);
+        CHECK_FALSE(list.at(2).valid());
+        CHECK(collect_range(list.added_indices()) == std::vector<std::size_t>{2});
+    }
+    SECTION("a later cycle starts with fresh positions")
+    {
+        list.resize(0);
+        auto later = output.view(t2 + TimeDelta{1});
+        auto next = later.as_list();
+        next.resize(2, TSLRegrowth::Keep);
+        CHECK_FALSE(next.at(0).valid());
+        CHECK_FALSE(next.at(1).valid());
+        CHECK(range_count(next.added_indices()) == 2);
+    }
+    SECTION("ordinary growth clears the old value")
+    {
+        list.resize(0);
+        list.resize(2);
+        CHECK_FALSE(list.at(0).valid());
+        CHECK(list.at(0).data_view().invalidated(t2));
     }
 }
 

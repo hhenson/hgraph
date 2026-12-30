@@ -195,7 +195,7 @@ namespace hgraph
         return TSOutputView{view_.output(), data_view().retained_at(index), view_.evaluation_time()};
     }
 
-    void TSLOutputView::resize(std::size_t size) const
+    void TSLOutputView::resize(std::size_t size, TSLRegrowth regrowth) const
     {
         const auto evaluation_time = view_.evaluation_time();
         if (evaluation_time == MIN_DT)
@@ -210,7 +210,7 @@ namespace hgraph
         }
         if (view_.forwarding())
         {
-            list.resize(size, evaluation_time);
+            list.resize(size, evaluation_time, regrowth);
             return;
         }
         if (list.size() == size) {
@@ -218,7 +218,7 @@ namespace hgraph
             if (size == 0 && !view_.valid()) { base.begin_mutation(evaluation_time).mark_empty_delta(); }
             return;
         }
-        list.resize(size, evaluation_time);
+        list.resize(size, evaluation_time, regrowth);
         // A pure length change still ticks the list: the structural delta is
         // only visible while the storage window and the parent's modification
         // agree.

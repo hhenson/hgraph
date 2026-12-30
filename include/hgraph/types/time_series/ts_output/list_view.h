@@ -65,8 +65,12 @@ namespace hgraph
          * stopped now and destroyed when the delta window next rolls, so
          * ``removed_values()`` stays readable for the rest of the cycle. The
          * list is marked modified even when only its length changed.
+         *
+         * Pass TSLRegrowth::Keep on growth to restore positions truncated
+         * this cycle with their values and clocks intact. By default they
+         * return empty. New positions always start empty.
          */
-        void resize(std::size_t size) const;
+        void resize(std::size_t size, TSLRegrowth regrowth = TSLRegrowth::Reset) const;
 
         [[nodiscard]] TSOutputView at(std::size_t index) &;
         [[nodiscard]] TSOutputView at(std::size_t index) const &;

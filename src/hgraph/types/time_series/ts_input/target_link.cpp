@@ -4,6 +4,7 @@
 #include "impl/target_link_structural_storage.h"
 #include "target_link_ops.h"
 #include "../../metadata/detail/ts_data_seams.h"
+#include "../detail/ts_input_seams.h"
 #include "../ts_data/deferred_publish.h"
 #include "../ts_data/ownership.h"
 
@@ -605,7 +606,7 @@ namespace hgraph::detail
                 }));
                 structural_unsubscribe_slot_observers_noexcept(owner);
             }
-            structural_clear_transition(owner);
+            if (!owner.state_.retained_route) { structural_clear_transition(owner); }
         }
 
         void structural_source_invalidated(TSInputTargetLinkStorage &owner, const TSDataTracking *source) noexcept
@@ -1550,6 +1551,7 @@ namespace hgraph::detail
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
         producer_notified = std::exchange(other.producer_notified, false);
+        retained_route = std::exchange(other.retained_route, false);
         observed_index = std::move(other.observed_index);
         if (producer().bound())
         {
@@ -2258,7 +2260,7 @@ namespace hgraph::detail
     void TSInputTargetLinkStorage::bind(const TSValueTypeMetaData &schema, const TSOutputView &output,
                                         bool quiet_replay)
     {
-        bind_impl(schema, output, MIN_DT, false, true, quiet_replay);
+        bind_impl(schema, output, MIN_DT, quiet_replay ? BindMode::QuietReplay : BindMode::Replay);
     }
 
     void TSInputTargetLinkStorage::bind_current_value(const TSValueTypeMetaData &schema,
@@ -2272,7 +2274,7 @@ namespace hgraph::detail
         if (!tracks_producer())
         {
             const bool had_value = bound() && target_view().has_current_value();
-            bind_impl(schema, output, MIN_DT, false, false);
+            bind_impl(schema, output, MIN_DT, BindMode::Current);
             if (output.data_view().has_current_value())
             {
                 // The retarget samples a live source: record it as a sampled rebind
@@ -2287,7 +2289,7 @@ namespace hgraph::detail
         // A running-graph rebind is a move (P3, P4): it records the prior
         // producer, re-points the followers and publishes per kind — a live
         // source samples, a withdrawal wakes once (hgraph#1934, TS-17).
-        bind_impl(schema, output, modified_time, true, false);
+        bind_impl(schema, output, modified_time, BindMode::Sample);
     }
 
     bool TSInputTargetLinkStorage::bind_sampled(const TSValueTypeMetaData &schema,
@@ -2298,7 +2300,7 @@ namespace hgraph::detail
         {
             throw std::invalid_argument("Sampled TSInput target binding requires an evaluation time");
         }
-        return bind_impl(schema, output, modified_time, true, false);
+        return bind_impl(schema, output, modified_time, BindMode::Sample);
     }
 
     bool TSInputTargetLinkStorage::sample_producer(DateTime modified_time)
@@ -2403,13 +2405,32 @@ namespace hgraph::detail
         if (adopts_declared_view) { declared_view_bound_ = true; }
     }
 
+    void TSInputTargetLinkStorage::discard_retained_route() noexcept
+    {
+        if (std::exchange(state_.retained_route, false)) { structural_ops_->clear_transition(*this); }
+    }
+
+    void TSInputTargetLinkStorage::resume_retained_route(const TSValueTypeMetaData &schema,
+                                                        const TSOutputView &output)
+    {
+        // Reattach without replaying history or replacing the original
+        // producer against which a sampled move is still being measured.
+        bind_impl(schema, output, MIN_DT, BindMode::Resume);
+    }
+
+    void TSInputTargetLinkStorage::resume_moved_route(const TSValueTypeMetaData &schema,
+                                                     const TSOutputView &relay, DateTime now)
+    {
+        bind_impl(schema, relay, now, BindMode::ResumeSample);
+    }
+
     bool TSInputTargetLinkStorage::bind_impl(const TSValueTypeMetaData &schema,
                                             const TSOutputView &output,
                                             DateTime modified_time,
-                                            bool sampled,
-                                            bool replay_source_time,
-                                            bool quiet_replay)
+                                            BindMode mode)
     {
+        const bool sampled = mode == BindMode::Sample || mode == BindMode::ResumeSample;
+        const bool replay_source_time = mode == BindMode::Replay || mode == BindMode::QuietReplay;
         if (!output_view_bound(output))
         {
             throw std::invalid_argument("TSInput target binding requires a bound output view");
@@ -2445,7 +2466,7 @@ namespace hgraph::detail
         // A timeless re-offer of a forwarding output also keeps the live
         // subscription. Replaying a vacant producer's clock cannot recover
         // a clear already observed on this route.
-        const bool plain_reoffer = !sampled && replay_source_time && !quiet_replay && previous_producer.bound();
+        const bool plain_reoffer = mode == BindMode::Replay && previous_producer.bound();
         const bool same_producer = tracked && !tracks_keyed_producer() &&
                                    (plain_reoffer || (sampled && state_.sampled_binding)) &&
                                    previous_producer.same_as(forwarding_producer_for(target));
@@ -2460,10 +2481,11 @@ namespace hgraph::detail
         if (!same_producer)
         {
             if (state_.target.bound() || (sampled && tracked)) { detach_target(sampled && tracked, modified_time); }
-            else { structural_ops_->clear_transition(*this); }
+            else if (mode != BindMode::Resume) { structural_ops_->clear_transition(*this); }
         }
 
         auto &state = state_;
+        state.retained_route = false;
         state.target = target;
         state.sampled_binding = sampled || (same_producer && state.sampled_binding);
         auto rollback = make_scope_exit<true>([this] { unbind_noexcept(); expire_followers(); });
@@ -2494,7 +2516,7 @@ namespace hgraph::detail
         // watching an initial REF pass-through binding).
         if (replay_source_time && producer.data_view().last_modified_time() != MIN_DT)
         {
-            if (quiet_replay) { sync_target_modified_quiet(producer.data_view().last_modified_time()); }
+            if (mode == BindMode::QuietReplay) { sync_target_modified_quiet(producer.data_view().last_modified_time()); }
             else { record_target_modified(producer.data_view().last_modified_time()); }
         }
         structural_ops_->subscribe_key_set_tracking(*this);
@@ -2507,10 +2529,30 @@ namespace hgraph::detail
         const bool cancelled =
             sampled && (tracks_keyed_producer() || prior_cycle_record) &&
             structural_ops_->cancel_transition(*this, modified_time);
+        bool witnessed_withdrawal = false;
+        if (mode == BindMode::ResumeSample && !cancelled)
+        {
+            // Detaching the old producer cleared its notification history.
+            // Import only evidence witnessed on the relay's new route, before
+            // followers or synchronous readers can inspect the withdrawal.
+            const auto endpoint = target.data_view();
+            const auto *relay = target_link_storage(endpoint);
+            if (relay && relay->tracking.last_modified_time == modified_time)
+            {
+                state.producer_notified = relay->state_.producer_notified;
+                if (relay->last_sample_time == modified_time) { last_sample_time = modified_time; }
+                // The old producer may have cleared since the move. The
+                // relay's witnessed edit still belongs in the parent delta.
+                witnessed_withdrawal = ts_input_seams::target_link_vacant_edit(
+                    endpoint.ops().context, endpoint.data(), producer.data_view(), modified_time) !=
+                    ts_input_seams::VacantEdit::None;
+            }
+        }
         if (!previous_producer.same_as(producer)) { structural_ops_->producer_changed(*this, modified_time); }
         const bool current_valid = sampled && (tracked ? producer.view(modified_time).valid() : output.valid());
         const bool publish = sampled && !cancelled &&
-                             (current_valid || previous_was_valid || (tracked && prior_was_published(*this, modified_time)));
+                             (current_valid || previous_was_valid || witnessed_withdrawal ||
+                              (tracked && prior_was_published(*this, modified_time)));
         if (publish)
         {
             if (current_valid) { last_sample_time = modified_time; }
@@ -2528,6 +2570,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::unbind(DateTime evaluation_time)
     {
+        discard_retained_route();
         clear_declared_source_view();
         if (tracks_producer() && evaluation_time != MIN_DT)
         {
@@ -2538,6 +2581,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::unbind_structural(DateTime modified_time, bool sampled_input)
     {
+        discard_retained_route();
         clear_declared_source_view();
         if (modified_time == MIN_DT)
         {
