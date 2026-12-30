@@ -576,7 +576,7 @@ namespace hgraph
         {
             const auto &aux = plan.component("aux");
             type = TSOutputTypeRef::checked(plan_detail::embedded_ts_storage_type(
-                *schema, TypeRole::Output, plan, value.offset, aux.offset, true));
+                *schema, TypeRole::Output, plan, value.offset, aux.offset, true, storage_binding));
         }
 
         std::lock_guard lock(mutex_);
