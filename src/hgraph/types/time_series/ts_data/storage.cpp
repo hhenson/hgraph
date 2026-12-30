@@ -143,8 +143,11 @@ namespace hgraph
                 if (!link.bound()) { return; }
                 // The producer can disappear while the position is stopped.
                 // Embedded siblings can share a view base but have distinct links.
+                const auto producer = link.producer_view();
                 routes_.insert_or_assign(&link, Route{TimeSeriesReference{link.target_output()},
-                    link.last_sample_time, link.state_.sampled_binding, link.state_.writes_parent_output});
+                    link.last_sample_time, link.state_.sampled_binding, link.state_.writes_parent_output,
+                    link.state_.producer_notified, producer.valid() && producer.has_current_value()});
+                link.state_.retained_route = true;
             });
         }
 
@@ -153,17 +156,27 @@ namespace hgraph
             if (routes_.empty()) { return; }
             visit_live_links(root, [&](const TSDataView &view, TSInputTargetLinkStorage &link) {
                 auto entry = routes_.extract(&link);
-                if (entry.empty() || mode == TSLRegrowth::Reset || link.bound()) { return; }
+                if (entry.empty() || !link.state_.retained_route || link.bound()) { return; }
                 const auto &route = entry.mapped();
-                if (!route.target.has_output()) { return; }
-                const auto target = route.target.target_output().view(now);
-                // A timeless bind reconnects followers without sampling a move.
-                // Replay a real producer tick missed during the cut normally.
-                const bool missed = target.modified() && link.tracking.last_modified_time != now;
-                link.bind(*target_link_schema(view), target, !missed);
+                if (mode == TSLRegrowth::Reset || !route.target.has_output())
+                {
+                    link.discard_retained_route();
+                    return;
+                }
+                link.resume_retained_route(*target_link_schema(view), route.target.target_output().view(now));
                 link.last_sample_time = route.sample_time;
                 link.state_.sampled_binding = route.sampled;
                 link.state_.writes_parent_output = route.writes_parent;
+                link.state_.producer_notified = route.producer_notified;
+                // A clear has no modification clock to replay. A producer
+                // that was already vacant when bound did not clear this link.
+                const auto producer = link.producer_view();
+                if (!producer.valid()) { return; }
+                const bool cleared = route.had_value && producer.tracking().cleared_at(now);
+                if (cleared || (producer.modified(now) && link.tracking.last_modified_time != now))
+                {
+                    link.state_.notify(now);
+                }
             });
         }
 

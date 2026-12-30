@@ -25,6 +25,8 @@ namespace hgraph::detail
             DateTime sample_time;
             bool sampled;
             bool writes_parent;
+            bool producer_notified;
+            bool had_value;
         };
         std::unordered_map<const void *, Route> routes_;
     };

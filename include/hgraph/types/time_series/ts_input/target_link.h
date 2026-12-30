@@ -277,6 +277,9 @@ namespace hgraph::detail
         // A route change can stamp the link at the producer's edit time.
         // Only a notification on this subscription witnesses the edit.
         bool producer_notified{false};
+        // A list cut stopped this route without replacing its position.
+        // Replacement cancels revival even if the link storage is reused.
+        bool retained_route{false};
         /** Observing nodes by tracking record. Built at the first source
             invalidation, so n invalidations cost n lookups rather than n trie
             walks; entries are checked on use. */
@@ -352,6 +355,8 @@ namespace hgraph::detail
         void unbind(DateTime evaluation_time = MIN_DT);
         void unbind_structural(DateTime modified_time, bool sampled_input = false);
         void unbind_noexcept() noexcept;
+        void discard_retained_route() noexcept;
+        void resume_retained_route(const TSValueTypeMetaData &schema, const TSOutputView &output);
         /** Unbind a link whose graph stops at ``time``. What it showed stays on
             record for the rest of that cycle, so a consumer that moved away
             from it reports its change against that. */
@@ -460,9 +465,9 @@ namespace hgraph::detail
                                  const TSInputTargetLinkStructuralOps &structural_ops) noexcept;
 
         void set_structural_ops(const TSInputTargetLinkStructuralOps &structural_ops) noexcept;
+        enum class BindMode { Replay, QuietReplay, Current, Sample, Resume };
         bool bind_impl(const TSValueTypeMetaData &schema, const TSOutputView &output,
-                       DateTime modified_time, bool sampled, bool replay_source_time,
-                       bool quiet_replay = true);
+                       DateTime modified_time, BindMode mode);
         void detach_target(bool retain_structural_target, DateTime modified_time);
         bool sample_producer(DateTime modified_time);
 

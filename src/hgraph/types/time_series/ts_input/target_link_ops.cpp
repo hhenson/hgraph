@@ -2546,6 +2546,10 @@ namespace hgraph::detail
                     return link != nullptr ? link->dynamic_storage_metrics()
                                            : DynamicStorageMetrics{};
                 },
+                .discard_child_history = [](const void *context, void *memory, DateTime, bool) noexcept {
+                    const auto &ctx = *static_cast<const TSInputTargetLinkContext *>(context);
+                    if (auto *link = target_link_storage_at(ctx, memory)) { link->discard_retained_route(); }
+                },
                 .cancel_child_modified = &target_link_cancel_child_modified,
             };
             return ops;
