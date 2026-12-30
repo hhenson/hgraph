@@ -40,6 +40,9 @@ namespace hgraph
         const TSValueTypeMetaData *deferred_output_schema{nullptr};
         bool                       preserve_terminal{false};
         std::string                checkpoint_signature{};
+        /// Set by ``switch_node``: the branch graph allocates its storage when
+        /// it starts instead of using the switch's fixed slot memory.
+        bool                       owns_graph_storage{false};
     };
 
     struct HGRAPH_CLASS_EXPORT SwitchNodeSpec
@@ -72,7 +75,7 @@ namespace hgraph
         [[nodiscard]] bool            has_active_branch() const noexcept;
         [[nodiscard]] GraphValue     &active_graph_value() const noexcept;
         [[nodiscard]] const Value    &active_key() const noexcept;
-        /** Number of constructed active/previous branch graphs in the two fixed slots. */
+        /** Number of constructed active/previous branch graphs in the two slots. */
         [[nodiscard]] std::size_t     stored_graph_count() const noexcept;
         /** True when every constructed branch graph resides in its fixed node-storage slot. */
         [[nodiscard]] bool            child_graphs_use_in_place_storage() const noexcept;
@@ -95,8 +98,11 @@ namespace hgraph
      * tick with ``reload_on_ticked``) the inactive slot is reused for the new
      * branch and the old active child is stopped. That stopped child remains in
      * the previous slot until the following switch, when its destructor runs
-     * before the slot is reused. Precompiled branches use fixed in-place memory;
-     * activation-composed branches own dynamically sized storage in their slot.
+     * before the slot is reused. A precompiled branch without a nested graph of
+     * its own uses fixed in-place memory. A branch that holds a nested graph, and
+     * an activation-composed branch, owns storage that is allocated when the
+     * branch starts and released when its slot is reused, so the switch's fixed
+     * memory does not double with each nested switch.
      * The switch node normally owns one fixed output and branches write into it
      * directly. If a branch terminal already owns a forwarding or structural
      * endpoint, the switch preserves that topology and its output forwards to
