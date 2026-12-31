@@ -3673,6 +3673,55 @@ TEST_CASE("keeping a forwarding dictionary publishes key edits made during the c
   keys.unsubscribe(&set_watcher);
 }
 
+TEST_CASE("keeping a forwarding dictionary wakes a key restored after a clear (hgraph#2692)") {
+  struct Watcher final : Notifiable {
+    void notify(DateTime) override { ++calls; }
+    int calls{0};
+  };
+  // The position that is never cut is the reference for the kept one.
+  const bool cut = GENERATE(false, true);
+  const bool restored = GENERATE(false, true);
+  CAPTURE(cut, restored);
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *dict = schema_descriptor<CopyInner>::ts_meta();
+  const auto *schema = TypeRegistry::instance().tsl(dict);
+  const Value returning{Int{7}}, absent{Int{8}};
+  Watcher returning_watcher, absent_watcher;
+  TSOutput producer{dict};
+  copy_put(producer.data_view(), 7, 11, t1);
+  copy_put(producer.data_view(), 8, 22, t1);
+  TSOutput output{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
+  auto start = output.view(t1);
+  start.as_list().resize(1);
+  auto first = start.indexed_child_at(0);
+  first.bind_forwarding_target(producer.view(t1));
+  auto first_dict = first.as_dict();
+  auto first_keys = first_dict.key_set();
+  first_keys.data_view().subscribe_key(returning.view(), &returning_watcher);
+  first_keys.data_view().subscribe_key(absent.view(), &absent_watcher);
+
+  auto current = output.view(t2);
+  auto list = current.as_list();
+  REQUIRE(producer.view(t2).begin_mutation(t2).invalidate());
+  REQUIRE(returning_watcher.calls > 0);
+  REQUIRE(absent_watcher.calls > 0);
+  // Only what follows the clear is of interest.
+  returning_watcher.calls = absent_watcher.calls = 0;
+  if (cut) { list.resize(0); }
+  if (restored) { copy_put(producer.data_view(), 7, 33, t2); }
+  if (cut) { list.resize(1, TSLRegrowth::Keep); }
+
+  auto child = list.at(0);
+  auto child_dict = child.as_dict();
+  auto keys = child_dict.key_set();
+  CHECK(child_dict.contains(returning.view()) == restored);
+  CHECK_FALSE(child_dict.contains(absent.view()));
+  CHECK(returning_watcher.calls == (restored ? 1 : 0));
+  CHECK(absent_watcher.calls == 0);
+  keys.data_view().unsubscribe_key(absent.view(), &absent_watcher);
+  keys.data_view().unsubscribe_key(returning.view(), &returning_watcher);
+}
+
 TEST_CASE("keeping a forwarding dictionary restores its producer only while it is alive") {
   const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
   const auto *dict = schema_descriptor<CopyInner>::ts_meta();

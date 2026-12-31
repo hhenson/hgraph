@@ -1,5 +1,6 @@
 #include <hgraph/types/time_series/ts_data/storage.h>
 
+#include "deferred_publish.h"
 #include "ownership.h"
 #include "retained_bindings.h"
 #include <hgraph/types/time_series/ts_input/target_link.h>
@@ -168,31 +169,32 @@ namespace hgraph
             });
         }
 
+        bool relay_moved(const TSInputTargetLinkStorage *relay, DateTime now)
+        {
+            const auto stopped_target = [](const TSInputTargetLinkStorage &link) -> const TSInputTargetLinkStorage * {
+                const auto &target = link.state_.retained_route->target;
+                return target.has_output() ? target_link_storage(target.target_output().data_view()) : nullptr;
+            };
+            // A saved view can close a cycle of stopped links. The trailing
+            // cursor ends the walk there; growth of the cycle itself throws.
+            const auto *trailing = relay;
+            for (bool advance = false; relay && relay->tracks_producer(); advance = !advance)
+            {
+                if (!relay->stopped_route())
+                {
+                    const auto &route = relay->state_.retained_route;
+                    return (route && route->replaced && route->time == now) ||
+                           relay->structural_transition_time() == now;
+                }
+                relay = stopped_target(*relay);
+                if (advance) { trailing = stopped_target(*trailing); }
+                if (relay == trailing) { return false; }
+            }
+            return false;
+        }
+
         namespace
         {
-            /** Whether a sampled move or clear reached ``relay`` in this cycle.
-                The end of its producer alone leaves no such record. A stopped
-                relay learns of a move only when it returns, so ask what it
-                follows. */
-            [[nodiscard]] bool relay_moved(const TSInputTargetLinkStorage *relay, DateTime now)
-            {
-                const auto stopped_target = [](const TSInputTargetLinkStorage &link) -> const TSInputTargetLinkStorage * {
-                    const auto &target = link.state_.retained_route->target;
-                    return target.has_output() ? target_link_storage(target.target_output().data_view()) : nullptr;
-                };
-                // A saved view can close a cycle of stopped links. The trailing
-                // cursor ends the walk there; growth of the cycle itself throws.
-                const auto *trailing = relay;
-                for (bool advance = false; relay && relay->tracks_producer(); advance = !advance)
-                {
-                    if (!relay->stopped_route()) { return relay->structural_transition_time() == now; }
-                    relay = stopped_target(*relay);
-                    if (advance) { trailing = stopped_target(*trailing); }
-                    if (relay == trailing) { return false; }
-                }
-                return false;
-            }
-
             void revive_link(const TSDataView &view, TSInputTargetLinkStorage &link, DateTime now)
             {
                 if (!link.stopped_route()) { return; }
@@ -253,6 +255,10 @@ namespace hgraph
                     tell_followers();
                     return;
                 }
+                const auto unobserved = [](const TSDataView &source) {
+                    return source.valid() && source.tracking().observers.empty();
+                };
+                const bool first_observer = relay ? unobserved(shown.data_view()) : unobserved(target.data_view());
                 link.resume_retained_route(schema, target, stopped ? &shown : nullptr);
                 link.last_sample_time = route.sample_time;
                 link.state_.sampled_binding = route.sampled;
@@ -273,6 +279,11 @@ namespace hgraph
                     (route.producer_time != now || route.had_value);
                 if (cleared || vacant_resize || (producer.modified(now) && link.tracking.last_modified_time != now))
                 {
+                    // An open evaluation of the producer publishes its edit
+                    // when it ends, unless the edit cancels out by then.
+                    const auto &ops = producer.ops();
+                    auto *source = ops.mutable_tracking_impl(ops.context, const_cast<void *>(producer.data()));
+                    if (DeferredTSDNotificationScope::will_flush_tracking(*source, now, first_observer)) { return; }
                     link.state_.notify(now);
                 }
             }

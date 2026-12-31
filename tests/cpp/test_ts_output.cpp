@@ -1052,6 +1052,81 @@ TEST_CASE("Peered TSD REF proxies defer reads of a fresh key until the source ti
     }
 }
 
+TEST_CASE("A kept dictionary position waits for its producer's evaluation to end", "[forwarding][hgraph#2692]")
+{
+    using namespace hgraph;
+
+    struct Watcher final : Notifiable
+    {
+        void notify(DateTime) override { ++calls; }
+        int calls{0};
+    };
+    // Where the edit falls relative to the cut, and whether the evaluation
+    // takes it back before it ends.
+    const bool edit_before_cut = GENERATE(false, true);
+    const bool cancelled = GENERATE(false, true);
+    CAPTURE(edit_before_cut, cancelled);
+    auto &registry = TypeRegistry::instance();
+    const auto *integer = registry.register_scalar<std::int32_t>("int32");
+    const auto *dict = registry.tsd(integer, registry.ts(integer));
+
+    NodeTypeMetaData schema;
+    schema.display_name = "kept_position_source";
+    schema.output_schema = dict;
+    schema.node_kind = NodeKind::PullSource;
+    GraphBuilder builder;
+    builder.add_node(NodeBuilder::native(std::move(schema)));
+    testing::MockRootGraph graph{builder};
+    auto node = graph.graph().node_at(0);
+
+    const auto t1 = MIN_ST, t2 = t1 + MIN_TD;
+    const Value held{std::int32_t{7}}, added{std::int32_t{9}}, value{std::int32_t{1}};
+    auto source_start = node.output(t1);
+    source_start.as_dict().begin_mutation(t1).set(held.view(), value.view());
+    TSOutput output{TSEndpointSchema::non_peered_list(registry.tsl(dict), TSEndpointSchema::peered(dict))};
+    auto start = output.view(t1);
+    start.as_list().resize(1);
+    auto first = start.indexed_child_at(0);
+    first.bind_forwarding_target(source_start);
+    auto first_dict = first.as_dict();
+    auto first_keys = first_dict.key_set();
+    Watcher position_watcher, set_watcher, held_watcher, added_watcher;
+    first.subscribe(&position_watcher);
+    first_keys.subscribe(&set_watcher);
+    first_keys.data_view().subscribe_key(held.view(), &held_watcher);
+    first_keys.data_view().subscribe_key(added.view(), &added_watcher);
+
+    auto current = output.view(t2);
+    auto list = current.as_list();
+    {
+        detail::DeferredTSDNotificationScope evaluation{node.data(), t2};
+        auto source = node.output(t2);
+        const auto edit = [&] { source.as_dict().begin_mutation(t2).set(added.view(), value.view()); };
+        if (edit_before_cut) { edit(); }
+        list.resize(0);
+        if (!edit_before_cut) { edit(); }
+        list.resize(1, TSLRegrowth::Keep);
+        CHECK(position_watcher.calls == 0);
+        CHECK(set_watcher.calls == 0);
+        CHECK(added_watcher.calls == 0);
+        if (cancelled) { REQUIRE(source.as_dict().begin_mutation(t2).erase(added.view())); }
+    }
+    const int expected = cancelled ? 0 : 1;
+    CHECK(position_watcher.calls == expected);
+    CHECK(set_watcher.calls == expected);
+    CHECK(added_watcher.calls == expected);
+    CHECK(held_watcher.calls == 0);
+
+    auto child = list.at(0);
+    auto child_dict = child.as_dict();
+    auto keys = child_dict.key_set();
+    CHECK(child_dict.contains(added.view()) == !cancelled);
+    keys.data_view().unsubscribe_key(added.view(), &added_watcher);
+    keys.data_view().unsubscribe_key(held.view(), &held_watcher);
+    keys.unsubscribe(&set_watcher);
+    child.unsubscribe(&position_watcher);
+}
+
 TEST_CASE("Peered TSD REF proxies read a written sibling inside a deferred key callback", "[proxy][ref]")
 {
     using namespace hgraph;

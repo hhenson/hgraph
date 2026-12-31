@@ -457,9 +457,11 @@ TSData implementation families
     follower that was never cut does. It moves only if the relay returns with
     another producer or is replaced. A kept dictionary position
     also publishes the key-set edits made during its absence; a watcher of one
-    key wakes only if that key changed then. If the relay was cleared or moved
-    to a vacant producer, the position wakes its readers with the withdrawal,
-    also when the old producer has ended meanwhile. The end of the producer
+    key wakes only if that key changed then. While the producer's own
+    evaluation is still open, those edits wait for its end, like any other
+    edit of that evaluation. If the relay was cleared, replaced or moved to a
+    vacant producer, the position wakes its readers with the withdrawal, also
+    when the old producer ends after that. The end of the producer
     alone wakes nobody, cut or not. The list's own delta reports a relay's
     move to a vacant producer as it does for a position that was never cut:
     the position is in neither ``removed`` nor ``modified``.

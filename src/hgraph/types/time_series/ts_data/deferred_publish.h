@@ -70,6 +70,16 @@ namespace hgraph::detail
                                                         FlushKeySetFn flush_fn,
                                                         DateTime modified_time);
 
+        /** True when an open scope will still publish the key-set edits of ``storage``. */
+        [[nodiscard]] static bool will_flush_key_set(const void *storage, DateTime modified_time) noexcept;
+
+        /** True when an open scope will still publish the edits of
+            ``tracking``, to an observer that joined after them too. A write
+            that nothing observed is not recorded, so ``first_observer``
+            records it here. */
+        [[nodiscard]] static bool will_flush_tracking(TSDataTracking &tracking, DateTime modified_time,
+                                                      bool first_observer);
+
         /** Tombstone any pending deferred entry referencing ``tracking`` or
             ``storage`` before the object is invalidated or destroyed. */
         static void cancel_tracking(const TSDataTracking *tracking) noexcept;
@@ -85,6 +95,8 @@ namespace hgraph::detail
         [[nodiscard]] bool matches_owner_node(const void *node_data) const noexcept;
         [[nodiscard]] bool owns_tracking(const TSDataTracking &tracking) const noexcept;
         void               add_owner_node(const void *owner_node_data);
+        [[nodiscard]] bool records_tracking(const TSDataTracking *tracking) const noexcept;
+        [[nodiscard]] bool records_key_set(const void *storage) const noexcept;
         void               record_tracking(TSDataTracking *tracking);
         void               record_key_set(void *storage, FlushKeySetFn flush_fn);
         void               unlink() noexcept;

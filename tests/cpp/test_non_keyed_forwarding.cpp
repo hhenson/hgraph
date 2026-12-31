@@ -496,19 +496,23 @@ namespace
               "[non-keyed-forwarding][hgraph#2692]")
     {
         const bool follower_first = GENERATE(false, true);
-        CAPTURE(follower_first);
+        enum class End { Never, BeforeReset, AfterReset };
+        const auto end = GENERATE(End::Never, End::BeforeReset, End::AfterReset);
+        CAPTURE(follower_first, end);
+        // An end that comes before the reset has already taken the value, quietly.
+        const int expected = end == End::BeforeReset ? 0 : 1;
         const auto peer = TSEndpointSchema::peered(ts_type<N>());
         ForwardingWakeCounter wakes;
-        TSOutput producer{ts_type<N>()};
+        std::optional<TSOutput> producer{std::in_place, ts_type<N>()};
         TSOutput relays{TSEndpointSchema::non_peered_list(ts_type<TSL<DynList>>(),
                                                           TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer))};
         TSOutput followers{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
-        apply_delta(producer.view(MIN_ST), Value{Int{11}}.view());
+        apply_delta(producer->view(MIN_ST), Value{Int{11}}.view());
         auto relay_start = relays.view(MIN_ST);
         relay_start.as_list().resize(1);
         auto row_start = relay_start.indexed_child_at(0);
         row_start.as_list().resize(1);
-        row_start.indexed_child_at(0).bind_forwarding_target(producer.view(MIN_ST));
+        row_start.indexed_child_at(0).bind_forwarding_target(producer->view(MIN_ST));
         auto follower_start = followers.view(MIN_ST);
         follower_start.as_list().resize(1);
         follower_start.indexed_child_at(0).bind_forwarding_target(row_start.indexed_child_at(0));
@@ -529,16 +533,18 @@ namespace
             REQUIRE(follower_list.at(0).valid());
             CHECK(follower_list.at(0).value().checked_as<Int>() == 11);
         }
+        if (end == End::BeforeReset) { producer.reset(); }
         rows.resize(0);
         rows.resize(1, TSLRegrowth::Reset);
+        if (end == End::AfterReset) { producer.reset(); }
         if (!follower_first) { follower_list.resize(1, TSLRegrowth::Keep); }
 
         // The inner list never grows again: the reset alone ends the route.
-        CHECK(wakes.calls == 1);
+        CHECK(wakes.calls == expected);
         CHECK_FALSE(follower_list.at(0).valid());
         const auto later = now + MIN_TD;
-        apply_delta(producer.view(later), Value{Int{22}}.view());
-        CHECK(wakes.calls == 1);
+        if (producer) { apply_delta(producer->view(later), Value{Int{22}}.view()); }
+        CHECK(wakes.calls == expected);
         CHECK_FALSE(followers.view(later).indexed_child_at(0).valid());
         CHECK_FALSE(followers.view(later).modified());
         follower_list.at(0).unsubscribe(&wakes);

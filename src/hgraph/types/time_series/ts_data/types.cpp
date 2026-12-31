@@ -852,6 +852,53 @@ namespace hgraph
             return true;
         }
 
+        bool DeferredTSDNotificationScope::records_tracking(const TSDataTracking *tracking) const noexcept
+        {
+            if (seen_trackings_) { return seen_trackings_->contains(tracking); }
+            for (std::size_t i = 0; i < inline_tracking_count_; ++i)
+            {
+                if (inline_trackings_[i] == tracking) { return true; }
+            }
+            for (const auto *existing : overflow_trackings_)
+            {
+                if (existing == tracking) { return true; }
+            }
+            return false;
+        }
+
+        bool DeferredTSDNotificationScope::records_key_set(const void *storage) const noexcept
+        {
+            if (seen_key_sets_) { return seen_key_sets_->contains(storage); }
+            for (std::size_t i = 0; i < inline_key_set_count_; ++i)
+            {
+                if (inline_key_sets_[i].storage == storage) { return true; }
+            }
+            for (const auto &existing : overflow_key_sets_)
+            {
+                if (existing.storage == storage) { return true; }
+            }
+            return false;
+        }
+
+        bool DeferredTSDNotificationScope::will_flush_key_set(const void *storage, DateTime modified_time) noexcept
+        {
+            for (const auto *scope = active_deferred_tsd_scope; scope != nullptr; scope = scope->previous_)
+            {
+                if (scope->evaluation_time_ == modified_time && scope->records_key_set(storage)) { return true; }
+            }
+            return false;
+        }
+
+        bool DeferredTSDNotificationScope::will_flush_tracking(TSDataTracking &tracking, DateTime modified_time,
+                                                               bool first_observer)
+        {
+            for (const auto *scope = active_deferred_tsd_scope; scope != nullptr; scope = scope->previous_)
+            {
+                if (scope->evaluation_time_ == modified_time && scope->records_tracking(&tracking)) { return true; }
+            }
+            return first_observer && try_defer_tracking(tracking, modified_time);
+        }
+
         void DeferredTSDNotificationScope::cancel_tracking(const TSDataTracking *tracking) noexcept
         {
             if (tracking == nullptr) { return; }

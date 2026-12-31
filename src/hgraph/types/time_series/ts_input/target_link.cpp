@@ -2413,25 +2413,54 @@ namespace hgraph::detail
 
     bool TSInputTargetLinkStorage::stopped_route() const noexcept
     {
-        return state_.retained_route != nullptr && !bound();
+        return state_.retained_route != nullptr && !state_.retained_route->replaced && !bound();
     }
 
     void TSInputTargetLinkStorage::discard_retained_route(DateTime now)
     {
-        const auto route = std::move(state_.retained_route);
-        if (!route) { return; }
+        if (!state_.retained_route) { return; }
+        const auto &route = *state_.retained_route;
+        const bool current = now != MIN_DT && route.time == now && !bound();
+        if (current && route.replaced) { return; }
+        const bool followed = route.followed && now != MIN_DT && !bound();
+        // An old producer that has already ended withdrew nothing here,
+        // unless the relay had changed before that.
+        const bool replaced = current && (route.producer.has_output() || relay_moved(this, now));
         structural_ops_->clear_transition(*this);
-        if (route->followed && now != MIN_DT && !bound()) { structural_ops_->producer_changed(*this, now); }
+        state_.retained_route.reset(replaced ? new TSInputTargetRetainedRoute{.time = now, .replaced = true} : nullptr);
+        if (followed) { structural_ops_->producer_changed(*this, now); }
     }
+
+    namespace
+    {
+        /** Whether an open evaluation has still to publish key-set edits of
+            ``source``, or of the dictionary that a proxy projects. */
+        [[nodiscard]] bool key_set_flush_pending(TSDataView source, DateTime now)
+        {
+            while (source.valid())
+            {
+                if (const auto *link = target_link_storage(source)) { source = link->producer_view(); }
+                else if (source.storage_type().plan() == &MemoryUtils::plan_for<TSDProxy>())
+                {
+                    source = static_cast<const TSDProxy *>(source.data())->source_view();
+                }
+                else { return DeferredTSDNotificationScope::will_flush_key_set(source.data(), now); }
+            }
+            return false;
+        }
+    }  // namespace
 
     void TSInputTargetLinkStorage::retain_seen_keys(TSInputTargetRetainedRoute &route, DateTime now) const
     {
         if (!tracks_keyed_producer() || !producer_output().bound() ||
             producer_view().schema()->kind != TSTypeKind::TSD) { return; }
+        // The watchers have not seen edits that an open evaluation still holds back.
+        if (key_set_flush_pending(producer_view(), now)) { return; }
         // A watcher can still join before growth, so the key set need not be in use yet.
         const auto keys = target_slot_set(*this);
         route.seen_keys_clear = keys.base().tracking().cleared_at(now);
-        if (!keys.modified(now)) { return; }
+        // A clear resets the clock but leaves the keys that it removed in the delta.
+        if (!route.seen_keys_clear && !keys.modified(now)) { return; }
         for (const auto &key : keys.added()) { route.seen_keys.emplace(key); }
         for (const auto &key : keys.removed()) { route.seen_keys.emplace(key); }
     }
@@ -2441,6 +2470,8 @@ namespace hgraph::detail
         if (!tracks_keyed_producer() || !producer_output().bound()) { return; }
         auto &transition = structural_storage(*this).structural_transition;
         if (!transition || !transition->key_set_requested) { return; }
+        // The link is subscribed again and hears the net edits at the flush.
+        if (key_set_flush_pending(producer_view(), now)) { return; }
         const auto keys = target_slot_set(*this);
         const auto &observers = transition->key_set_tracking.observers;
         const bool cleared = keys.base().tracking().cleared_at(now);
@@ -3182,10 +3213,12 @@ namespace hgraph::detail
         if (state_.observed_index != nullptr) { result += state_.observed_index->dynamic_storage_metrics(); }
         if (state_.retained_route != nullptr)
         {
-            const auto bytes = sizeof(TSInputTargetRetainedRoute) +
-                               state_.retained_route->seen_keys.size() * sizeof(Value);
-            result.live_bytes += bytes;
-            result.reserved_bytes += bytes;
+            using SeenKeys = decltype(TSInputTargetRetainedRoute::seen_keys);
+            const auto &keys = state_.retained_route->seen_keys;
+            const auto fixed = sizeof(TSInputTargetRetainedRoute);
+            result.live_bytes += fixed + keys.size() * sizeof(SeenKeys::value_type);
+            result.reserved_bytes += fixed + keys.values().capacity() * sizeof(SeenKeys::value_type) +
+                                     keys.bucket_count() * sizeof(SeenKeys::bucket_type);
         }
         if (state_.active_root_node != nullptr)
         {
