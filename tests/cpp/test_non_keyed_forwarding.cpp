@@ -539,7 +539,7 @@ namespace
         auto row = rows.at(0);
         auto follower_view = followers.view(now);
         auto follower_list = follower_view.as_list();
-        auto saved_relay = row.as_list().at(0);
+        auto saved_relay = row.indexed_child_at(0);
         row.as_list().resize(0);
         follower_list.resize(0);
         const auto clear = [&] { REQUIRE(producer->view(now).begin_mutation(now).invalidate()); };
