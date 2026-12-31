@@ -221,8 +221,9 @@ TSW intentionally uses ``all_valid`` for minimum-window readiness instead.
     ``Output`` roles. Data and Output select mutable role-specific ops; an
     owned Input selects the corresponding physical plan under a read-only
     role, while peered positions select target-link storage and ops.
-    ``TS_DATA_OPS_ABI_VERSION`` is 35. Rebuild native extensions against TS
-    ABI 35 and value ABI 13. ABI 35 adds the ``TSLRegrowth`` argument to
+    ``TS_DATA_OPS_ABI_VERSION`` is 36. Rebuild native extensions against TS
+    ABI 36 and value ABI 13. ABI 36 changes the target-link record, which now
+    owns the route that a list cut stopped. ABI 35 adds the ``TSLRegrowth`` argument to
     ``IndexedTSDataOps::resize_impl``. ABI 34 adds ``moved_delta_to_python_impl``, the
     Python delta of a position that a link moved
     (see :doc:`../../python_bridge`). ABI 33 adds ``key_removed_impl`` to the set ops
@@ -444,6 +445,32 @@ TSData implementation families
     readers. Forwarding positions reconnect to their original targets if
     those targets still exist. Writes through saved child views while a
     position is absent appear in the delta if it returns with ``Keep``.
+    The stopped link itself holds the route (``TSInputTargetRetainedRoute``),
+    not the list that was cut, so nested lists may be cut and grown in any
+    order: a link reconnects once every list above it has grown back with
+    ``Keep``. Replacing a value, as ``Reset`` does for a returning position,
+    also discards the positions already cut from the lists inside it; a later
+    ``Keep`` on such an inner list brings back neither their values nor their
+    routes. The routes end with the replacement itself, so a kept follower of
+    such a position withdraws then, not when the inner list grows. A kept
+    follower whose relay is still cut shows what the relay showed, as a
+    follower that was never cut does. It moves only if the relay returns with
+    another producer or is replaced. A kept dictionary position
+    also publishes the key-set edits made during its absence; a watcher of one
+    key wakes only if that key changed then. While the producer's own
+    evaluation is still open, those edits wait for its end, like any other
+    edit of that evaluation. If the relay was cleared, replaced or moved to a
+    vacant producer, or the producer itself was cleared, the position wakes its
+    readers with the withdrawal, also when the producers involved end after
+    that. The end of a producer or of a relay alone wakes nobody, cut or not,
+    and a clear that comes after the relay ended no longer reaches the
+    position. A relay that is still cut shows nothing to a returning follower
+    once an endpoint on the relay's way to the producer has ended, although the
+    producer may live on. For this the stopped link has a stand-in during the cycle of the
+    cut: it subscribes to the old producer and joins the relay's follower list,
+    so it hears these events in their order. The list's own delta reports a relay's
+    move to a vacant producer as it does for a position that was never cut:
+    the position is in neither ``removed`` nor ``modified``.
     Only positions still missing count as truncated. New positions start
     empty. The next window roll invalidates observers of the remaining
     truncated children and only then destroys them. Because

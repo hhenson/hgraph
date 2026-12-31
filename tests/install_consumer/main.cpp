@@ -690,7 +690,8 @@ int main(int argc, char **argv)
     // ABI 31 adds the producer current-state delta view.
     // ABI 32 adds TSDataOps::sample_has_delta.
     // ABI 35 adds the regrowth policy to IndexedTSDataOps::resize_impl.
-    static_assert(TS_DATA_OPS_ABI_VERSION == 35);
+    // ABI 36 makes the target link own the route that a list cut stopped.
+    static_assert(TS_DATA_OPS_ABI_VERSION == 36);
     // ABI 13 adds MapValueOps::value_view_at_index after ABI 12's value_view_at.
     static_assert(VALUE_OPS_ABI_VERSION == 13);
     static_assert(sizeof(MapValueOps) == 328);

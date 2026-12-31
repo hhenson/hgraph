@@ -1,6 +1,8 @@
 #ifndef HGRAPH_CPP_TS_INPUT_IMPL_TARGET_LINK_FORWARDING_STORAGE_H
 #define HGRAPH_CPP_TS_INPUT_IMPL_TARGET_LINK_FORWARDING_STORAGE_H
 
+#include "held_producer.h"
+
 #include <hgraph/types/time_series/ts_input/target_link.h>
 
 #include <memory>
@@ -16,24 +18,21 @@ namespace hgraph::detail
     struct TSInputTargetLinkForwardingStorage final : TSInputTargetLinkStorage
     {
         /** P4: the producer shown at the start of the cycle and the link's own
-            stamp then, anchored at the first move of a cycle. Subscribes to
-            the recorded producer so its destruction clears the record. */
-        struct MoveRecord final : Notifiable
+            stamp then, anchored at the first move of a cycle. ``time`` is the
+            cycle of the move. */
+        struct MoveRecord final : TSInputTargetHeldProducer
         {
-            ~MoveRecord() override;
-            void notify(DateTime time) override;
-            void source_invalidated(const TSDataTracking *) noexcept override;
-
+            // The held producer is no longer needed for cancellation once a
+            // later cycle ticks it. That tick must not erase the distinction
+            // between a withdrawal stamp and a value tick on the link that
+            // stopped showing it, so only the producer is released.
             void begin(const TSInputTargetLinkStorage &owner, DateTime move_time) noexcept;
-            void release_previous() noexcept;
             void clear() noexcept;
 
-            TSOutputHandle previous_producer{};
-            DateTime       prior_link_time{MIN_DT};
-            DateTime       prior_sample_time{MIN_DT};
-            DateTime       modified_time{MIN_DT};
-            bool           prior_producer_notified{false};
-            bool           sampled_current{false};
+            DateTime prior_link_time{MIN_DT};
+            DateTime prior_sample_time{MIN_DT};
+            bool     prior_producer_notified{false};
+            bool     sampled_current{false};
         };
 
         TSInputTargetLinkForwardingStorage() noexcept;
