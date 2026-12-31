@@ -460,9 +460,11 @@ TSData implementation families
     key wakes only if that key changed then. While the producer's own
     evaluation is still open, those edits wait for its end, like any other
     edit of that evaluation. If the relay was cleared, replaced or moved to a
-    vacant producer, the position wakes its readers with the withdrawal, also
-    when the old producer ends after that. The end of the producer
-    alone wakes nobody, cut or not. The list's own delta reports a relay's
+    vacant producer, or the producer itself was cleared, the position wakes its
+    readers with the withdrawal, also when the producers involved end after
+    that. The end of a producer alone wakes nobody, cut or not. For this the
+    stopped link keeps one subscription on its old producer during the cycle
+    of the cut. The list's own delta reports a relay's
     move to a vacant producer as it does for a position that was never cut:
     the position is in neither ``removed`` nor ``modified``.
     Only positions still missing count as truncated. New positions start

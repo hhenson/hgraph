@@ -284,6 +284,10 @@ namespace hgraph::detail
         // A route change can stamp the link at the producer's edit time.
         // Only a notification on this subscription witnesses the edit.
         bool producer_notified{false};
+        /** Counts the values that a move, a clear or a replacement of this
+            link withdrew. The end of a producer does not count, and does not
+            reset it. A follower that was cut compares it on its return. */
+        std::uint32_t withdrawals{0};
         // A list cut stopped this route without replacing its position.
         // Replacement cancels revival even if the link storage is reused.
         std::unique_ptr<TSInputTargetRetainedRoute, TSInputTargetRetainedRouteDelete> retained_route{};
@@ -365,6 +369,8 @@ namespace hgraph::detail
         /** Whether a list cut stopped this link and its position has not
             been replaced or bound since. */
         [[nodiscard]] bool stopped_route() const noexcept;
+        /** Called before a sampled change at ``time`` drops the producer. */
+        void count_withdrawal(DateTime time);
         /** The position was replaced: forget the route. Followers that were
             kept while this link was stopped move away from it at ``now``. */
         void discard_retained_route(DateTime now);

@@ -1065,7 +1065,9 @@ TEST_CASE("A kept dictionary position waits for its producer's evaluation to end
     // takes it back before it ends.
     const bool edit_before_cut = GENERATE(false, true);
     const bool cancelled = GENERATE(false, true);
-    CAPTURE(edit_before_cut, cancelled);
+    // Another reader can join between the edit and the growth.
+    const bool late_reader = GENERATE(false, true);
+    CAPTURE(edit_before_cut, cancelled, late_reader);
     auto &registry = TypeRegistry::instance();
     const auto *integer = registry.register_scalar<std::int32_t>("int32");
     const auto *dict = registry.tsd(integer, registry.ts(integer));
@@ -1090,7 +1092,7 @@ TEST_CASE("A kept dictionary position waits for its producer's evaluation to end
     first.bind_forwarding_target(source_start);
     auto first_dict = first.as_dict();
     auto first_keys = first_dict.key_set();
-    Watcher position_watcher, set_watcher, held_watcher, added_watcher;
+    Watcher position_watcher, set_watcher, held_watcher, added_watcher, reader;
     first.subscribe(&position_watcher);
     first_keys.subscribe(&set_watcher);
     first_keys.data_view().subscribe_key(held.view(), &held_watcher);
@@ -1105,6 +1107,7 @@ TEST_CASE("A kept dictionary position waits for its producer's evaluation to end
         if (edit_before_cut) { edit(); }
         list.resize(0);
         if (!edit_before_cut) { edit(); }
+        if (late_reader) { source.subscribe(&reader); }
         list.resize(1, TSLRegrowth::Keep);
         CHECK(position_watcher.calls == 0);
         CHECK(set_watcher.calls == 0);
@@ -1125,6 +1128,7 @@ TEST_CASE("A kept dictionary position waits for its producer's evaluation to end
     keys.data_view().unsubscribe_key(held.view(), &held_watcher);
     keys.unsubscribe(&set_watcher);
     child.unsubscribe(&position_watcher);
+    if (late_reader) { node.output(t2).unsubscribe(&reader); }
 }
 
 TEST_CASE("Peered TSD REF proxies read a written sibling inside a deferred key callback", "[proxy][ref]")

@@ -75,10 +75,9 @@ namespace hgraph::detail
 
         /** True when an open scope will still publish the edits of
             ``tracking``, to an observer that joined after them too. A write
-            that nothing observed is not recorded, so ``first_observer``
-            records it here. */
-        [[nodiscard]] static bool will_flush_tracking(TSDataTracking &tracking, DateTime modified_time,
-                                                      bool first_observer);
+            is recorded only if something observed it. */
+        [[nodiscard]] static bool will_flush_tracking(const TSDataTracking &tracking,
+                                                      DateTime modified_time) noexcept;
 
         /** Tombstone any pending deferred entry referencing ``tracking`` or
             ``storage`` before the object is invalidated or destroyed. */

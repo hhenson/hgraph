@@ -550,55 +550,75 @@ namespace
         follower_list.at(0).unsubscribe(&wakes);
     }
 
-    TEST_CASE("A kept position withdraws an ended producer's value only after its relay changed",
+    TEST_CASE("A kept position withdraws an ended producer's value only if it was withdrawn before the end",
               "[non-keyed-forwarding][hgraph#2692]")
     {
         // The position that is never cut is the reference for the kept one.
         const bool cut = GENERATE(false, true);
-        enum class Change { None, Move, Clear };
-        const auto change = GENERATE(Change::None, Change::Move, Change::Clear);
+        // The producer of the position ends in each case. What comes before
+        // that decides whether the readers wake.
+        enum class Change { None, Move, MoveBeforeCut, MoveAndEnd, Clear, ClearValue, ClearValueWithoutRelay };
+        const auto change = GENERATE(Change::None, Change::Move, Change::MoveBeforeCut, Change::MoveAndEnd,
+                                     Change::Clear, Change::ClearValue, Change::ClearValueWithoutRelay);
         CAPTURE(cut, change);
+        const bool relayed = change != Change::ClearValueWithoutRelay;
         const auto peer = TSEndpointSchema::peered(ts_type<N>());
         ForwardingWakeCounter wakes;
-        TSOutput sibling{ts_type<N>()}, second{ts_type<N>()}, relay{peer};
-        std::optional<TSOutput> first{std::in_place, ts_type<N>()};
+        TSOutput sibling{ts_type<N>()}, relay{peer};
+        std::optional<TSOutput> first{std::in_place, ts_type<N>()}, second{std::in_place, ts_type<N>()};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
         apply_delta(sibling.view(MIN_ST), Value{Int{4}}.view());
         apply_delta(first->view(MIN_ST), Value{Int{11}}.view());
+        if (change == Change::MoveBeforeCut) { apply_delta(second->view(MIN_ST), Value{Int{22}}.view()); }
         relay.view(MIN_ST).bind_forwarding_target(first->view(MIN_ST));
         auto start = list.view(MIN_ST);
         auto initial = start.as_list();
         initial.resize(2);
         initial.at(0).bind_forwarding_target(sibling.view(MIN_ST));
-        initial.at(1).bind_forwarding_target(relay.view(MIN_ST));
+        initial.at(1).bind_forwarding_target(relayed ? relay.view(MIN_ST) : first->view(MIN_ST));
         initial.at(1).subscribe(&wakes);
 
         const auto now = MIN_ST + MIN_TD;
         auto current = list.view(now);
         auto positions = current.as_list();
+        if (change == Change::MoveBeforeCut)
+        {
+            relay.view(now).bind_forwarding_target_sampled(second->view(now));
+            REQUIRE(wakes.calls == 1);
+        }
         if (cut) { positions.resize(1); }
-        if (change == Change::Move) { relay.view(now).bind_forwarding_target_sampled(second.view(now)); }
+        if (change == Change::Move || change == Change::MoveAndEnd)
+        {
+            relay.view(now).bind_forwarding_target_sampled(second->view(now));
+        }
         if (change == Change::Clear) { relay.view(now).clear_forwarding_target_sampled(); }
+        if (change == Change::ClearValue || change == Change::ClearValueWithoutRelay)
+        {
+            REQUIRE(first->view(now).begin_mutation(now).invalidate());
+        }
         first.reset();
+        if (change == Change::MoveBeforeCut || change == Change::MoveAndEnd) { second.reset(); }
         if (cut) { positions.resize(2, TSLRegrowth::Keep); }
 
         CHECK_FALSE(positions.at(1).valid());
+        // The end of a producer alone is quiet, also after an earlier move.
+        CHECK(wakes.calls == (change == Change::None ? 0 : 1));
         if (change == Change::None)
         {
-            // The end of a producer alone is quiet.
-            CHECK(wakes.calls == 0);
             CHECK(positions.at(1).data_view().tracking().last_modified_time == MIN_ST);
         }
-        else
+        if (change == Change::Move || change == Change::Clear)
         {
-            CHECK(wakes.calls == 1);
             CHECK(current.modified());
             // A relay's move to a vacant producer is no edit in the list's delta.
             CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
         }
-        const auto later = now + MIN_TD;
-        relay.view(later).bind_forwarding_target_sampled(sibling.view(later));
-        CHECK(list.view(later).indexed_child_at(1).value().checked_as<Int>() == 4);
+        if (relayed)
+        {
+            const auto later = now + MIN_TD;
+            relay.view(later).bind_forwarding_target_sampled(sibling.view(later));
+            CHECK(list.view(later).indexed_child_at(1).value().checked_as<Int>() == 4);
+        }
         positions.at(1).unsubscribe(&wakes);
     }
 

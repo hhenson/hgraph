@@ -3618,12 +3618,8 @@ TEST_CASE("keeping a forwarding dictionary publishes key edits made during the c
   const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
   const auto *dict = schema_descriptor<CopyInner>::ts_meta();
   const auto *schema = TypeRegistry::instance().tsl(dict);
-  const bool before = GENERATE(false, true);
-  const bool during = GENERATE(false, true);
-  CAPTURE(before, during);
-  const bool edited = before || during;
-  const Value unchanged{Int{7}}, early{Int{8}}, late{Int{9}};
-  Watcher set_watcher, unchanged_watcher, early_watcher, late_watcher;
+  const Value seven{Int{7}}, eight{Int{8}}, nine{Int{9}};
+  Watcher set_watcher, seven_watcher, eight_watcher, nine_watcher;
   TSOutput producer{dict};
   copy_put(producer.data_view(), 7, 11, t1);
   TSOutput output{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
@@ -3634,92 +3630,78 @@ TEST_CASE("keeping a forwarding dictionary publishes key edits made during the c
   auto first_dict = first.as_dict();
   auto first_keys = first_dict.key_set();
   REQUIRE(first_keys.last_modified_time() == t1);
-  first_keys.subscribe(&set_watcher);
-  first_keys.data_view().subscribe_key(unchanged.view(), &unchanged_watcher);
-  first_keys.data_view().subscribe_key(early.view(), &early_watcher);
-  first_keys.data_view().subscribe_key(late.view(), &late_watcher);
-
-  auto current = output.view(t2);
-  auto list = current.as_list();
-  if (before) { copy_put(producer.data_view(), 8, 22, t2); }
-  CHECK(early_watcher.calls == (before ? 1 : 0));
-  list.resize(0);
-  if (during) { copy_put(producer.data_view(), 9, 33, t2); }
-  CHECK(late_watcher.calls == 0);
-  list.resize(1, TSLRegrowth::Keep);
-
-  auto child = list.at(0);
-  auto child_dict = child.as_dict();
-  auto keys = child_dict.key_set();
-  CHECK(child_dict.contains(early.view()) == before);
-  CHECK(child_dict.contains(late.view()) == during);
-  CHECK(keys.modified() == edited);
-  CHECK(keys.last_modified_time() == (edited ? t2 : t1));
-  CHECK(keys.delta_value().has_value() == edited);
-  // Each edit wakes its own key once, and the set wakes once in a cycle.
-  CHECK(set_watcher.calls == (edited ? 1 : 0));
-  CHECK(unchanged_watcher.calls == 0);
-  CHECK(early_watcher.calls == (before ? 1 : 0));
-  CHECK(late_watcher.calls == (during ? 1 : 0));
-  if (edited) {
-    auto set = keys.as_set();
-    CHECK(set.was_added(early.view()) == before);
-    CHECK(set.was_added(late.view()) == during);
-    CHECK_FALSE(set.was_added(unchanged.view()));
-  }
-  keys.data_view().unsubscribe_key(late.view(), &late_watcher);
-  keys.data_view().unsubscribe_key(early.view(), &early_watcher);
-  keys.data_view().unsubscribe_key(unchanged.view(), &unchanged_watcher);
-  keys.unsubscribe(&set_watcher);
-}
-
-TEST_CASE("keeping a forwarding dictionary wakes a key restored after a clear (hgraph#2692)") {
-  struct Watcher final : Notifiable {
-    void notify(DateTime) override { ++calls; }
-    int calls{0};
+  const auto watch = [&](const Value &key, Watcher &watcher) {
+    first_keys.data_view().subscribe_key(key.view(), &watcher);
   };
-  // The position that is never cut is the reference for the kept one.
-  const bool cut = GENERATE(false, true);
-  const bool restored = GENERATE(false, true);
-  CAPTURE(cut, restored);
-  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
-  const auto *dict = schema_descriptor<CopyInner>::ts_meta();
-  const auto *schema = TypeRegistry::instance().tsl(dict);
-  const Value returning{Int{7}}, absent{Int{8}};
-  Watcher returning_watcher, absent_watcher;
-  TSOutput producer{dict};
-  copy_put(producer.data_view(), 7, 11, t1);
-  copy_put(producer.data_view(), 8, 22, t1);
-  TSOutput output{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
-  auto start = output.view(t1);
-  start.as_list().resize(1);
-  auto first = start.indexed_child_at(0);
-  first.bind_forwarding_target(producer.view(t1));
-  auto first_dict = first.as_dict();
-  auto first_keys = first_dict.key_set();
-  first_keys.data_view().subscribe_key(returning.view(), &returning_watcher);
-  first_keys.data_view().subscribe_key(absent.view(), &absent_watcher);
-
   auto current = output.view(t2);
   auto list = current.as_list();
-  REQUIRE(producer.view(t2).begin_mutation(t2).invalidate());
-  REQUIRE(returning_watcher.calls > 0);
-  REQUIRE(absent_watcher.calls > 0);
-  // Only what follows the clear is of interest.
-  returning_watcher.calls = absent_watcher.calls = 0;
-  if (cut) { list.resize(0); }
-  if (restored) { copy_put(producer.data_view(), 7, 33, t2); }
-  if (cut) { list.resize(1, TSLRegrowth::Keep); }
 
-  auto child = list.at(0);
-  auto child_dict = child.as_dict();
-  auto keys = child_dict.key_set();
-  CHECK(child_dict.contains(returning.view()) == restored);
-  CHECK_FALSE(child_dict.contains(absent.view()));
-  CHECK(returning_watcher.calls == (restored ? 1 : 0));
-  CHECK(absent_watcher.calls == 0);
-  keys.data_view().unsubscribe_key(absent.view(), &absent_watcher);
-  keys.data_view().unsubscribe_key(returning.view(), &returning_watcher);
+  SECTION("each edit wakes its own key") {
+    const bool before = GENERATE(false, true);
+    const bool during = GENERATE(false, true);
+    CAPTURE(before, during);
+    const bool edited = before || during;
+    first_keys.subscribe(&set_watcher);
+    watch(seven, seven_watcher);
+    watch(eight, eight_watcher);
+    watch(nine, nine_watcher);
+    if (before) { copy_put(producer.data_view(), 8, 22, t2); }
+    CHECK(eight_watcher.calls == (before ? 1 : 0));
+    list.resize(0);
+    if (during) { copy_put(producer.data_view(), 9, 33, t2); }
+    CHECK(nine_watcher.calls == 0);
+    list.resize(1, TSLRegrowth::Keep);
+
+    auto child = list.at(0);
+    auto child_dict = child.as_dict();
+    auto keys = child_dict.key_set();
+    CHECK(child_dict.contains(eight.view()) == before);
+    CHECK(child_dict.contains(nine.view()) == during);
+    CHECK(keys.modified() == edited);
+    CHECK(keys.last_modified_time() == (edited ? t2 : t1));
+    CHECK(keys.delta_value().has_value() == edited);
+    // The set wakes once in a cycle.
+    CHECK(set_watcher.calls == (edited ? 1 : 0));
+    CHECK(seven_watcher.calls == 0);
+    CHECK(eight_watcher.calls == (before ? 1 : 0));
+    CHECK(nine_watcher.calls == (during ? 1 : 0));
+    if (edited) {
+      auto set = keys.as_set();
+      CHECK(set.was_added(eight.view()) == before);
+      CHECK(set.was_added(nine.view()) == during);
+      CHECK_FALSE(set.was_added(seven.view()));
+    }
+    keys.data_view().unsubscribe_key(nine.view(), &nine_watcher);
+    keys.data_view().unsubscribe_key(eight.view(), &eight_watcher);
+    keys.data_view().unsubscribe_key(seven.view(), &seven_watcher);
+    keys.unsubscribe(&set_watcher);
+  }
+
+  SECTION("a key restored after a clear") {
+    // The position that is never cut is the reference for the kept one.
+    const bool cut = GENERATE(false, true);
+    const bool restored = GENERATE(false, true);
+    CAPTURE(cut, restored);
+    copy_put(producer.data_view(), 8, 22, t1);
+    REQUIRE(producer.view(t2).begin_mutation(t2).invalidate());
+    // A watched key wakes once in a cycle, and the clear wakes them all.
+    // Only a watcher that joins after the clear can hear of the return.
+    watch(seven, seven_watcher);
+    watch(eight, eight_watcher);
+    if (cut) { list.resize(0); }
+    if (restored) { copy_put(producer.data_view(), 7, 33, t2); }
+    if (cut) { list.resize(1, TSLRegrowth::Keep); }
+
+    auto child = list.at(0);
+    auto child_dict = child.as_dict();
+    auto keys = child_dict.key_set();
+    CHECK(child_dict.contains(seven.view()) == restored);
+    CHECK_FALSE(child_dict.contains(eight.view()));
+    CHECK(seven_watcher.calls == (restored ? 1 : 0));
+    CHECK(eight_watcher.calls == 0);
+    keys.data_view().unsubscribe_key(eight.view(), &eight_watcher);
+    keys.data_view().unsubscribe_key(seven.view(), &seven_watcher);
+  }
 }
 
 TEST_CASE("keeping a forwarding dictionary restores its producer only while it is alive") {

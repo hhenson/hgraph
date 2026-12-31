@@ -148,6 +148,8 @@ namespace hgraph
                 const auto producer = link.producer_view();
                 TimeSeriesReference shown;
                 if (link.producer_output().bound()) { shown = TimeSeriesReference{link.producer_output()}; }
+                const auto *relay = target_link_storage(link.target_view());
+                if (relay && !relay->tracks_producer()) { relay = nullptr; }
                 link.state_.retained_route.reset(new TSInputTargetRetainedRoute{
                     .target = TimeSeriesReference{link.target_output()},
                     .producer = std::move(shown),
@@ -157,8 +159,11 @@ namespace hgraph
                     .sampled = link.state_.sampled_binding,
                     .writes_parent = link.state_.writes_parent_output,
                     .producer_notified = link.state_.producer_notified,
-                    .had_value = producer.valid() && producer.has_current_value()});
-                link.retain_seen_keys(*link.state_.retained_route, now);
+                    .had_value = producer.valid() && producer.has_current_value(),
+                    .relay_withdrawals = relay ? relay->state_.withdrawals : 0});
+                auto &route = *link.state_.retained_route;
+                if (link.producer_output().bound()) { route.witness.watch(link.producer_output(), now); }
+                link.retain_seen_keys(route, now);
             });
         }
 
@@ -169,28 +174,62 @@ namespace hgraph
             });
         }
 
-        bool relay_moved(const TSInputTargetLinkStorage *relay, DateTime now)
+        void TSInputTargetRetainedWitness::watch(const TSOutputHandle &source, DateTime now)
         {
-            const auto stopped_target = [](const TSInputTargetLinkStorage &link) -> const TSInputTargetLinkStorage * {
-                const auto &target = link.state_.retained_route->target;
-                return target.has_output() ? target_link_storage(target.target_output().data_view()) : nullptr;
-            };
+            source.data_view().subscribe(this);
+            producer = source;
+            cut_time = now;
+        }
+
+        void TSInputTargetRetainedWitness::release() noexcept
+        {
+            if (producer.bound())
+            {
+                const auto source = producer.data_view();
+                if (source.valid() && source.tracking().observers.contains(this)) { source.unsubscribe(this); }
+            }
+            producer.reset();
+        }
+
+        void TSInputTargetRetainedWitness::notify(DateTime time)
+        {
+            // The route is of no use after its cycle, but a cut position can
+            // keep it until the list is written again.
+            if (time > cut_time) { release(); }
+            else if (producer.bound() && producer.data_view().tracking().cleared_at(time)) { cleared = true; }
+        }
+
+        namespace
+        {
+            [[nodiscard]] const TSInputTargetLinkStorage *followed_relay(const TimeSeriesReference &target)
+            {
+                if (!target.has_output()) { return nullptr; }
+                const auto *relay = target_link_storage(target.target_output().data_view());
+                return relay && relay->tracks_producer() ? relay : nullptr;
+            }
+        }
+
+        bool withdrawn_since_cut(const TSInputTargetRetainedRoute &route)
+        {
             // A saved view can close a cycle of stopped links. The trailing
             // cursor ends the walk there; growth of the cycle itself throws.
-            const auto *trailing = relay;
-            for (bool advance = false; relay && relay->tracks_producer(); advance = !advance)
+            const auto *current = &route;
+            const auto *trailing = current;
+            for (bool advance = false;; advance = !advance)
             {
-                if (!relay->stopped_route())
+                if (current->witness.cleared) { return true; }
+                const auto *relay = followed_relay(current->target);
+                if (!relay) { return false; }
+                if (relay->state_.withdrawals != current->relay_withdrawals) { return true; }
+                if (!relay->stopped_route()) { return false; }
+                current = relay->state_.retained_route.get();
+                if (advance)
                 {
-                    const auto &route = relay->state_.retained_route;
-                    return (route && route->replaced && route->time == now) ||
-                           relay->structural_transition_time() == now;
+                    const auto *behind = followed_relay(trailing->target);
+                    trailing = behind ? behind->state_.retained_route.get() : nullptr;
                 }
-                relay = stopped_target(*relay);
-                if (advance) { trailing = stopped_target(*trailing); }
-                if (relay == trailing) { return false; }
+                if (current == trailing) { return false; }
             }
-            return false;
         }
 
         namespace
@@ -200,7 +239,11 @@ namespace hgraph
                 if (!link.stopped_route()) { return; }
                 if (link.state_.retained_route->time != now || !link.state_.retained_route->target.has_output())
                 {
+                    // Without a relay, the end of the producer ends the target.
+                    const auto &stale = *link.state_.retained_route;
+                    const bool cleared = stale.time == now && stale.had_value && stale.witness.cleared;
                     link.discard_retained_route(now);
+                    if (cleared) { link.record_target_modified(now); }
                     return;
                 }
                 const auto kept = std::move(link.state_.retained_route);
@@ -231,13 +274,12 @@ namespace hgraph
                 }
                 else if (relay) { shown = keyed_link_producer(target.data_view()); }
 
-                // The old producer can end while the position is absent. After
-                // a sampled move or clear it can no longer witness the
-                // withdrawal, so the route does. Its end alone is quiet, as for
-                // a link that was never cut, and drops the link's own record.
+                // The old producer can end while the position is absent. It
+                // can then no longer show that its value was withdrawn before,
+                // so the route does. Its end alone is quiet, as for a link that
+                // was never cut, and drops the link's own record.
                 const bool ended = route.had_value && !prior.bound();
-                const bool lost_value = ended && relay &&
-                    (stopped && shown.bound() ? relay->structural_transition_time() == now : relay_moved(relay, now));
+                const bool lost_value = ended && relay && withdrawn_since_cut(route);
                 if (ended && !lost_value) { link.structural_ops().clear_transition(link); }
                 if (relay && (lost_value || !prior.same_as(shown)))
                 {
@@ -255,10 +297,6 @@ namespace hgraph
                     tell_followers();
                     return;
                 }
-                const auto unobserved = [](const TSDataView &source) {
-                    return source.valid() && source.tracking().observers.empty();
-                };
-                const bool first_observer = relay ? unobserved(shown.data_view()) : unobserved(target.data_view());
                 link.resume_retained_route(schema, target, stopped ? &shown : nullptr);
                 link.last_sample_time = route.sample_time;
                 link.state_.sampled_binding = route.sampled;
@@ -281,9 +319,7 @@ namespace hgraph
                 {
                     // An open evaluation of the producer publishes its edit
                     // when it ends, unless the edit cancels out by then.
-                    const auto &ops = producer.ops();
-                    auto *source = ops.mutable_tracking_impl(ops.context, const_cast<void *>(producer.data()));
-                    if (DeferredTSDNotificationScope::will_flush_tracking(*source, now, first_observer)) { return; }
+                    if (DeferredTSDNotificationScope::will_flush_tracking(producer.tracking(), now)) { return; }
                     link.state_.notify(now);
                 }
             }

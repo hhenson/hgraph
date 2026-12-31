@@ -696,18 +696,11 @@ namespace hgraph
                 overflow_trackings_.push_back(tracking);
                 return;
             }
-            for (std::size_t i = 0; i < inline_tracking_count_; ++i)
-            {
-                if (inline_trackings_[i] == tracking) { return; }
-            }
+            if (records_tracking(tracking)) { return; }
             if (inline_tracking_count_ < inline_capacity)
             {
                 inline_trackings_[inline_tracking_count_++] = tracking;
                 return;
-            }
-            for (const auto *existing : overflow_trackings_)
-            {
-                if (existing == tracking) { return; }
             }
             overflow_trackings_.push_back(tracking);
             if (overflow_trackings_.size() >= deferred_set_threshold)
@@ -733,18 +726,11 @@ namespace hgraph
                 overflow_key_sets_.push_back({storage, flush_fn});
                 return;
             }
-            for (std::size_t i = 0; i < inline_key_set_count_; ++i)
-            {
-                if (inline_key_sets_[i].storage == storage) { return; }
-            }
+            if (records_key_set(storage)) { return; }
             if (inline_key_set_count_ < inline_capacity)
             {
                 inline_key_sets_[inline_key_set_count_++] = {storage, flush_fn};
                 return;
-            }
-            for (const auto &existing : overflow_key_sets_)
-            {
-                if (existing.storage == storage) { return; }
             }
             overflow_key_sets_.push_back({storage, flush_fn});
             if (overflow_key_sets_.size() >= deferred_set_threshold)
@@ -852,32 +838,32 @@ namespace hgraph
             return true;
         }
 
+        namespace
+        {
+            /** Whether a queue holds the object that ``address`` reads from an
+                entry: by the index once there is one, else in both lists. */
+            template <typename Entry, std::size_t Capacity, typename Index, typename Address>
+            [[nodiscard]] bool queue_records(const Entry (&inline_entries)[Capacity], std::size_t inline_count,
+                                             const std::vector<Entry> &overflow, const Index &seen,
+                                             const void *object, const Address &address) noexcept
+            {
+                if (seen) { return seen->contains(object); }
+                const auto matches = [&](const Entry &entry) { return address(entry) == object; };
+                return std::any_of(inline_entries, inline_entries + inline_count, matches) ||
+                       std::any_of(overflow.begin(), overflow.end(), matches);
+            }
+        }  // namespace
+
         bool DeferredTSDNotificationScope::records_tracking(const TSDataTracking *tracking) const noexcept
         {
-            if (seen_trackings_) { return seen_trackings_->contains(tracking); }
-            for (std::size_t i = 0; i < inline_tracking_count_; ++i)
-            {
-                if (inline_trackings_[i] == tracking) { return true; }
-            }
-            for (const auto *existing : overflow_trackings_)
-            {
-                if (existing == tracking) { return true; }
-            }
-            return false;
+            return queue_records(inline_trackings_, inline_tracking_count_, overflow_trackings_, seen_trackings_, tracking,
+                                 [](const TSDataTracking *entry) -> const void * { return entry; });
         }
 
         bool DeferredTSDNotificationScope::records_key_set(const void *storage) const noexcept
         {
-            if (seen_key_sets_) { return seen_key_sets_->contains(storage); }
-            for (std::size_t i = 0; i < inline_key_set_count_; ++i)
-            {
-                if (inline_key_sets_[i].storage == storage) { return true; }
-            }
-            for (const auto &existing : overflow_key_sets_)
-            {
-                if (existing.storage == storage) { return true; }
-            }
-            return false;
+            return queue_records(inline_key_sets_, inline_key_set_count_, overflow_key_sets_, seen_key_sets_, storage,
+                                 [](const KeySetEntry &entry) -> const void * { return entry.storage; });
         }
 
         bool DeferredTSDNotificationScope::will_flush_key_set(const void *storage, DateTime modified_time) noexcept
@@ -889,14 +875,14 @@ namespace hgraph
             return false;
         }
 
-        bool DeferredTSDNotificationScope::will_flush_tracking(TSDataTracking &tracking, DateTime modified_time,
-                                                               bool first_observer)
+        bool DeferredTSDNotificationScope::will_flush_tracking(const TSDataTracking &tracking,
+                                                               DateTime modified_time) noexcept
         {
             for (const auto *scope = active_deferred_tsd_scope; scope != nullptr; scope = scope->previous_)
             {
                 if (scope->evaluation_time_ == modified_time && scope->records_tracking(&tracking)) { return true; }
             }
-            return first_observer && try_defer_tracking(tracking, modified_time);
+            return false;
         }
 
         void DeferredTSDNotificationScope::cancel_tracking(const TSDataTracking *tracking) noexcept

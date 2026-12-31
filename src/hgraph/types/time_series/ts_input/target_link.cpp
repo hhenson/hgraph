@@ -571,6 +571,7 @@ namespace hgraph::detail
             auto &storage = structural_storage(owner);
             if (retain_structural_target)
             {
+                owner.count_withdrawal(modified_time);
                 auto &transition = ensure_structural_transition(owner);
                 if (transition.modified_time != modified_time &&
                     transition.modified_time != MIN_DT && !transition.sampled_current &&
@@ -1557,6 +1558,7 @@ namespace hgraph::detail
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
         producer_notified = std::exchange(other.producer_notified, false);
+        withdrawals = other.withdrawals;
         retained_route = std::move(other.retained_route);
         observed_index = std::move(other.observed_index);
         if (producer().bound())
@@ -2413,21 +2415,34 @@ namespace hgraph::detail
 
     bool TSInputTargetLinkStorage::stopped_route() const noexcept
     {
-        return state_.retained_route != nullptr && !state_.retained_route->replaced && !bound();
+        return state_.retained_route != nullptr && !bound();
+    }
+
+    void TSInputTargetLinkStorage::count_withdrawal(DateTime time)
+    {
+        // Followers of a vacant producer heard nothing of the change. If it
+        // was cleared in this cycle, they heard of that.
+        const auto producer = producer_view();
+        if (producer.valid() && (producer.has_current_value() || producer.tracking().cleared_at(time)))
+        {
+            ++state_.withdrawals;
+        }
     }
 
     void TSInputTargetLinkStorage::discard_retained_route(DateTime now)
     {
         if (!state_.retained_route) { return; }
         const auto &route = *state_.retained_route;
-        const bool current = now != MIN_DT && route.time == now && !bound();
-        if (current && route.replaced) { return; }
         const bool followed = route.followed && now != MIN_DT && !bound();
-        // An old producer that has already ended withdrew nothing here,
-        // unless the relay had changed before that.
-        const bool replaced = current && (route.producer.has_output() || relay_moved(this, now));
+        // An old producer that has already ended withdraws nothing here,
+        // unless its value was withdrawn before that.
+        if (now != MIN_DT && route.time == now && route.had_value &&
+            (route.producer.has_output() || withdrawn_since_cut(route)))
+        {
+            ++state_.withdrawals;
+        }
         structural_ops_->clear_transition(*this);
-        state_.retained_route.reset(replaced ? new TSInputTargetRetainedRoute{.time = now, .replaced = true} : nullptr);
+        state_.retained_route.reset();
         if (followed) { structural_ops_->producer_changed(*this, now); }
     }
 
@@ -2552,6 +2567,8 @@ namespace hgraph::detail
         if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         invalidate_sampled_delta();
         const auto previous_producer = producer_output();
+        // No producer is left to count this from, but a follower may still be cut.
+        if (lost_value) { ++state_.withdrawals; }
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
         // move the follower registration, leaving the active paths intact.

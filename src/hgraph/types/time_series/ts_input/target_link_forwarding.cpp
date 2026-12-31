@@ -32,6 +32,7 @@ namespace hgraph::detail
             auto &storage = forwarding_storage(owner);
             if (retain_structural_target)
             {
+                owner.count_withdrawal(modified_time);
                 // P4: anchor the record at the first move of the cycle; later
                 // moves only change the current producer.
                 auto &record = storage.move_record;
