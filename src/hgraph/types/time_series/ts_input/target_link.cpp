@@ -7,6 +7,7 @@
 #include "../detail/ts_input_seams.h"
 #include "../ts_data/deferred_publish.h"
 #include "../ts_data/ownership.h"
+#include "../ts_data/retained_bindings.h"
 
 #include <hgraph/runtime/node.h>
 #include <hgraph/types/metadata/type_registry.h>
@@ -570,6 +571,7 @@ namespace hgraph::detail
             auto &storage = structural_storage(owner);
             if (retain_structural_target)
             {
+                owner.tell_withdrawal(modified_time);
                 auto &transition = ensure_structural_transition(owner);
                 if (transition.modified_time != modified_time &&
                     transition.modified_time != MIN_DT && !transition.sampled_current &&
@@ -1256,6 +1258,11 @@ namespace hgraph::detail
         delete index;
     }
 
+    void TSInputTargetRetainedRouteDelete::operator()(TSInputTargetRetainedRoute *route) const noexcept
+    {
+        delete route;
+    }
+
     void TSInputTargetLinkState::note_observed(TSInputTargetActiveNode &node) noexcept
     {
         if (observed_index == nullptr || node.resolved.tracking == nullptr) { return; }
@@ -1551,7 +1558,7 @@ namespace hgraph::detail
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
         producer_notified = std::exchange(other.producer_notified, false);
-        retained_route = std::exchange(other.retained_route, false);
+        retained_route = std::move(other.retained_route);
         observed_index = std::move(other.observed_index);
         if (producer().bound())
         {
@@ -2405,29 +2412,166 @@ namespace hgraph::detail
         if (adopts_declared_view) { declared_view_bound_ = true; }
     }
 
-    void TSInputTargetLinkStorage::discard_retained_route() noexcept
+    bool TSInputTargetLinkStorage::stopped_route() const noexcept
     {
-        if (std::exchange(state_.retained_route, false)) { structural_ops_->clear_transition(*this); }
+        return state_.retained_route != nullptr && !bound();
+    }
+
+    void TSInputTargetLinkStorage::tell_producer_left(bool withdrawn)
+    {
+        structural_ops_->followers_list(*this).for_each([&](SlotObserver *observer) {
+            static_cast<TSInputTargetEndpointFollower *>(observer)->producer_left(withdrawn);
+        });
+    }
+
+    void TSInputTargetLinkStorage::tell_detached(bool followed)
+    {
+        tell_producer_left(false);
+        // The end of an endpoint is quiet for the links behind it.
+        if (followed) { structural_ops_->producer_changed(*this, MIN_DT); }
+    }
+
+    void TSInputTargetLinkStorage::tell_withdrawal(DateTime time)
+    {
+        // Followers of a vacant producer heard nothing of the change. If it
+        // was cleared in this cycle, they heard of that.
+        const auto producer = producer_view();
+        if (producer.valid() && (producer.has_current_value() || producer.tracking().cleared_at(time)))
+        {
+            tell_producer_left(true);
+        }
+    }
+
+    namespace
+    {
+        /** Whether dropping ``route`` at ``now`` withdraws the value it showed.
+            An old producer that has already ended, or that the route no longer
+            reached, withdraws nothing here, unless its value was withdrawn
+            before that. */
+        [[nodiscard]] bool route_withdraws(const TSInputTargetRetainedRoute &route, bool leaves_producer)
+        {
+            return route.had_value && ((leaves_producer && route.producer.has_output() &&
+                                        !route.witness.detached_since_cut()) ||
+                                       route.witness.withdrawn_since_cut());
+        }
+    }  // namespace
+
+    bool TSInputTargetLinkStorage::discard_retained_route(DateTime now, bool source_ended)
+    {
+        if (!state_.retained_route) { return false; }
+        const auto &route = *state_.retained_route;
+        const bool followed = route.followed && now != MIN_DT && !bound();
+        const bool current = now != MIN_DT && route.time == now;
+        const bool withdrawn = current && route_withdraws(route, !source_ended);
+        const bool quiet = current && !withdrawn && (source_ended || route.witness.detached_since_cut());
+        if (current && route.had_value) { tell_producer_left(withdrawn); }
+        structural_ops_->clear_transition(*this);
+        state_.retained_route.reset();
+        // The end of an endpoint is quiet for the links behind it.
+        if (followed) { structural_ops_->producer_changed(*this, quiet ? MIN_DT : now); }
+        return withdrawn;
+    }
+
+    void TSInputTargetLinkStorage::record_lost_value(DateTime now)
+    {
+        record_target_modified(now);
+        if (!tracks_keyed_producer()) { return; }
+        // The key set has a clock and observers of its own.
+        const auto &transition = structural_storage(*this).structural_transition;
+        if (!transition || !transition->key_set_requested) { return; }
+        structural_record_key_set_modified(*this, now);
+        transition->key_set_tracking.observers.notify_keys(now);
+    }
+
+    namespace
+    {
+        /** Whether an open evaluation has still to publish key-set edits of
+            ``source``, or of the dictionary that a proxy projects. */
+        [[nodiscard]] bool key_set_flush_pending(TSDataView source, DateTime now)
+        {
+            while (source.valid())
+            {
+                if (const auto *link = target_link_storage(source)) { source = link->producer_view(); }
+                else if (source.storage_type().plan() == &MemoryUtils::plan_for<TSDProxy>())
+                {
+                    source = static_cast<const TSDProxy *>(source.data())->source_view();
+                }
+                else { return DeferredTSDNotificationScope::will_flush_key_set(source.data(), now); }
+            }
+            return false;
+        }
+    }  // namespace
+
+    void TSInputTargetLinkStorage::retain_seen_keys(TSInputTargetRetainedRoute &route, DateTime now) const
+    {
+        if (!tracks_keyed_producer() || !producer_output().bound() ||
+            producer_view().schema()->kind != TSTypeKind::TSD) { return; }
+        // The watchers have not seen edits that an open evaluation still holds back.
+        if (key_set_flush_pending(producer_view(), now)) { return; }
+        // A watcher can still join before growth, so the key set need not be in use yet.
+        const auto keys = target_slot_set(*this);
+        route.seen_keys_clear = keys.base().tracking().cleared_at(now);
+        // A clear resets the clock but leaves the keys that it removed in the delta.
+        if (!route.seen_keys_clear && !keys.modified(now)) { return; }
+        for (const auto &key : keys.added()) { route.seen_keys.emplace(key); }
+        for (const auto &key : keys.removed()) { route.seen_keys.emplace(key); }
+    }
+
+    void TSInputTargetLinkStorage::replay_key_set_edit(TSInputTargetRetainedRoute &route, DateTime now)
+    {
+        if (!tracks_keyed_producer() || !producer_output().bound()) { return; }
+        auto &transition = structural_storage(*this).structural_transition;
+        if (!transition || !transition->key_set_requested) { return; }
+        // The link is subscribed again and hears the net edits at the flush.
+        if (key_set_flush_pending(producer_view(), now)) { return; }
+        const auto keys = target_slot_set(*this);
+        const auto &observers = transition->key_set_tracking.observers;
+        const bool cleared = keys.base().tracking().cleared_at(now);
+        if (cleared)
+        {
+            if (!route.seen_keys_clear) { observers.notify_keys(now); }
+        }
+        else
+        {
+            // A key changed during the cut when it is in one of the two net
+            // edits only: the one at the cut, or the one now.
+            const auto replay = [&](const ValueView &key) {
+                const auto seen = route.seen_keys.find(key);
+                if (seen == route.seen_keys.end()) { observers.notify_key(key, now); }
+                else { route.seen_keys.erase(seen); }
+            };
+            if (keys.modified(now))
+            {
+                for (const auto &key : keys.added()) { replay(key); }
+                for (const auto &key : keys.removed()) { replay(key); }
+            }
+            for (const auto &key : route.seen_keys) { observers.notify_key(key.view(), now); }
+        }
+        // Relayed already when the first edit of the cycle came before the cut.
+        if (cleared || keys.modified(now)) { structural_record_key_set_modified(*this, now); }
     }
 
     void TSInputTargetLinkStorage::resume_retained_route(const TSValueTypeMetaData &schema,
-                                                        const TSOutputView &output)
+                                                        const TSOutputView &output,
+                                                        const TSOutputHandle *shown)
     {
         // Reattach without replaying history or replacing the original
         // producer against which a sampled move is still being measured.
-        bind_impl(schema, output, MIN_DT, BindMode::Resume);
+        bind_impl(schema, output, MIN_DT, BindMode::Resume, shown);
     }
 
     void TSInputTargetLinkStorage::resume_moved_route(const TSValueTypeMetaData &schema,
-                                                     const TSOutputView &relay, DateTime now)
+                                                     const TSOutputView &relay, DateTime now,
+                                                     const TSOutputHandle *shown, bool lost_value)
     {
-        bind_impl(schema, relay, now, BindMode::ResumeSample);
+        bind_impl(schema, relay, now, BindMode::ResumeSample, shown, lost_value);
     }
 
     bool TSInputTargetLinkStorage::bind_impl(const TSValueTypeMetaData &schema,
                                             const TSOutputView &output,
                                             DateTime modified_time,
-                                            BindMode mode)
+                                            BindMode mode, const TSOutputHandle *shown,
+                                            bool lost_value)
     {
         const bool sampled = mode == BindMode::Sample || mode == BindMode::ResumeSample;
         const bool replay_source_time = mode == BindMode::Replay || mode == BindMode::QuietReplay;
@@ -2460,6 +2604,18 @@ namespace hgraph::detail
         if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         invalidate_sampled_delta();
         const auto previous_producer = producer_output();
+        // Detaching reports nothing without a producer, but a follower may
+        // still be cut and must learn of the withdrawal.
+        if (lost_value) { tell_producer_left(true); }
+        // A saved view can rebind a stopped link, which has no producer either.
+        if (const auto *route = state_.retained_route.get();
+            route != nullptr && sampled && route->time == modified_time)
+        {
+            const bool leaves = route->producer.has_output() &&
+                                !route->producer.target_output().same_as(forwarding_producer_for(target));
+            if (route_withdraws(*route, leaves)) { tell_producer_left(true); }
+            else if (route->witness.detached_since_cut()) { tell_detached(route->followed); }
+        }
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
         // move the follower registration, leaving the active paths intact.
@@ -2485,11 +2641,20 @@ namespace hgraph::detail
         }
 
         auto &state = state_;
-        state.retained_route = false;
+        // Followers kept on the stopped route show its producer, not the
+        // empty one recorded here, so an empty new producer still moves them.
+        const bool followed_while_stopped = state.retained_route && state.retained_route->followed;
+        state.retained_route.reset();
         state.target = target;
         state.sampled_binding = sampled || (same_producer && state.sampled_binding);
         auto rollback = make_scope_exit<true>([this] { unbind_noexcept(); expire_followers(); });
         structural_ops_->attach_endpoint(*this);
+        if (shown != nullptr && tracked)
+        {
+            // The followed relay is stopped and records no producer itself.
+            if (tracks_keyed_producer()) { structural_storage(*this).producer = *shown; }
+            else { static_cast<TSInputTargetLinkForwardingStorage &>(*this).producer = *shown; }
+        }
         // RFC 0036: whether the bound endpoint can move is a property of the
         // handle chosen here, so it is recorded once per bind / rebind and
         // never probed on the tick path. A REF output retargets as its
@@ -2526,8 +2691,9 @@ namespace hgraph::detail
         // producer is the cycle anchor); a non-keyed link cancels only when
         // the cycle record pre-dated this bind, so a wiring-time bind that
         // never sampled still samples on its first running re-offer (TS-14).
+        // A lost value is no round trip from an empty producer to an empty one.
         const bool cancelled =
-            sampled && (tracks_keyed_producer() || prior_cycle_record) &&
+            sampled && !(lost_value && !producer.bound()) && (tracks_keyed_producer() || prior_cycle_record) &&
             structural_ops_->cancel_transition(*this, modified_time);
         bool witnessed_withdrawal = false;
         if (mode == BindMode::ResumeSample && !cancelled)
@@ -2539,8 +2705,11 @@ namespace hgraph::detail
             const auto *relay = target_link_storage(endpoint);
             if (relay && relay->tracking.last_modified_time == modified_time)
             {
-                state.producer_notified = relay->state_.producer_notified;
-                if (relay->last_sample_time == modified_time) { last_sample_time = modified_time; }
+                // A stopped relay keeps its evidence with its route.
+                const auto *route = relay->stopped_route() ? relay->state_.retained_route.get() : nullptr;
+                state.producer_notified = route ? route->producer_notified : relay->state_.producer_notified;
+                const auto sample_time = route ? route->sample_time : relay->last_sample_time;
+                if (sample_time == modified_time) { last_sample_time = modified_time; }
                 // The old producer may have cleared since the move. The
                 // relay's witnessed edit still belongs in the parent delta.
                 witnessed_withdrawal = ts_input_seams::target_link_vacant_edit(
@@ -2548,10 +2717,13 @@ namespace hgraph::detail
                     ts_input_seams::VacantEdit::None;
             }
         }
-        if (!previous_producer.same_as(producer)) { structural_ops_->producer_changed(*this, modified_time); }
+        if (followed_while_stopped || !previous_producer.same_as(producer))
+        {
+            structural_ops_->producer_changed(*this, modified_time);
+        }
         const bool current_valid = sampled && (tracked ? producer.view(modified_time).valid() : output.valid());
         const bool publish = sampled && !cancelled &&
-                             (current_valid || previous_was_valid || witnessed_withdrawal ||
+                             (current_valid || previous_was_valid || witnessed_withdrawal || lost_value ||
                               (tracked && prior_was_published(*this, modified_time)));
         if (publish)
         {
@@ -2570,7 +2742,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::unbind(DateTime evaluation_time)
     {
-        discard_retained_route();
+        discard_retained_route(evaluation_time);
         clear_declared_source_view();
         if (tracks_producer() && evaluation_time != MIN_DT)
         {
@@ -2581,7 +2753,7 @@ namespace hgraph::detail
 
     void TSInputTargetLinkStorage::unbind_structural(DateTime modified_time, bool sampled_input)
     {
-        discard_retained_route();
+        discard_retained_route(modified_time);
         clear_declared_source_view();
         if (modified_time == MIN_DT)
         {
@@ -3038,8 +3210,12 @@ namespace hgraph::detail
     {
         const auto *link = target_link_storage(view);
         if (link == nullptr || !link->tracks_producer()) { return {}; }
-        const auto &producer = link->producer_output();
-        if (producer.bound() && view.schema() != nullptr && view.schema()->kind == TSTypeKind::TSS &&
+        return project_link_producer(view.schema(), link->producer_output());
+    }
+
+    TSOutputHandle project_link_producer(const TSValueTypeMetaData *schema, const TSOutputHandle &producer) noexcept
+    {
+        if (producer.bound() && schema != nullptr && schema->kind == TSTypeKind::TSS &&
             producer.schema() != nullptr && producer.schema()->kind == TSTypeKind::TSD)
         {
             const auto data = producer.data_view();
@@ -3099,6 +3275,15 @@ namespace hgraph::detail
     {
         DynamicStorageMetrics result = structural_ops_->dynamic_storage_metrics(*this);
         if (state_.observed_index != nullptr) { result += state_.observed_index->dynamic_storage_metrics(); }
+        if (state_.retained_route != nullptr)
+        {
+            using SeenKeys = decltype(TSInputTargetRetainedRoute::seen_keys);
+            const auto &keys = state_.retained_route->seen_keys;
+            const auto fixed = sizeof(TSInputTargetRetainedRoute);
+            result.live_bytes += fixed + keys.size() * sizeof(SeenKeys::value_type);
+            result.reserved_bytes += fixed + keys.values().capacity() * sizeof(SeenKeys::value_type) +
+                                     keys.bucket_count() * sizeof(SeenKeys::bucket_type);
+        }
         if (state_.active_root_node != nullptr)
         {
             result.live_bytes += sizeof(TSInputTargetActiveNode);

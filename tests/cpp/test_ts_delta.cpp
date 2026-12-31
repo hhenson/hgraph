@@ -30,6 +30,7 @@
 #include <hgraph/types/value/binary_codec.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -3525,7 +3526,7 @@ TEST_CASE("keeping a sampled dictionary move replays removals from the previous 
   CHECK(child.value().equals(second.view(t2).value()));
 }
 
-TEST_CASE("keeping an outer list respects a nested reset through a saved view") {
+TEST_CASE("nested growing lists keep or discard a forwarding route together (hgraph#2692)") {
   const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
   const auto *inner = schema_descriptor<TSL<TS<Int>>>::ts_meta();
   const auto *outer = TypeRegistry::instance().tsl(inner);
@@ -3544,15 +3545,184 @@ TEST_CASE("keeping an outer list respects a nested reset through a saved view") 
   auto rows = current.as_list();
   auto saved = rows.at(0);
   auto positions = saved.as_list();
-  rows.resize(0);
-  positions.resize(0);
-  positions.resize(1, TSLRegrowth::Reset);
-  rows.resize(1, TSLRegrowth::Keep);
-  CHECK_FALSE(positions.at(0).forwarding_bound());
+  bool kept = false;
+  SECTION("the inner list resets through a saved view") {
+    rows.resize(0);
+    positions.resize(0);
+    positions.resize(1, TSLRegrowth::Reset);
+    rows.resize(1, TSLRegrowth::Keep);
+  }
+  SECTION("the outer list resets after an inner cut") {
+    positions.resize(0);
+    rows.resize(0);
+    rows.resize(1, TSLRegrowth::Reset);
+    positions.resize(1, TSLRegrowth::Keep);
+  }
+  SECTION("both lists keep, whichever is cut or grows first") {
+    const bool inner_cut_first = GENERATE(false, true);
+    const bool inner_grows_first = GENERATE(false, true);
+    CAPTURE(inner_cut_first, inner_grows_first);
+    kept = true;
+    if (inner_cut_first) { positions.resize(0); }
+    rows.resize(0);
+    if (!inner_cut_first) { positions.resize(0); }
+    if (inner_grows_first) {
+      positions.resize(1, TSLRegrowth::Keep);
+      // The outer list still holds the position back.
+      CHECK_FALSE(positions.at(0).forwarding_bound());
+    }
+    rows.resize(1, TSLRegrowth::Keep);
+    if (!inner_grows_first) { positions.resize(1, TSLRegrowth::Keep); }
+  }
+
+  CHECK(positions.at(0).forwarding_bound() == kept);
+  REQUIRE(positions.at(0).valid() == kept);
+  if (kept) {
+    CHECK(positions.at(0).value().checked_as<Int>() == 11);
+    CHECK(positions.at(0).last_modified_time() == t1);
+  }
   apply_delta(producer.view(t3), Value{Int{22}}.view());
   auto later = output.view(t3);
-  CHECK_FALSE(later.indexed_child_at(0).indexed_child_at(0).valid());
-  CHECK_FALSE(later.modified());
+  CHECK(later.modified() == kept);
+  auto leaf = later.indexed_child_at(0).indexed_child_at(0);
+  REQUIRE(leaf.valid() == kept);
+  if (kept) { CHECK(leaf.value().checked_as<Int>() == 22); }
+}
+
+TEST_CASE("resetting an outer position discards owned values that an inner list had cut (hgraph#2692)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *outer = TypeRegistry::instance().tsl(schema_descriptor<TSL<TS<Int>>>::ts_meta());
+  TSOutput output{outer};
+  auto start = output.view(t1);
+  start.as_list().resize(1);
+  auto row = start.indexed_child_at(0);
+  row.as_list().resize(1);
+  apply_delta(row.indexed_child_at(0), Value{Int{11}}.view());
+
+  auto current = output.view(t2);
+  auto rows = current.as_list();
+  auto saved = rows.at(0);
+  auto positions = saved.as_list();
+  positions.resize(0);
+  rows.resize(0);
+  rows.resize(1, TSLRegrowth::Reset);
+  positions.resize(1, TSLRegrowth::Keep);
+  CHECK_FALSE(positions.at(0).valid());
+}
+
+TEST_CASE("keeping a forwarding dictionary publishes key edits made during the cut (hgraph#2692)") {
+  struct Watcher final : Notifiable {
+    void notify(DateTime) override { ++calls; }
+    int calls{0};
+  };
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *dict = schema_descriptor<CopyInner>::ts_meta();
+  const auto *schema = TypeRegistry::instance().tsl(dict);
+  const Value seven{Int{7}}, eight{Int{8}}, nine{Int{9}};
+  Watcher position_watcher, set_watcher, seven_watcher, eight_watcher, nine_watcher;
+  std::optional<TSOutput> producer{std::in_place, dict};
+  copy_put(producer->data_view(), 7, 11, t1);
+  TSOutput output{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
+  auto start = output.view(t1);
+  start.as_list().resize(1);
+  auto first = start.indexed_child_at(0);
+  first.bind_forwarding_target(producer->view(t1));
+  auto first_dict = first.as_dict();
+  auto first_keys = first_dict.key_set();
+  REQUIRE(first_keys.last_modified_time() == t1);
+  const auto watch = [&](const Value &key, Watcher &watcher) {
+    first_keys.data_view().subscribe_key(key.view(), &watcher);
+  };
+  auto current = output.view(t2);
+  auto list = current.as_list();
+
+  SECTION("each edit wakes its own key") {
+    const bool before = GENERATE(false, true);
+    const bool during = GENERATE(false, true);
+    CAPTURE(before, during);
+    const bool edited = before || during;
+    first_keys.subscribe(&set_watcher);
+    watch(seven, seven_watcher);
+    watch(eight, eight_watcher);
+    watch(nine, nine_watcher);
+    if (before) { copy_put(producer->data_view(), 8, 22, t2); }
+    CHECK(eight_watcher.calls == (before ? 1 : 0));
+    list.resize(0);
+    if (during) { copy_put(producer->data_view(), 9, 33, t2); }
+    CHECK(nine_watcher.calls == 0);
+    list.resize(1, TSLRegrowth::Keep);
+
+    auto child = list.at(0);
+    auto child_dict = child.as_dict();
+    auto keys = child_dict.key_set();
+    CHECK(child_dict.contains(eight.view()) == before);
+    CHECK(child_dict.contains(nine.view()) == during);
+    CHECK(keys.modified() == edited);
+    CHECK(keys.last_modified_time() == (edited ? t2 : t1));
+    CHECK(keys.delta_value().has_value() == edited);
+    // The set wakes once in a cycle.
+    CHECK(set_watcher.calls == (edited ? 1 : 0));
+    CHECK(seven_watcher.calls == 0);
+    CHECK(eight_watcher.calls == (before ? 1 : 0));
+    CHECK(nine_watcher.calls == (during ? 1 : 0));
+    if (edited) {
+      auto set = keys.as_set();
+      CHECK(set.was_added(eight.view()) == before);
+      CHECK(set.was_added(nine.view()) == during);
+      CHECK_FALSE(set.was_added(seven.view()));
+    }
+    keys.data_view().unsubscribe_key(nine.view(), &nine_watcher);
+    keys.data_view().unsubscribe_key(eight.view(), &eight_watcher);
+    keys.data_view().unsubscribe_key(seven.view(), &seven_watcher);
+    keys.unsubscribe(&set_watcher);
+  }
+
+  SECTION("a key restored after a clear") {
+    // The position that is never cut is the reference for the kept one.
+    const bool cut = GENERATE(false, true);
+    const bool restored = GENERATE(false, true);
+    CAPTURE(cut, restored);
+    copy_put(producer->data_view(), 8, 22, t1);
+    REQUIRE(producer->view(t2).begin_mutation(t2).invalidate());
+    // A watched key wakes once in a cycle, and the clear wakes them all.
+    // Only a watcher that joins after the clear can hear of the return.
+    watch(seven, seven_watcher);
+    watch(eight, eight_watcher);
+    if (cut) { list.resize(0); }
+    if (restored) { copy_put(producer->data_view(), 7, 33, t2); }
+    if (cut) { list.resize(1, TSLRegrowth::Keep); }
+
+    auto child = list.at(0);
+    auto child_dict = child.as_dict();
+    auto keys = child_dict.key_set();
+    CHECK(child_dict.contains(seven.view()) == restored);
+    CHECK_FALSE(child_dict.contains(eight.view()));
+    CHECK(seven_watcher.calls == (restored ? 1 : 0));
+    CHECK(eight_watcher.calls == 0);
+    keys.data_view().unsubscribe_key(eight.view(), &eight_watcher);
+    keys.data_view().unsubscribe_key(seven.view(), &seven_watcher);
+  }
+
+  SECTION("a clear before the producer ends") {
+    // The position that is never cut is the reference for the kept one.
+    const bool cut = GENERATE(false, true);
+    CAPTURE(cut);
+    first.subscribe(&position_watcher);
+    first_keys.subscribe(&set_watcher);
+    watch(seven, seven_watcher);
+    if (cut) { list.resize(0); }
+    REQUIRE(producer->view(t2).begin_mutation(t2).invalidate());
+    producer.reset();
+    if (cut) { list.resize(1, TSLRegrowth::Keep); }
+
+    CHECK_FALSE(list.at(0).valid());
+    CHECK(position_watcher.calls == 1);
+    CHECK(set_watcher.calls == 1);
+    CHECK(seven_watcher.calls == 1);
+    first_keys.data_view().unsubscribe_key(seven.view(), &seven_watcher);
+    first_keys.unsubscribe(&set_watcher);
+    first.unsubscribe(&position_watcher);
+  }
 }
 
 TEST_CASE("keeping a forwarding dictionary restores its producer only while it is alive") {
