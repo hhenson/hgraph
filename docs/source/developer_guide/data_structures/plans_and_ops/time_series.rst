@@ -464,7 +464,9 @@ TSData implementation families
     readers with the withdrawal, also when the producers involved end after
     that. The end of a producer or of a relay alone wakes nobody, cut or not,
     and a clear that comes after the relay ended no longer reaches the
-    position. For this the stopped link has a stand-in during the cycle of the
+    position. A relay that is still cut shows nothing to a returning follower
+    once an endpoint on the relay's way to the producer has ended, although the
+    producer may live on. For this the stopped link has a stand-in during the cycle of the
     cut: it subscribes to the old producer and joins the relay's follower list,
     so it hears these events in their order. The list's own delta reports a relay's
     move to a vacant producer as it does for a position that was never cut:

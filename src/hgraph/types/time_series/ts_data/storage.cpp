@@ -220,8 +220,9 @@ namespace hgraph
             if (withdrawn || !producer.bound() || !producer.data_view().tracking().cleared_at(when)) { return; }
             // A stopped relay does not pass on that its own way to the producer
             // ended. A clear after that no longer reaches this link.
-            withdrawn = !any_stopped_witness(
-                *this, [](const TSInputTargetRetainedWitness &each) { return !each.producer.bound(); });
+            withdrawn = !any_stopped_witness(*this, [this](const TSInputTargetRetainedWitness &each) {
+                return !each.producer.bound() || (&each != this && each.detached);
+            });
         }
 
         void TSInputTargetRetainedWitness::producer_changed(TSInputTargetLinkProducerMove &move)
@@ -230,14 +231,14 @@ namespace hgraph
             const auto next = project_link_producer(schema, relay->producer_output());
             if (next.same_as(producer)) { return; }
             // A withdrawal was told before, and has released the producer.
-            left_quietly = left_quietly || producer.bound();
+            detached = detached || producer.bound();
             hold(next, time);
         }
 
         void TSInputTargetRetainedWitness::producer_left(bool value_withdrawn) noexcept
         {
             withdrawn = withdrawn || value_withdrawn;
-            left_quietly = left_quietly || (!value_withdrawn && producer.bound());
+            detached = detached || (!value_withdrawn && producer.bound());
             release();
         }
 
@@ -245,6 +246,7 @@ namespace hgraph
         {
             // The evidence of a stopped relay goes with it.
             producer_left(withdrawn_since_cut());
+            detached = true;
             auto *endpoint = std::exchange(relay, nullptr);
             endpoint->structural_ops().followers_list(*endpoint).remove(this);
         }
@@ -259,6 +261,12 @@ namespace hgraph
         {
             return any_stopped_witness(*this,
                                        [](const TSInputTargetRetainedWitness &each) { return each.withdrawn; });
+        }
+
+        bool TSInputTargetRetainedWitness::detached_since_cut() const noexcept
+        {
+            return any_stopped_witness(*this,
+                                       [](const TSInputTargetRetainedWitness &each) { return each.detached; });
         }
 
         namespace
@@ -288,7 +296,9 @@ namespace hgraph
                 if (relay && !relay->tracks_producer()) { relay = nullptr; }
                 // A relay can lose its way to a producer that lives on. That is
                 // as quiet as the end of the producer.
-                const bool detached = route.witness.left_quietly && !route.witness.withdrawn_since_cut();
+                const bool withdrawn = route.had_value && route.witness.withdrawn_since_cut();
+                const bool detached = !withdrawn && route.witness.detached_since_cut();
+                if (detached) { link.tell_detached(route.followed); }
                 const auto prior = !detached && route.producer.has_output() ? route.producer.target_output()
                                                                             : TSOutputHandle{};
 
@@ -300,7 +310,9 @@ namespace hgraph
                 if (stopped)
                 {
                     stopped->followed = true;
-                    if (stopped->producer.has_output())
+                    // It shows nothing once its own way to the producer has ended.
+                    const bool lost = stopped->time == now && stopped->witness.detached_since_cut();
+                    if (!lost && stopped->producer.has_output())
                     {
                         shown = project_link_producer(target.data_view().schema(), stopped->producer.target_output());
                     }
@@ -310,11 +322,15 @@ namespace hgraph
                 // The old producer can end while the position is absent. It
                 // can then no longer show that its value was withdrawn before,
                 // so the route does. Its end alone is quiet, as for a link that
-                // was never cut, and drops the link's own record.
+                // was never cut, and drops the link's own record. A producer
+                // that was cleared and lives on shows no withdrawal either, if
+                // the relay no longer leads to it.
                 const bool ended = route.had_value && !prior.bound();
-                const bool lost_value = ended && relay && route.witness.withdrawn_since_cut();
+                const bool moved = !prior.same_as(shown);
+                const bool lost_value = relay && withdrawn &&
+                                        (ended || (moved && !prior.data_view().has_current_value()));
                 if (ended && !lost_value) { link.structural_ops().clear_transition(link); }
-                if (relay && (lost_value || !prior.same_as(shown)))
+                if (relay && (lost_value || moved))
                 {
                     // Reconstruct the old side of the move before sampling the
                     // relay. The destination can hold a value from an earlier

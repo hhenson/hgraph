@@ -36,13 +36,15 @@ namespace hgraph::detail
             none of these. A stopped relay passes a move on only when it
             returns, so this also asks the relays that are stopped. */
         [[nodiscard]] bool withdrawn_since_cut() const noexcept;
+        /** Whether the link would have lost its way to the producer since the
+            cut, because an endpoint between them ended. The producer can live
+            on, so its handle does not tell. This asks the stopped relays too. */
+        [[nodiscard]] bool detached_since_cut() const noexcept;
 
         TSInputTargetLinkStorage  *relay{nullptr};
         const TSValueTypeMetaData *schema{nullptr};
         bool                       withdrawn{false};
-        /** The relay lost its way to a producer that lived on: an endpoint
-            between them ended. */
-        bool left_quietly{false};
+        bool                       detached{false};
     };
 
     /** The route of a forwarding link that a list cut stopped. The link owns

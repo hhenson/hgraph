@@ -2424,6 +2424,13 @@ namespace hgraph::detail
         });
     }
 
+    void TSInputTargetLinkStorage::tell_detached(bool followed)
+    {
+        tell_producer_left(false);
+        // The end of an endpoint is quiet for the links behind it.
+        if (followed) { structural_ops_->producer_changed(*this, MIN_DT); }
+    }
+
     void TSInputTargetLinkStorage::tell_withdrawal(DateTime time)
     {
         // Followers of a vacant producer heard nothing of the change. If it
@@ -2438,11 +2445,13 @@ namespace hgraph::detail
     namespace
     {
         /** Whether dropping ``route`` at ``now`` withdraws the value it showed.
-            An old producer that has already ended withdraws nothing here,
-            unless its value was withdrawn before that. */
+            An old producer that has already ended, or that the route no longer
+            reached, withdraws nothing here, unless its value was withdrawn
+            before that. */
         [[nodiscard]] bool route_withdraws(const TSInputTargetRetainedRoute &route, bool leaves_producer)
         {
-            return route.had_value && ((leaves_producer && route.producer.has_output()) ||
+            return route.had_value && ((leaves_producer && route.producer.has_output() &&
+                                        !route.witness.detached_since_cut()) ||
                                        route.witness.withdrawn_since_cut());
         }
     }  // namespace
@@ -2454,11 +2463,12 @@ namespace hgraph::detail
         const bool followed = route.followed && now != MIN_DT && !bound();
         const bool current = now != MIN_DT && route.time == now;
         const bool withdrawn = current && route_withdraws(route, !source_ended);
+        const bool quiet = current && !withdrawn && (source_ended || route.witness.detached_since_cut());
         if (current && route.had_value) { tell_producer_left(withdrawn); }
         structural_ops_->clear_transition(*this);
         state_.retained_route.reset();
         // The end of an endpoint is quiet for the links behind it.
-        if (followed) { structural_ops_->producer_changed(*this, source_ended && !withdrawn ? MIN_DT : now); }
+        if (followed) { structural_ops_->producer_changed(*this, quiet ? MIN_DT : now); }
         return withdrawn;
     }
 
@@ -2604,6 +2614,7 @@ namespace hgraph::detail
             const bool leaves = route->producer.has_output() &&
                                 !route->producer.target_output().same_as(forwarding_producer_for(target));
             if (route_withdraws(*route, leaves)) { tell_producer_left(true); }
+            else if (route->witness.detached_since_cut()) { tell_detached(route->followed); }
         }
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only

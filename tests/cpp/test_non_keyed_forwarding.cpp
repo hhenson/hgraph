@@ -492,21 +492,31 @@ namespace
         follower_list.at(0).unsubscribe(&wakes);
     }
 
-    TEST_CASE("Replacing a cut relay withdraws a follower kept on it",
+    TEST_CASE("A follower kept on a cut relay withdraws when the relay is replaced or lost its value before the end",
               "[non-keyed-forwarding][hgraph#2692]")
     {
         const bool follower_first = GENERATE(false, true);
-        enum class End { Never, BeforeReset, AfterReset };
-        const auto end = GENERATE(End::Never, End::BeforeReset, End::AfterReset);
+        // The producer ends, or an endpoint on the way to it does and the
+        // producer lives on. HubLate ends after a follower that returns first.
+        enum class End { Never, BeforeReset, AfterReset, Hub, HubLate, HubAfterClear, HubBeforeClear };
+        const auto end = GENERATE(End::Never, End::BeforeReset, End::AfterReset, End::Hub, End::HubLate,
+                                  End::HubAfterClear, End::HubBeforeClear);
         // A saved view can also replace the producer while the relay is cut.
-        const bool rebound = GENERATE(false, true);
-        CAPTURE(follower_first, end, rebound);
+        enum class Relay { Reset, Rebound, Kept };
+        const auto relay = GENERATE(Relay::Reset, Relay::Rebound, Relay::Kept);
+        // The relay's endpoint ends, or the one behind it.
+        const bool behind = GENERATE(false, true);
+        CAPTURE(follower_first, end, relay, behind);
+        const bool hubbed = end >= End::Hub;
+        // A relay that returns to a live producer withdraws nothing.
+        if (!hubbed && (behind || relay == Relay::Kept)) { return; }
         // An end that comes before the replacement has already taken the value, quietly.
-        const int expected = end == End::BeforeReset ? 0 : 1;
+        const int expected = end == End::Never || end == End::AfterReset || end == End::HubAfterClear ? 1 : 0;
         const auto peer = TSEndpointSchema::peered(ts_type<N>());
         ForwardingWakeCounter wakes;
         std::optional<TSOutput> producer{std::in_place, ts_type<N>()};
         TSOutput vacant{ts_type<N>()};
+        std::optional<TSOutput> far_hub{std::in_place, peer}, hub{std::in_place, peer};
         TSOutput relays{TSEndpointSchema::non_peered_list(ts_type<TSL<DynList>>(),
                                                           TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer))};
         TSOutput followers{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
@@ -515,7 +525,9 @@ namespace
         relay_start.as_list().resize(1);
         auto row_start = relay_start.indexed_child_at(0);
         row_start.as_list().resize(1);
-        row_start.indexed_child_at(0).bind_forwarding_target(producer->view(MIN_ST));
+        far_hub->view(MIN_ST).bind_forwarding_target(producer->view(MIN_ST));
+        hub->view(MIN_ST).bind_forwarding_target(far_hub->view(MIN_ST));
+        row_start.indexed_child_at(0).bind_forwarding_target(hubbed ? hub->view(MIN_ST) : producer->view(MIN_ST));
         auto follower_start = followers.view(MIN_ST);
         follower_start.as_list().resize(1);
         follower_start.indexed_child_at(0).bind_forwarding_target(row_start.indexed_child_at(0));
@@ -530,15 +542,24 @@ namespace
         auto saved_relay = row.as_list().at(0);
         row.as_list().resize(0);
         follower_list.resize(0);
+        const auto clear = [&] { REQUIRE(producer->view(now).begin_mutation(now).invalidate()); };
+        const auto end_hub = [&] { (behind ? far_hub : hub).reset(); };
+        if (end == End::HubAfterClear) { clear(); }
+        if (hubbed && end != End::HubLate) { end_hub(); }
+        if (end == End::HubBeforeClear) { clear(); }
         if (follower_first)
         {
             follower_list.resize(1, TSLRegrowth::Keep);
-            CHECK(wakes.calls == 0);
-            REQUIRE(follower_list.at(0).valid());
-            CHECK(follower_list.at(0).value().checked_as<Int>() == 11);
+            // The relay shows nothing once its own way to the producer has ended.
+            const bool shown = !hubbed || end == End::HubLate;
+            CHECK(wakes.calls == (end == End::HubAfterClear ? 1 : 0));
+            REQUIRE(follower_list.at(0).valid() == shown);
+            if (shown) { CHECK(follower_list.at(0).value().checked_as<Int>() == 11); }
         }
+        if (end == End::HubLate) { end_hub(); }
         if (end == End::BeforeReset) { producer.reset(); }
-        if (rebound) { saved_relay.bind_forwarding_target_sampled(vacant.view(now)); }
+        if (relay == Relay::Kept) { row.as_list().resize(1, TSLRegrowth::Keep); }
+        else if (relay == Relay::Rebound) { saved_relay.bind_forwarding_target_sampled(vacant.view(now)); }
         else
         {
             rows.resize(0);
@@ -547,7 +568,7 @@ namespace
         if (end == End::AfterReset) { producer.reset(); }
         if (!follower_first) { follower_list.resize(1, TSLRegrowth::Keep); }
 
-        // The inner list never grows again: the replacement alone ends the route.
+        // A replaced inner list never grows again: the replacement alone ends the route.
         CHECK(wakes.calls == expected);
         CHECK_FALSE(follower_list.at(0).valid());
         const auto later = now + MIN_TD;

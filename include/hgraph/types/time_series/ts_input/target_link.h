@@ -367,6 +367,9 @@ namespace hgraph::detail
         [[nodiscard]] bool stopped_route() const noexcept;
         /** Tell the followers that this link leaves the producer it showed. */
         void tell_producer_left(bool withdrawn);
+        /** Tell them that this stopped link lost its way to the producer while
+            it was cut. ``followed``: some were kept and still show it. */
+        void tell_detached(bool followed);
         /** Called before a sampled change at ``time`` drops the producer. */
         void tell_withdrawal(DateTime time);
         /** Forget the route: the position was replaced, or, with
@@ -380,7 +383,7 @@ namespace hgraph::detail
         void resume_retained_route(const TSValueTypeMetaData &schema, const TSOutputView &output,
                                    const TSOutputHandle *shown = nullptr);
         /** ``lost_value``: the link showed a value whose producer has ended,
-            so the withdrawal has no prior producer to witness it. */
+            or was cleared, so the prior producer does not witness the withdrawal. */
         void resume_moved_route(const TSValueTypeMetaData &schema, const TSOutputView &relay, DateTime now,
                                 const TSOutputHandle *shown = nullptr, bool lost_value = false);
         /** Note in ``route`` the producer's key-set edits of this cycle that precede the cut. */
