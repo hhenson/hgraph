@@ -159,7 +159,9 @@ namespace hgraph::ts_data_plan_factory_detail
             }
 
             /** Positions cut in this window belong to a value that is being
-                replaced. Growth, whatever its policy, clears them. */
+                replaced. Growth, whatever its policy, clears their values.
+                Their routes end now: a kept follower elsewhere still reads
+                through them, and this list may never grow again. */
             void discard_retained(DateTime now)
             {
                 // An older window destroys its tail before the list can grow.
@@ -167,6 +169,9 @@ namespace hgraph::ts_data_plan_factory_detail
                 if (!modified_snapshot_) { modified_snapshot_ = std::make_unique<ModifiedSnapshot>(); }
                 modified_snapshot_->reset_begin = size();
                 modified_snapshot_->reset_end = retained_size();
+                if (element_type_.role() != TypeRole::Output) { return; }
+                for (auto i = size(); i < retained_size(); ++i)
+                    detail::discard_bindings(TSDataView{element_type_, child_memory(i)}, now);
             }
 
             void discard_contents(DateTime now)

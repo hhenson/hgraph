@@ -117,8 +117,8 @@ namespace hgraph
 
         namespace
         {
-            template <typename Visit>
-            void visit_live_links(const TSDataView &root, const Visit &visit)
+            template <bool WithRemoved = false, typename Visit>
+            void visit_links(const TSDataView &root, const Visit &visit)
             {
                 const auto &ops = root.ops();
                 if (ops.is_target_link)
@@ -132,15 +132,15 @@ namespace hgraph
                 for (std::size_t i = 0; i < count; ++i)
                 {
                     const auto child = owner->child_at(ops.context, const_cast<void *>(root.data()), i);
-                    if (!child.type || !child.data || child.retained_after_removal) { continue; }
-                    visit_live_links(TSDataView{child.type, child.data}, visit);
+                    if (!child.type || !child.data || (!WithRemoved && child.retained_after_removal)) { continue; }
+                    visit_links<WithRemoved>(TSDataView{child.type, child.data}, visit);
                 }
             }
         }
 
         void retain_bindings(const TSDataView &root, DateTime now)
         {
-            visit_live_links(root, [&](const TSDataView &, TSInputTargetLinkStorage &link) {
+            visit_links(root, [&](const TSDataView &, TSInputTargetLinkStorage &link) {
                 // An outer cut can already have stopped this link. It keeps that route.
                 if (!link.bound()) { return; }
                 // The producer can disappear while the position is stopped.
@@ -157,11 +157,42 @@ namespace hgraph
                     .writes_parent = link.state_.writes_parent_output,
                     .producer_notified = link.state_.producer_notified,
                     .had_value = producer.valid() && producer.has_current_value()});
+                link.retain_seen_keys(*link.state_.retained_route, now);
+            });
+        }
+
+        void discard_bindings(const TSDataView &root, DateTime now)
+        {
+            visit_links<true>(root, [&](const TSDataView &, TSInputTargetLinkStorage &link) {
+                link.discard_retained_route(now);
             });
         }
 
         namespace
         {
+            /** Whether a sampled move or clear reached ``relay`` in this cycle.
+                The end of its producer alone leaves no such record. A stopped
+                relay learns of a move only when it returns, so ask what it
+                follows. */
+            [[nodiscard]] bool relay_moved(const TSInputTargetLinkStorage *relay, DateTime now)
+            {
+                const auto stopped_target = [](const TSInputTargetLinkStorage &link) -> const TSInputTargetLinkStorage * {
+                    const auto &target = link.state_.retained_route->target;
+                    return target.has_output() ? target_link_storage(target.target_output().data_view()) : nullptr;
+                };
+                // A saved view can close a cycle of stopped links. The trailing
+                // cursor ends the walk there; growth of the cycle itself throws.
+                const auto *trailing = relay;
+                for (bool advance = false; relay && relay->tracks_producer(); advance = !advance)
+                {
+                    if (!relay->stopped_route()) { return relay->structural_transition_time() == now; }
+                    relay = stopped_target(*relay);
+                    if (advance) { trailing = stopped_target(*trailing); }
+                    if (relay == trailing) { return false; }
+                }
+                return false;
+            }
+
             void revive_link(const TSDataView &view, TSInputTargetLinkStorage &link, DateTime now)
             {
                 if (!link.stopped_route()) { return; }
@@ -198,9 +229,14 @@ namespace hgraph
                 }
                 else if (relay) { shown = keyed_link_producer(target.data_view()); }
 
-                // The old producer can end while the position is absent. It
-                // can no longer witness the withdrawal, so the route does.
-                const bool lost_value = relay && route.had_value && !prior.bound();
+                // The old producer can end while the position is absent. After
+                // a sampled move or clear it can no longer witness the
+                // withdrawal, so the route does. Its end alone is quiet, as for
+                // a link that was never cut, and drops the link's own record.
+                const bool ended = route.had_value && !prior.bound();
+                const bool lost_value = ended && relay &&
+                    (stopped && shown.bound() ? relay->structural_transition_time() == now : relay_moved(relay, now));
+                if (ended && !lost_value) { link.structural_ops().clear_transition(link); }
                 if (relay && (lost_value || !prior.same_as(shown)))
                 {
                     // Reconstruct the old side of the move before sampling the
@@ -228,7 +264,7 @@ namespace hgraph
                 const auto producer = link.producer_view();
                 if (!producer.valid()) { return; }
                 // The key set has a clock and observers of its own.
-                link.replay_key_set_edit(now);
+                link.replay_key_set_edit(*kept, now);
                 const bool cleared = route.had_value && producer.tracking().cleared_at(now);
                 // A shrink can leave the list vacant. Its public clock then
                 // hides the structural edit, even though the raw clock advanced.
@@ -248,7 +284,7 @@ namespace hgraph
             // follower samples the relay's final state once. MAX_DT excludes
             // positions that are still cut, even in this cycle.
             std::vector<TSDataView> pending;
-            visit_live_links(root, [&](const TSDataView &view, TSInputTargetLinkStorage &link) {
+            visit_links(root, [&](const TSDataView &view, TSInputTargetLinkStorage &link) {
                 if (!link.stopped_route() || !ts_data_enclosing_slots_alive(view, MAX_DT)) { return; }
                 auto unmark = make_scope_exit([&]() noexcept {
                     for (const auto &follower : pending)

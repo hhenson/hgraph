@@ -2424,18 +2424,48 @@ namespace hgraph::detail
         if (route->followed && now != MIN_DT && !bound()) { structural_ops_->producer_changed(*this, now); }
     }
 
-    void TSInputTargetLinkStorage::replay_key_set_edit(DateTime now)
+    void TSInputTargetLinkStorage::retain_seen_keys(TSInputTargetRetainedRoute &route, DateTime now) const
+    {
+        if (!tracks_keyed_producer() || !producer_output().bound() ||
+            producer_view().schema()->kind != TSTypeKind::TSD) { return; }
+        // A watcher can still join before growth, so the key set need not be in use yet.
+        const auto keys = target_slot_set(*this);
+        route.seen_keys_clear = keys.base().tracking().cleared_at(now);
+        if (!keys.modified(now)) { return; }
+        for (const auto &key : keys.added()) { route.seen_keys.emplace(key); }
+        for (const auto &key : keys.removed()) { route.seen_keys.emplace(key); }
+    }
+
+    void TSInputTargetLinkStorage::replay_key_set_edit(TSInputTargetRetainedRoute &route, DateTime now)
     {
         if (!tracks_keyed_producer() || !producer_output().bound()) { return; }
         auto &transition = structural_storage(*this).structural_transition;
         if (!transition || !transition->key_set_requested) { return; }
-        const auto keys = target_slot_set(*this).base();
-        const auto &key_tracking = keys.tracking();
-        if (key_tracking.last_modified_time != now && !key_tracking.cleared_at(now)) { return; }
-        structural_record_key_set_modified(*this, now);
-        // The key set reports which keys changed in the cycle, not which of
-        // them changed while this link was stopped: wake every watched key.
-        transition->key_set_tracking.observers.notify_keys(now);
+        const auto keys = target_slot_set(*this);
+        const auto &observers = transition->key_set_tracking.observers;
+        const bool cleared = keys.base().tracking().cleared_at(now);
+        if (cleared)
+        {
+            if (!route.seen_keys_clear) { observers.notify_keys(now); }
+        }
+        else
+        {
+            // A key changed during the cut when it is in one of the two net
+            // edits only: the one at the cut, or the one now.
+            const auto replay = [&](const ValueView &key) {
+                const auto seen = route.seen_keys.find(key);
+                if (seen == route.seen_keys.end()) { observers.notify_key(key, now); }
+                else { route.seen_keys.erase(seen); }
+            };
+            if (keys.modified(now))
+            {
+                for (const auto &key : keys.added()) { replay(key); }
+                for (const auto &key : keys.removed()) { replay(key); }
+            }
+            for (const auto &key : route.seen_keys) { observers.notify_key(key.view(), now); }
+        }
+        // Relayed already when the first edit of the cycle came before the cut.
+        if (cleared || keys.modified(now)) { structural_record_key_set_modified(*this, now); }
     }
 
     void TSInputTargetLinkStorage::resume_retained_route(const TSValueTypeMetaData &schema,
@@ -3152,8 +3182,10 @@ namespace hgraph::detail
         if (state_.observed_index != nullptr) { result += state_.observed_index->dynamic_storage_metrics(); }
         if (state_.retained_route != nullptr)
         {
-            result.live_bytes += sizeof(TSInputTargetRetainedRoute);
-            result.reserved_bytes += sizeof(TSInputTargetRetainedRoute);
+            const auto bytes = sizeof(TSInputTargetRetainedRoute) +
+                               state_.retained_route->seen_keys.size() * sizeof(Value);
+            result.live_bytes += bytes;
+            result.reserved_bytes += bytes;
         }
         if (state_.active_root_node != nullptr)
         {

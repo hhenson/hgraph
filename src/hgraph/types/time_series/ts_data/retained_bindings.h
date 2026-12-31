@@ -2,6 +2,9 @@
 #define HGRAPH_CPP_TS_DATA_RETAINED_BINDINGS_H
 
 #include <hgraph/types/time_series_reference.h>
+#include <hgraph/types/value/value_hash.h>
+
+#include <ankerl/unordered_dense.h>
 
 namespace hgraph::detail
 {
@@ -22,6 +25,10 @@ namespace hgraph::detail
         bool     writes_parent{false};
         bool     producer_notified{false};
         bool     had_value{false};
+        /** The net key-set edits of this cycle at the cut. Growth replays
+            only what changed after them. */
+        ankerl::unordered_dense::set<Value, ValueHash, ValueEqual> seen_keys{};
+        bool     seen_keys_clear{false};
         /** A kept follower shows ``producer`` through this stopped link. */
         bool     followed{false};
         /** On the relay chain that growth is walking. */
@@ -33,6 +40,9 @@ namespace hgraph::detail
     /** Reconnect the links below ``root`` that a cut in this cycle stopped.
         A link that is still below another cut keeps its route. */
     void revive_bindings(const TSDataView &root, DateTime now);
+    /** The value at ``root`` was replaced: forget every route below it, also
+        in positions that are cut, and move the followers kept on them away. */
+    void discard_bindings(const TSDataView &root, DateTime now);
 }  // namespace hgraph::detail
 
 #endif  // HGRAPH_CPP_TS_DATA_RETAINED_BINDINGS_H

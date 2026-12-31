@@ -375,8 +375,10 @@ namespace hgraph::detail
             so the withdrawal has no prior producer to witness it. */
         void resume_moved_route(const TSValueTypeMetaData &schema, const TSOutputView &relay, DateTime now,
                                 const TSOutputHandle *shown = nullptr, bool lost_value = false);
-        /** Publish a key-set edit that the producer made while this link was stopped. */
-        void replay_key_set_edit(DateTime now);
+        /** Note in ``route`` the producer's key-set edits of this cycle that precede the cut. */
+        void retain_seen_keys(TSInputTargetRetainedRoute &route, DateTime now) const;
+        /** Publish the key-set edits that the producer made while this link was stopped. */
+        void replay_key_set_edit(TSInputTargetRetainedRoute &route, DateTime now);
         /** Unbind a link whose graph stops at ``time``. What it showed stays on
             record for the rest of that cycle, so a consumer that moved away
             from it reports its change against that. */

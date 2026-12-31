@@ -372,7 +372,8 @@ namespace
     {
         const std::size_t relay = GENERATE(0u, 1u);
         const auto follower = 1 - relay;
-        CAPTURE(relay);
+        const bool staged = GENERATE(false, true);
+        CAPTURE(relay, staged);
         ForwardingWakeCounter wakes;
         TSOutput producer{ts_type<N>()};
         TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
@@ -389,64 +390,43 @@ namespace
         auto current = list.view(now);
         auto positions = current.as_list();
         positions.resize(0);
+        if (staged)
+        {
+            positions.resize(1, TSLRegrowth::Keep);
+            REQUIRE(positions.at(0).valid());
+            CHECK(positions.at(0).value().checked_as<Int>() == 11);
+            CHECK(wakes.calls == 0);
+        }
         positions.resize(2, TSLRegrowth::Keep);
-        positions.at(follower).unsubscribe(&wakes);
         CHECK(wakes.calls == 0);
+        CHECK_FALSE(positions.at(follower).modified());
         CHECK(positions.at(relay).last_modified_time() == MIN_ST);
         CHECK(positions.at(follower).last_modified_time() == MIN_ST);
         CHECK(positions.at(follower).value().checked_as<Int>() == 11);
-        CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
-    }
-
-    TEST_CASE("A follower that returns before its relay is quiet", "[non-keyed-forwarding][hgraph#2692]")
-    {
-        ForwardingWakeCounter wakes;
-        TSOutput producer{ts_type<N>()};
-        TSOutput list{TSEndpointSchema::non_peered_list(ts_type<DynList>(), TSEndpointSchema::peered(ts_type<N>()))};
-        apply_delta(producer.view(MIN_ST), Value{Int{11}}.view());
-        auto start = list.view(MIN_ST);
-        auto initial = start.as_list();
-        initial.resize(2);
-        initial.at(1).bind_forwarding_target(producer.view(MIN_ST));
-        initial.at(0).bind_forwarding_target(initial.at(1));
-        initial.at(0).subscribe(&wakes);
-
-        const auto now = MIN_ST + MIN_TD;
-        auto current = list.view(now);
-        auto positions = current.as_list();
-        positions.resize(0);
-        positions.resize(1, TSLRegrowth::Keep);
-        REQUIRE(positions.at(0).valid());
-        CHECK(positions.at(0).value().checked_as<Int>() == 11);
-        positions.resize(2, TSLRegrowth::Keep);
-        CHECK(wakes.calls == 0);
-        CHECK_FALSE(positions.at(0).modified());
-        CHECK(positions.at(0).last_modified_time() == MIN_ST);
-        CHECK(positions.at(1).last_modified_time() == MIN_ST);
-        CHECK(positions.at(0).value().checked_as<Int>() == 11);
         CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
 
         const auto later = now + MIN_TD;
         apply_delta(producer.view(later), Value{Int{22}}.view());
         CHECK(wakes.calls == 1);
-        CHECK(list.view(later).indexed_child_at(0).value().checked_as<Int>() == 22);
-        positions.at(0).unsubscribe(&wakes);
+        CHECK(list.view(later).indexed_child_at(follower).value().checked_as<Int>() == 22);
+        positions.at(follower).unsubscribe(&wakes);
     }
 
     TEST_CASE("A follower and its relay return in two growing lists", "[non-keyed-forwarding][hgraph#2692]")
     {
-        enum class Relay { Kept, Moved, Reset };
-        const auto relay = GENERATE(Relay::Kept, Relay::Moved, Relay::Reset);
+        enum class Relay { Kept, Moved, Reset, Cleared };
+        const auto relay = GENERATE(Relay::Kept, Relay::Moved, Relay::Reset, Relay::Cleared);
         const bool follower_cut_first = GENERATE(false, true);
         CAPTURE(relay, follower_cut_first);
         const auto peer = TSEndpointSchema::peered(ts_type<N>());
         ForwardingWakeCounter wakes;
-        TSOutput first{ts_type<N>()}, second{ts_type<N>()}, hub{peer};
+        std::optional<TSOutput> first{std::in_place, ts_type<N>()};
+        TSOutput second{ts_type<N>()}, hub{peer};
         TSOutput relays{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
         TSOutput followers{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
-        apply_delta(first.view(MIN_ST), Value{Int{11}}.view());
+        apply_delta(first->view(MIN_ST), Value{Int{11}}.view());
         apply_delta(second.view(MIN_ST), Value{Int{22}}.view());
-        hub.view(MIN_ST).bind_forwarding_target(first.view(MIN_ST));
+        hub.view(MIN_ST).bind_forwarding_target(first->view(MIN_ST));
         auto relay_start = relays.view(MIN_ST);
         relay_start.as_list().resize(1);
         relay_start.indexed_child_at(0).bind_forwarding_target(hub.view(MIN_ST));
@@ -465,6 +445,21 @@ namespace
         if (!follower_cut_first) { follower_list.resize(0); }
         if (relay == Relay::Moved) { hub.view(now).bind_forwarding_target_sampled(second.view(now)); }
 
+        if (relay == Relay::Cleared)
+        {
+            // The old value cannot come back, whatever the relay does.
+            hub.view(now).clear_forwarding_target_sampled();
+            first.reset();
+            follower_list.resize(1, TSLRegrowth::Keep);
+            CHECK(wakes.calls == 1);
+            CHECK_FALSE(follower_list.at(0).valid());
+            relay_list.resize(1, TSLRegrowth::Keep);
+            CHECK(wakes.calls == 1);
+            CHECK_FALSE(follower_list.at(0).valid());
+            follower_list.at(0).unsubscribe(&wakes);
+            return;
+        }
+
         // The relay may still return, so nothing has changed for the follower.
         follower_list.resize(1, TSLRegrowth::Keep);
         CHECK(wakes.calls == 0);
@@ -479,7 +474,7 @@ namespace
             CHECK(follower_list.at(0).last_modified_time() == MIN_ST);
             CHECK(follower_view.delta_value().equals(dynamic_list_delta<N>({}).view()));
             const auto later = now + MIN_TD;
-            apply_delta(first.view(later), Value{Int{33}}.view());
+            apply_delta(first->view(later), Value{Int{33}}.view());
             CHECK(followers.view(later).indexed_child_at(0).modified());
             CHECK(followers.view(later).indexed_child_at(0).value().checked_as<Int>() == 33);
         }
@@ -497,13 +492,66 @@ namespace
         follower_list.at(0).unsubscribe(&wakes);
     }
 
-    TEST_CASE("A kept position withdraws a value whose producer ended during the cut",
+    TEST_CASE("Resetting a row withdraws a follower kept on a relay that the row had cut",
+              "[non-keyed-forwarding][hgraph#2692]")
+    {
+        const bool follower_first = GENERATE(false, true);
+        CAPTURE(follower_first);
+        const auto peer = TSEndpointSchema::peered(ts_type<N>());
+        ForwardingWakeCounter wakes;
+        TSOutput producer{ts_type<N>()};
+        TSOutput relays{TSEndpointSchema::non_peered_list(ts_type<TSL<DynList>>(),
+                                                          TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer))};
+        TSOutput followers{TSEndpointSchema::non_peered_list(ts_type<DynList>(), peer)};
+        apply_delta(producer.view(MIN_ST), Value{Int{11}}.view());
+        auto relay_start = relays.view(MIN_ST);
+        relay_start.as_list().resize(1);
+        auto row_start = relay_start.indexed_child_at(0);
+        row_start.as_list().resize(1);
+        row_start.indexed_child_at(0).bind_forwarding_target(producer.view(MIN_ST));
+        auto follower_start = followers.view(MIN_ST);
+        follower_start.as_list().resize(1);
+        follower_start.indexed_child_at(0).bind_forwarding_target(row_start.indexed_child_at(0));
+        follower_start.indexed_child_at(0).subscribe(&wakes);
+
+        const auto now = MIN_ST + MIN_TD;
+        auto relay_view = relays.view(now);
+        auto rows = relay_view.as_list();
+        auto row = rows.at(0);
+        auto follower_view = followers.view(now);
+        auto follower_list = follower_view.as_list();
+        row.as_list().resize(0);
+        follower_list.resize(0);
+        if (follower_first)
+        {
+            follower_list.resize(1, TSLRegrowth::Keep);
+            CHECK(wakes.calls == 0);
+            REQUIRE(follower_list.at(0).valid());
+            CHECK(follower_list.at(0).value().checked_as<Int>() == 11);
+        }
+        rows.resize(0);
+        rows.resize(1, TSLRegrowth::Reset);
+        if (!follower_first) { follower_list.resize(1, TSLRegrowth::Keep); }
+
+        // The inner list never grows again: the reset alone ends the route.
+        CHECK(wakes.calls == 1);
+        CHECK_FALSE(follower_list.at(0).valid());
+        const auto later = now + MIN_TD;
+        apply_delta(producer.view(later), Value{Int{22}}.view());
+        CHECK(wakes.calls == 1);
+        CHECK_FALSE(followers.view(later).indexed_child_at(0).valid());
+        CHECK_FALSE(followers.view(later).modified());
+        follower_list.at(0).unsubscribe(&wakes);
+    }
+
+    TEST_CASE("A kept position withdraws an ended producer's value only after its relay changed",
               "[non-keyed-forwarding][hgraph#2692]")
     {
         // The position that is never cut is the reference for the kept one.
         const bool cut = GENERATE(false, true);
-        const bool move = GENERATE(false, true);
-        CAPTURE(cut, move);
+        enum class Change { None, Move, Clear };
+        const auto change = GENERATE(Change::None, Change::Move, Change::Clear);
+        CAPTURE(cut, change);
         const auto peer = TSEndpointSchema::peered(ts_type<N>());
         ForwardingWakeCounter wakes;
         TSOutput sibling{ts_type<N>()}, second{ts_type<N>()}, relay{peer};
@@ -523,16 +571,25 @@ namespace
         auto current = list.view(now);
         auto positions = current.as_list();
         if (cut) { positions.resize(1); }
-        if (move) { relay.view(now).bind_forwarding_target_sampled(second.view(now)); }
-        else { relay.view(now).clear_forwarding_target_sampled(); }
+        if (change == Change::Move) { relay.view(now).bind_forwarding_target_sampled(second.view(now)); }
+        if (change == Change::Clear) { relay.view(now).clear_forwarding_target_sampled(); }
         first.reset();
         if (cut) { positions.resize(2, TSLRegrowth::Keep); }
 
-        CHECK(wakes.calls == 1);
-        CHECK(current.modified());
         CHECK_FALSE(positions.at(1).valid());
-        // A relay's move to a vacant producer is no edit in the list's delta.
-        CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
+        if (change == Change::None)
+        {
+            // The end of a producer alone is quiet.
+            CHECK(wakes.calls == 0);
+            CHECK(positions.at(1).data_view().tracking().last_modified_time == MIN_ST);
+        }
+        else
+        {
+            CHECK(wakes.calls == 1);
+            CHECK(current.modified());
+            // A relay's move to a vacant producer is no edit in the list's delta.
+            CHECK(current.delta_value().equals(dynamic_list_delta<N>({}).view()));
+        }
         const auto later = now + MIN_TD;
         relay.view(later).bind_forwarding_target_sampled(sibling.view(later));
         CHECK(list.view(later).indexed_child_at(1).value().checked_as<Int>() == 4);

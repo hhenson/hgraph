@@ -451,12 +451,16 @@ TSData implementation families
     ``Keep``. Replacing a value, as ``Reset`` does for a returning position,
     also discards the positions already cut from the lists inside it; a later
     ``Keep`` on such an inner list brings back neither their values nor their
-    routes. A kept follower whose relay is still cut shows what the relay
-    showed, as a follower that was never cut does. It moves only if the relay
-    returns with another producer or is replaced. A kept dictionary position
-    also publishes the key-set edits made during its absence. If the old
-    producer ended meanwhile and the relay shows no value, the position wakes
-    its readers with the withdrawal. The list's own delta reports a relay's
+    routes. The routes end with the replacement itself, so a kept follower of
+    such a position withdraws then, not when the inner list grows. A kept
+    follower whose relay is still cut shows what the relay showed, as a
+    follower that was never cut does. It moves only if the relay returns with
+    another producer or is replaced. A kept dictionary position
+    also publishes the key-set edits made during its absence; a watcher of one
+    key wakes only if that key changed then. If the relay was cleared or moved
+    to a vacant producer, the position wakes its readers with the withdrawal,
+    also when the old producer has ended meanwhile. The end of the producer
+    alone wakes nobody, cut or not. The list's own delta reports a relay's
     move to a vacant producer as it does for a position that was never cut:
     the position is in neither ``removed`` nor ``modified``.
     Only positions still missing count as truncated. New positions start
