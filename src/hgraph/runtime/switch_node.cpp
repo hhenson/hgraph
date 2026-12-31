@@ -83,21 +83,42 @@ struct SwitchNodeContext {
   MemoryUtils::StorageLayout graph_slot_layout{};
 };
 
+// Two slots per switch, each holding the whole child layout, double the memory
+// with every nested switch. So only a branch without a nested graph of its own
+// is placed in the switch's fixed slots; any other allocates when it starts.
+[[nodiscard]] bool branch_owns_graph_storage(const SwitchBranch &branch) {
+  return branch.compose ||
+         std::ranges::any_of(
+             branch.spec.graph_builder.nodes(), [](const NodeBuilder &node) {
+               const auto *schema = node.type().schema();
+               return schema != nullptr &&
+                      schema->node_kind == NodeKind::Nested;
+             });
+}
+
 [[nodiscard]] MemoryUtils::StorageLayout
 switch_graph_slot_layout(const SwitchNodeSpec &spec) {
   MemoryUtils::StorageLayout layout{.size = 1, .alignment = 1};
-  const auto include_layout = [&](const SingleNestedGraphNodeSpec &branch) {
-    const auto branch_layout = branch.graph_builder.nested_storage_layout();
+  const auto include_layout = [&](const SwitchBranch &branch) {
+    if (branch.compose) {
+      return;
+    }
+    // Compiles the nested type of every precompiled branch while wiring: a
+    // graph that cannot be nested is refused here, and the copies made at
+    // activation start with the compiled type.
+    const auto branch_layout =
+        branch.spec.graph_builder.nested_storage_layout();
+    if (branch.owns_graph_storage) {
+      return;
+    }
     layout.size = std::max(layout.size, branch_layout.size);
     layout.alignment = std::max(layout.alignment, branch_layout.alignment);
   };
   for (const SwitchBranch &branch : spec.branches) {
-    if (!branch.compose) {
-      include_layout(branch.spec);
-    }
+    include_layout(branch);
   }
-  if (spec.default_branch.has_value() && !spec.default_branch->compose) {
-    include_layout(spec.default_branch->spec);
+  if (spec.default_branch.has_value()) {
+    include_layout(*spec.default_branch);
   }
   return layout;
 }
@@ -134,16 +155,21 @@ register_switch_node_context(SwitchNodeSpec spec, std::size_t storage_offset,
   const auto &context = *static_cast<const SwitchNodeContext *>(raw_context);
   const auto &storage = *MemoryUtils::cast<const SwitchNodeStorage>(
       MemoryUtils::advance(memory, context.storage_offset));
-  std::size_t count = 0;
+  NodeStorageMetrics result{.nested_graph_capacity = storage.graphs.size()};
   for (const GraphValue &graph : storage.graphs) {
-    if (graph.has_value()) {
-      ++count;
+    if (!graph.has_value()) {
+      continue;
+    }
+    ++result.nested_graph_count;
+    if (!graph.uses_external_storage()) {
+      // The fixed slots are part of the parent's plan; this graph is not.
+      const std::size_t bytes = graph.type().checked_plan().layout.size;
+      ++result.nested_graph_blocks;
+      result.dynamic_live_bytes += bytes;
+      result.dynamic_reserved_bytes += bytes;
     }
   }
-  return NodeStorageMetrics{
-      .nested_graph_count = count,
-      .nested_graph_capacity = storage.graphs.size(),
-  };
+  return result;
 }
 
 void visit_switch_children(const void *raw_context, const NodeBuilder &,
@@ -176,6 +202,19 @@ void visit_switch_children(const void *raw_context, const NodeBuilder &,
   return MemoryUtils::advance(view.data(),
                               context.graph_memory_offset +
                                   slot * context.graph_slot_stride);
+}
+
+[[nodiscard]] GraphValue make_branch_graph(const NodeView &view,
+                                           const SwitchNodeContext &context,
+                                           const SwitchBranch &branch,
+                                           const SingleNestedGraphNodeSpec &spec,
+                                           std::size_t slot) {
+  if (branch.owns_graph_storage) {
+    return spec.graph_builder.make_nested_graph(view.pointer());
+  }
+  return spec.graph_builder.make_nested_graph(
+      view.pointer(), switch_graph_memory(view, context, slot),
+      context.graph_slot_layout);
 }
 
 void bind_branch_inputs(const NodeView &view,
@@ -557,7 +596,7 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
 
   // This slot contains the graph retired on the previous switch. Its
   // stop phase has already completed, so it can now be destructed and
-  // the same fixed memory reused for the new branch.
+  // its slot reused for the new branch.
   if (storage.previous_slot.has_value() &&
       *storage.previous_slot != next_slot) {
     throw std::logic_error(
@@ -575,11 +614,8 @@ void activate_branch(const NodeView &view, const SwitchNodeContext &context,
   storage.specs[next_slot] = std::move(composed.spec);
   storage.composition_states[next_slot] = std::move(composed.composition_state);
   const auto &spec = storage.specs[next_slot];
-  storage.graphs[next_slot] = branch.compose
-      ? spec.graph_builder.make_nested_graph(view.pointer())
-      : spec.graph_builder.make_nested_graph(
-            view.pointer(), switch_graph_memory(view, context, next_slot),
-            context.graph_slot_layout);
+  storage.graphs[next_slot] =
+      make_branch_graph(view, context, branch, spec, next_slot);
 
   auto next = storage.graphs[next_slot].view();
   auto construction_rollback =
@@ -811,11 +847,8 @@ void prepare_switch_checkpoint(const NodeView &view, const NodeCheckpointState &
   storage.specs[saved.slot] = std::move(composed.spec);
   storage.composition_states[saved.slot] = std::move(composed.composition_state);
   const auto &spec = storage.specs[saved.slot];
-  storage.graphs[saved.slot] = branch->compose
-      ? spec.graph_builder.make_nested_graph(view.pointer())
-      : spec.graph_builder.make_nested_graph(
-            view.pointer(), switch_graph_memory(view, context, saved.slot),
-            context.graph_slot_layout);
+  storage.graphs[saved.slot] =
+      make_branch_graph(view, context, *branch, spec, saved.slot);
   storage.active_slot = saved.slot;
   storage.active_key = Value{saved.key.view()};
   storage.active_spec = &spec;
@@ -1068,6 +1101,13 @@ NodeBuilder switch_node(NodeTypeMetaData meta, SwitchNodeSpec spec) {
   NodeTypeDescriptor descriptor;
   descriptor.schema = std::move(meta);
 
+  for (SwitchBranch &branch : spec.branches) {
+    branch.owns_graph_storage = branch_owns_graph_storage(branch);
+  }
+  if (spec.default_branch.has_value()) {
+    spec.default_branch->owns_graph_storage =
+        branch_owns_graph_storage(*spec.default_branch);
+  }
   const MemoryUtils::StorageLayout graph_slot_layout =
       switch_graph_slot_layout(spec);
   const auto &graph_slot_plan =

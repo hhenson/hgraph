@@ -1,7 +1,7 @@
 // The ``switch_`` higher-order OPERATOR (lib/std/operators/higher_order.h).
 //
 // switch_ routes through ONE active child graph at a time, selected by its key
-// input. Two fixed graph-storage slots alternate: on a key change the inactive
+// input. Two graph-storage slots alternate: on a key change the inactive
 // slot is reused for the new branch and the old active branch is stopped, then
 // retained until its slot is reused by the following switch. The output samples
 // the new branch at switch time (the sampled-runtime contract; a deliberate
@@ -22,6 +22,7 @@
 #include <hgraph/runtime/checkpoint_codec.h>
 #include <hgraph/runtime/component_checkpoint.h>
 #include <hgraph/runtime/graph_checkpoint_coordinator.h>
+#include <hgraph/runtime/graph_diagnostics.h>
 #include <hgraph/runtime/nested_bindings.h>
 #include <hgraph/runtime/switch_node.h>
 #include <hgraph/types/graph_wiring.h>
@@ -39,12 +40,18 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <iostream>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace switch_repro
@@ -2878,7 +2885,8 @@ namespace
                                       const WiringPortRef &key,
                                       std::vector<std::size_t> &stored_counts,
                                       std::vector<std::uintptr_t> &active_addresses,
-                                      std::vector<NestedLifecycleSnapshot> *lifecycle = nullptr)
+                                      std::vector<NestedLifecycleSnapshot> *lifecycle = nullptr,
+                                      std::vector<bool> *in_place = nullptr)
     {
         const auto *input_schema = TypeRegistry::instance().un_named_tsb(
             {{"switch", switch_output.schema}, {"key", key.schema}});
@@ -2894,7 +2902,7 @@ namespace
         meta.valid_inputs = std::vector<std::size_t>{};
 
         NodeCallbacks callbacks;
-        callbacks.evaluate = [&stored_counts, &active_addresses, lifecycle](const NodeView &view, DateTime) {
+        callbacks.evaluate = [&stored_counts, &active_addresses, lifecycle, in_place](const NodeView &view, DateTime) {
             auto graph = view.graph();
             for (std::size_t i = 0; i < graph.node_count(); ++i)
             {
@@ -2908,6 +2916,14 @@ namespace
                     if (lifecycle != nullptr)
                     {
                         lifecycle->push_back(NestedLifecycleCounters::snapshot());
+                    }
+                    if (in_place != nullptr)
+                    {
+                        in_place->push_back(switch_view.child_graphs_use_in_place_storage());
+                        // Memory outside the fixed slots is reported as the node's own.
+                        const auto metrics = node.storage_metrics();
+                        CHECK(metrics.nested_graph_blocks ==
+                              (in_place->back() ? std::size_t{0} : switch_view.stored_graph_count()));
                     }
                     return;
                 }
@@ -3626,6 +3642,151 @@ namespace
         }
     };
 
+    // ``Depth`` switches, each inside a branch of the one around it. The switch
+    // at level ``stop`` takes its plain branch, the ones above it go one level
+    // deeper and add one: the result is ``value + Depth - stop``.
+    template <Int Level>
+    struct StopsAtLevel
+    {
+        static void eval(In<"stop", TS<Int>> stop, Out<TS<Int>> out) { out.set(Int{stop.value() == Level ? 1 : 0}); }
+    };
+
+    struct DeepSwitchStop
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>>, Port<TS<Int>> value)
+        {
+            return wire<AddConfigured<0>>(w, value);
+        }
+    };
+
+    template <Int Depth, bool InNestedGraph>
+    struct DeepSwitch;
+
+    template <Int Depth, bool InNestedGraph>
+    struct DeepSwitchDeeper
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> stop, Port<TS<Int>> value)
+        {
+            using Inner = DeepSwitch<Depth - 1, InNestedGraph>;
+            if constexpr (InNestedGraph) { return wire<AddConfigured<1>>(w, nested_<Inner>(w, stop, value)); }
+            else { return wire<AddConfigured<1>>(w, Inner::compose(w, stop, value)); }
+        }
+    };
+
+    template <Int Depth, bool InNestedGraph>
+    struct DeepSwitch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> stop, Port<TS<Int>> value)
+        {
+            if constexpr (Depth == 0) { return wire<NestedLifecycleNode>(w, value); }
+            else
+            {
+                auto key = wire<StopsAtLevel<Depth>>(w, stop);
+                std::vector<SwitchBranchGraph> branches{
+                    {Value{Int{1}}, compile_subgraph<DeepSwitchStop>(w)},
+                    {Value{Int{0}}, compile_subgraph<DeepSwitchDeeper<Depth, InNestedGraph>>(w)}};
+                return Port<void>{w, compiled::switch_(w, key.erased(), std::array{stop.erased(), value.erased()},
+                                                       std::move(branches))}
+                    .template as<TS<Int>>();
+            }
+        }
+    };
+
+    /** The bytes that each graph of ``DeepSwitch<Depth>`` asks for in one piece, by its depth. */
+    template <Int Depth, bool InNestedGraph>
+    std::vector<std::size_t> deep_switch_layouts()
+    {
+        return []<std::size_t... Level>(std::index_sequence<Level...>) {
+            return std::vector<std::size_t>{
+                compile_subgraph<DeepSwitch<static_cast<Int>(Level), InNestedGraph>>()
+                    .graph_builder.nested_storage_layout()
+                    .size...};
+        }(std::make_index_sequence<static_cast<std::size_t>(Depth) + 1>{});
+    }
+
+    /** A branch that holds a switch of its own. */
+    struct LifecycleInNestedSwitch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> value)
+        {
+            return Port<void>{w, compiled::switch_(w, value.erased(), std::array{value.erased()}, {},
+                                                   SwitchBranchGraph{{}, compile_subgraph<LifecycleBranch>(w)})}
+                .as<TS<Int>>();
+        }
+    };
+
+    /** Two equal branches: plain ones, or ones that hold a switch of their own. */
+    template <typename Branch>
+    struct AlternatingSwitch
+    {
+        static Port<TS<Int>> compose(Wiring &w, Port<TS<Int>> key, Port<TS<Int>> value)
+        {
+            std::vector<SwitchBranchGraph> branches{{Value{Int{0}}, compile_subgraph<Branch>(w)},
+                                                    {Value{Int{1}}, compile_subgraph<Branch>(w)}};
+            return Port<void>{w, compiled::switch_(w, key.erased(), std::array{value.erased()}, std::move(branches))}
+                .template as<TS<Int>>();
+        }
+    };
+
+    struct SwitchStorageRun
+    {
+        std::vector<std::size_t>    stored_counts;
+        std::vector<std::uintptr_t> active_addresses;
+        std::vector<bool>           in_place;
+    };
+
+    /** Run the switch that ``wire_switch`` makes from the key and the source.
+        The keys select one branch, another one and the first again. Checks that
+        each stopped ``NestedLifecycleNode`` lives until the switch after it. */
+    template <typename Key, typename WireSwitch>
+    SwitchStorageRun run_alternating_switch(WireSwitch wire_switch, const std::vector<std::optional<Key>> &keys,
+                                            const std::vector<std::optional<Int>> &source_values)
+    {
+        stdlib::register_standard_operators();
+        NestedLifecycleCounters::reset();
+
+        SwitchStorageRun                     result;
+        std::vector<NestedLifecycleSnapshot> lifecycle;
+        Wiring                               w;
+        auto key      = wire<stdlib::replay_impl, TS<Key>>(w, Str{"key"});
+        auto source   = wire<stdlib::replay_impl, TS<Int>>(w, Str{"source"});
+        Port<TS<Int>> switched = wire_switch(w, key, source);
+        wire_switch_storage_recorder(w, switched.erased(), key.erased(), result.stored_counts,
+                                     result.active_addresses, &lifecycle, &result.in_place);
+
+        GraphBuilder gb = std::move(w).finish();
+        set_replay_values(gb.global_state(), "key", keys);
+        set_replay_values(gb.global_state(), "source", source_values);
+        {
+            GraphExecutorBuilder eb;
+            eb.graph_builder(std::move(gb)).start_time(MIN_ST).end_time(MIN_ST + TimeDelta{10});
+            GraphExecutorValue ex = eb.make_executor();
+            ex.view().run();
+
+            CHECK(lifecycle == std::vector<NestedLifecycleSnapshot>{
+                                   {1, 1, 1, 0, 0},
+                                   {2, 2, 2, 1, 0},
+                                   {3, 2, 3, 2, 1},
+                               });
+        }
+        CHECK(NestedLifecycleCounters::snapshot() == NestedLifecycleSnapshot{3, 0, 3, 3, 3});
+        CHECK(result.stored_counts == std::vector<std::size_t>{1, 2, 2});
+        return result;
+    }
+
+    /** What a run holds with every one of ``Depth`` switches active: the plan
+        of the root graph and the live bytes that its nodes report. */
+    template <Int Depth, bool InNestedGraph>
+    std::size_t running_deep_switch_bytes()
+    {
+        GraphDiagnostics diagnostics;
+        CHECK_OUTPUT((eval_node_with_options<DeepSwitch<Depth, InNestedGraph>>(
+                         EvalNodeRunOptions{.observer = &diagnostics}, values<Int>(0), values<Int>(5))),
+                     values<Int>(5 + Depth));
+        const auto snapshot = diagnostics.snapshot();
+        return snapshot.planned_bytes + snapshot.peak_dynamic_live_bytes;
+    }
+
     EvalNodeRunOptions switch_run_window(std::size_t begin, std::size_t end)
     {
         return {.start_time = MIN_ST + MIN_TD * static_cast<Int>(begin),
@@ -4063,47 +4224,141 @@ TEST_CASE("switch_: switching back reuses the old slot with a fresh branch graph
 TEST_CASE("switch_: alternating branches reuse two fixed graph addresses")
 {
     using namespace hgraph;
+    const auto run = run_alternating_switch<Str>(
+        [](Wiring &w, Port<TS<Str>> key, Port<TS<Int>> source) {
+            return wire<stdlib::switch_>(
+                       w, key,
+                       stdlib::switch_cases({{Value{Str{"a"}}, fn<NestedLifecycleNode>()},
+                                             {Value{Str{"b"}}, fn<NestedLifecycleNode>()}}),
+                       source)
+                .as<TS<Int>>();
+        },
+        values<Str>(Str{"a"}, Str{"b"}, Str{"a"}), values<Int>(1, 2, 3));
+    // A plain branch keeps the switch's fixed memory and allocates no graph.
+    CHECK(run.in_place == std::vector<bool>{true, true, true});
+    REQUIRE(run.active_addresses.size() == 3);
+    CHECK(run.active_addresses[0] != run.active_addresses[1]);
+    CHECK(run.active_addresses[0] == run.active_addresses[2]);
+}
+
+TEST_CASE("switch_: a branch that holds a switch owns its storage and is retired like a plain one")
+{
+    using namespace hgraph;
+    // The source is held across both swaps: each new branch samples it.
+    const auto run = run_alternating_switch<Int>(&AlternatingSwitch<LifecycleInNestedSwitch>::compose,
+                                                 values<Int>(0, 1, 0), values<Int>(1, none, none));
+    CHECK(run.in_place == std::vector<bool>{false, false, false});
+}
+
+TEST_CASE("switch_node: a branch that holds a nested graph and a push source is refused while wiring")
+{
+    using namespace hgraph;
+    const auto *ts = ts_type<TS<Int>>();
+
+    PushSourceSender sender;
+    SwitchBranch     branch;
+    branch.key = Value{Int{1}};
+    branch.spec.graph_builder.add_node(capturing_push_source(*ts, sender));
+    const auto inner = compile_subgraph<LifecycleInNestedSwitch>();
+    for (const auto &node : inner.graph_builder.nodes()) { branch.spec.graph_builder.add_node(node); }
+    branch.spec.output_binding = NestedGraphOutputBinding{.source = {.node = 0}};
+
+    NodeTypeMetaData meta;
+    meta.input_schema  = TypeRegistry::instance().un_named_tsb({{"key", ts}});
+    meta.output_schema = ts;
+    SwitchNodeSpec spec;
+    spec.branches.push_back(std::move(branch));
+    CHECK_THROWS_WITH(switch_node(std::move(meta), std::move(spec)),
+                      Catch::Matchers::ContainsSubstring("do not support push source nodes"));
+}
+
+TEMPLATE_TEST_CASE_SIG("switch_: the storage layout of nested switches does not double with each level", "[switch]",
+                       ((bool InNestedGraph), InNestedGraph), false, true)
+{
+    using namespace hgraph;
+    const auto layouts = deep_switch_layouts<24, InNestedGraph>();
+    CAPTURE(layouts);
+
+    // What one graph asks for in one piece does not depend on what is below it.
+    CHECK(layouts[16] < 2 * layouts[8]);
+    CHECK(layouts[24] < 2 * layouts[8]);
+}
+
+TEMPLATE_TEST_CASE_SIG("switch_: the memory of running nested switches grows by the same step", "[switch]",
+                       ((bool InNestedGraph), InNestedGraph), false, true)
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+    const std::size_t at_8  = running_deep_switch_bytes<8, InNestedGraph>();
+    const std::size_t at_16 = running_deep_switch_bytes<16, InNestedGraph>();
+    const std::size_t at_24 = running_deep_switch_bytes<24, InNestedGraph>();
+    CAPTURE(at_8, at_16, at_24);
+    REQUIRE(at_16 > at_8);
+    REQUIRE(at_24 > at_16);
+    const std::size_t first  = at_16 - at_8;
+    const std::size_t second = at_24 - at_16;
+    CHECK(second <= first + first / 10);
+    CHECK(first <= second + second / 10);
+}
+
+TEMPLATE_TEST_CASE_SIG("switch_: 24 nested switches run, change at both ends and stop cleanly", "[switch]",
+                       ((bool InNestedGraph), InNestedGraph), false, true)
+{
+    using namespace hgraph;
     stdlib::register_standard_operators();
     NestedLifecycleCounters::reset();
 
-    std::vector<std::size_t>    stored_counts;
-    std::vector<std::uintptr_t> active_addresses;
-    std::vector<NestedLifecycleSnapshot> lifecycle;
-    Wiring                      w;
-    auto key = wire<stdlib::replay_impl, TS<Str>>(w, Str{"key"});
-    auto source = wire<stdlib::replay_impl, TS<Int>>(w, Str{"source"});
-    auto switched = wire<stdlib::switch_>(
-                        w, key,
-                        stdlib::switch_cases({{Value{Str{"a"}}, fn<NestedLifecycleNode>()},
-                                              {Value{Str{"b"}}, fn<NestedLifecycleNode>()}}),
-                        source)
-                        .as<TS<Int>>();
-    wire_switch_storage_recorder(w, switched.erased(), key.erased(), stored_counts,
-                                 active_addresses, &lifecycle);
+    // stop: 0 = through every switch, 1 = the innermost one takes its plain
+    // branch, 24 = the outermost one does.
+    CHECK_OUTPUT((eval_node<DeepSwitch<24, InNestedGraph>>(values<Int>(0, 1, 24, 1, 0, none),
+                                                           values<Int>(5, none, none, none, none, 7))),
+                 values<Int>(29, 28, 5, 28, 29, 31));
 
-    GraphBuilder gb = std::move(w).finish();
-    set_replay_values(gb.global_state(), "key",
-                      values<Str>(Str{"a"}, Str{"b"}, Str{"a"}));
-    set_replay_values(gb.global_state(), "source", values<Int>(1, 2, 3));
+    const auto counts = NestedLifecycleCounters::snapshot();
+    CHECK(counts.started == 2);
+    CHECK(counts.stopped == 2);
+    CHECK(counts.live == 0);
+    CHECK(counts.destroyed == counts.constructed);
+}
 
+// Explicitly selected; the ordinary gates do not run timing work:
+//   hgraph_unit_tests '[switch-benchmark]'
+// It uses nothing of the storage rule, so it also runs on a tree without it.
+TEST_CASE("switch_: the cost of a change of branch at every tick", "[.][switch-benchmark]")
+{
+    using namespace hgraph;
+    stdlib::register_standard_operators();
+
+    const auto cost = []<typename Branch>(std::type_identity<Branch>, std::size_t ticks) {
+        // The source ticks in every cycle, so that both runs evaluate one
+        // branch and record one output per tick; only the switching differs.
+        const std::vector<std::optional<Int>> source(ticks, Int{1});
+        const auto run = [&](Int period) {
+            std::vector<std::optional<Int>> keys;
+            keys.reserve(ticks);
+            for (std::size_t i = 0; i < ticks; ++i) { keys.emplace_back(static_cast<Int>(i) % period); }
+            double best = std::numeric_limits<double>::max();
+            for (int repetition = 0; repetition < 7; ++repetition)
+            {
+                const auto begin = std::chrono::steady_clock::now();
+                const auto output = eval_node<AlternatingSwitch<Branch>>(keys, source);
+                best = std::min(best, std::chrono::duration<double, std::nano>(
+                                          std::chrono::steady_clock::now() - begin).count());
+                REQUIRE(output.size() == ticks);
+                REQUIRE(std::ranges::all_of(output, [](const auto &value) { return value.has_value(); }));
+            }
+            return best;
+        };
+        // The same run with a key that ticks but keeps its value takes the
+        // harness, the branch evaluation and the recording out.
+        return (run(2) - run(1)) / static_cast<double>(ticks);
+    };
+    for (const std::size_t ticks : {std::size_t{20000}, std::size_t{40000}, std::size_t{80000}})
     {
-        GraphExecutorBuilder eb;
-        eb.graph_builder(std::move(gb)).start_time(MIN_ST).end_time(MIN_ST + TimeDelta{10});
-        GraphExecutorValue ex = eb.make_executor();
-        ex.view().run();
-
-        CHECK(lifecycle == std::vector<NestedLifecycleSnapshot>{
-                               {1, 1, 1, 0, 0},
-                               {2, 2, 2, 1, 0},
-                               {3, 2, 3, 2, 1},
-                           });
+        std::cout << "switch_ change of branch, " << ticks << " ticks: plain "
+                  << cost(std::type_identity<CountBranch>{}, ticks) << " ns, holding a switch "
+                  << cost(std::type_identity<LifecycleInNestedSwitch>{}, ticks) << " ns\n";
     }
-
-    REQUIRE(stored_counts == std::vector<std::size_t>{1, 2, 2});
-    REQUIRE(active_addresses.size() == 3);
-    CHECK(active_addresses[0] != active_addresses[1]);
-    CHECK(active_addresses[0] == active_addresses[2]);
-    CHECK(NestedLifecycleCounters::snapshot() == NestedLifecycleSnapshot{3, 0, 3, 3, 3});
 }
 
 TEST_CASE("switch_: reload_on_ticked rebuilds the branch on every key tick")

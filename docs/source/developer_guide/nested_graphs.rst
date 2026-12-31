@@ -143,11 +143,14 @@ Three artifacts, one per phase:
   ``NestedGraphOutputBinding``) and boundary schemas. Produced once at wiring
   time; owned by the nested node's (interned, program-lifetime) context. This is
   the C++ realisation of the RFC's *child-graph template*.
-- **Child graph instance** (runtime): a ``GraphValue`` created in caller-owned
-  memory by the external-storage overload of ``make_nested_graph``. ``nested_``
-  owns exactly one planned region; ``switch_`` owns two fixed regions (one
-  active and one stopped previous instance); keyed operators own stable dynamic
-  slots. There is no separate instance class — per-instance state is the
+- **Child graph instance** (runtime): a ``GraphValue``, constructed in one of
+  two ways. The external-storage overload of ``make_nested_graph`` places it in
+  memory that the operator owns: the one planned region of ``nested_``, the two
+  fixed regions of ``switch_`` (one active and one stopped previous instance),
+  or a stable dynamic slot of a keyed operator. The overload without external
+  memory lets the ``GraphValue`` allocate and own its storage: ``switch_``
+  branches that hold a nested graph, and deferred ``switch_`` and ``map_``
+  children. There is no separate instance class — per-instance state is the
   operator's own storage struct.
 
 
@@ -157,11 +160,12 @@ Storage sizing and lifetime
 ``GraphBuilder::nested_storage_layout()`` returns the exact size and alignment
 of one child graph, including its runtime header, nodes, node state, inputs and
 outputs. Nested operators use that layout rather than allowing ``GraphValue``
-to allocate its payload independently:
+to allocate its payload independently, except where noted below:
 
 - ``nested_`` adds one raw child region to the node's ``StoragePlan``;
 - ``switch_`` adds an array of two raw regions, each using the maximum size and
-  alignment of all possible branches;
+  alignment of the branches that hold no nested graph of their own (see
+  "Nested switches" below);
 - ``map_`` and ``mesh_`` compute one stable slot layout containing the entry
   header followed by an aligned child region. Capacity growth appends blocks,
   preserving every existing entry and graph address;
@@ -175,13 +179,45 @@ key count at wiring time, but it knows the exact cost of each instance and
 allocates capacity in blocks rather than once per entry and once per graph.
 Vectors and hash indexes still grow dynamically; the pre-allocation guarantee
 covers graph/node payloads and stable key slots, not an unbounded key set's
-bookkeeping. A deferred ``switch_`` branch or deferred ``map_`` child is the
+bookkeeping. A deferred ``switch_`` branch or deferred ``map_`` child is an
 explicit exception: its node and endpoint layout is unknown until activation, so
 its ``GraphValue`` owns that activation's storage. ``switch_`` still alternates
 active and retired children through two slots, ``map_`` still keeps stable entry
 slots mirroring its key set or dynamic list, and both stop a child before
-destroying or replacing it. Precompiled ``switch_`` branches and ``map_``
-children retain their fixed in-place regions.
+destroying or replacing it. Precompiled ``map_`` children, and precompiled
+``switch_`` branches that hold no nested graph, retain their fixed in-place
+regions.
+
+**Nested switches** (hgraph#2690). Two regions per switch, each as large as the
+largest branch, double the plan with every switch inside a branch of a switch:
+24 levels asked for 61 GB in one allocation. A branch whose graph contains a
+node of kind ``Nested`` therefore takes no part in the fixed regions. Its
+``GraphValue`` allocates the branch's storage when the branch starts and
+releases it when the slot is reused, exactly as for a deferred branch. The
+A/B protocol, and with it the readability of the retired branch, is unchanged.
+``switch_node`` decides this once per branch
+(``SwitchBranch::owns_graph_storage``). A plain branch is placed as before; a
+branch that owns its storage pays one graph allocation and one release per
+activation. Its bytes are reported as the switch's dynamic bytes, not in the
+parent's plan.
+
+This bounds the fixed memory that is asked for up front, and the memory of a
+chain that has started once: both grow linearly with the nesting depth. It is
+no such bound for every running graph. Each switch retains its stopped branch
+until its next switch, and that branch retains what its own switches held. When
+the switches of a chain change or reload independently, both slots of a level
+can hold a populated subtree, so the retained memory can exceed one chain and
+in the worst case doubles with each level that did so. Only branches that ran
+are ever held.
+
+No other nested node multiplies its child's layout in its own:
+
+- ``nested_``, ``try_except_`` (with or without error capture) and the ordered
+  fold over a fixed list embed one copy of one child per node, so their layouts
+  add up. ``component`` is wired into its parent graph and has no region;
+- ``map_``, ``mesh_``, the TSL map, ``reduce`` and the dynamic ordered reduce
+  hold only their slot-store headers. The child layout is the stride of slot
+  blocks that are allocated at run time for the keys or positions in use.
 
 Logical removal and physical erase are deliberately separate. Logical removal
 clears forwarding/output bindings and stops the child while all producers are
@@ -1105,7 +1141,9 @@ ts…)``).
   all.
 - **Runtime** (``runtime/switch_node.{h,cpp}``, on the shared
   ``nested_bindings`` helpers): two caller-owned graph-memory slots are
-  allocated once, each sized and aligned for the largest branch. On a key
+  allocated once, each sized and aligned for the largest branch that holds no
+  nested graph; a branch that holds one owns its storage while it occupies its
+  slot (see "Nested switches" above). On a key
   change (or any key tick with ``reload_on_ticked`` exposed as
   ``switch_cases(...).reload()``), the inactive slot is reused for the new
   branch (else the default, else a runtime error), the active branch is stopped,
@@ -1193,8 +1231,8 @@ ts…)``).
 - **Lifecycle**: switching away stops the child ``GraphValue`` but preserves
   its storage as the previous instance. The next switch destroys that previous
   instance and constructs the new branch in the same slot. Switching back
-  therefore creates fresh per-branch state (pinned by test) without allocating
-  another graph block. Node stop stops the active child; normal node-storage
+  therefore creates fresh per-branch state (pinned by test); for a branch
+  without a nested graph it allocates no graph block. Node stop stops the active child; normal node-storage
   disposal destroys both slots. The output resolver discovers the schema by
   compiling the first branch (``resolve_default_types`` on the overloads).
 - ``switch_(key, cases, *ts, **kwargs)`` takes any number of positional
@@ -1549,8 +1587,9 @@ does not retain the pairwise ``C*C`` specificity relation: selection finds a
 provisional greatest match and then verifies it against the other matches by
 walking immutable Bundle parent links.  The child payload follows the ordinary
 ``switch_`` A/B protocol unchanged: exactly two in-place regions are reserved,
-both sized and aligned for the largest compiled branch.  The stopped previous
-child remains in one region while the newly selected child occupies the other;
+both sized and aligned for the largest compiled branch without a nested graph
+(a branch that holds one owns its storage).  The stopped previous child remains
+in one slot while the newly selected child occupies the other;
 no child payload region is reserved per dispatch case.
 
 ``typing.Union[TS[A], TS[B]]`` overload parameters expand into two ordinary
