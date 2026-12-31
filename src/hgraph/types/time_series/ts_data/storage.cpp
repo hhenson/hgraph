@@ -148,8 +148,6 @@ namespace hgraph
                 const auto producer = link.producer_view();
                 TimeSeriesReference shown;
                 if (link.producer_output().bound()) { shown = TimeSeriesReference{link.producer_output()}; }
-                const auto *relay = target_link_storage(link.target_view());
-                if (relay && !relay->tracks_producer()) { relay = nullptr; }
                 link.state_.retained_route.reset(new TSInputTargetRetainedRoute{
                     .target = TimeSeriesReference{link.target_output()},
                     .producer = std::move(shown),
@@ -159,10 +157,9 @@ namespace hgraph
                     .sampled = link.state_.sampled_binding,
                     .writes_parent = link.state_.writes_parent_output,
                     .producer_notified = link.state_.producer_notified,
-                    .had_value = producer.valid() && producer.has_current_value(),
-                    .relay_withdrawals = relay ? relay->state_.withdrawals : 0});
+                    .had_value = producer.valid() && producer.has_current_value()});
                 auto &route = *link.state_.retained_route;
-                if (link.producer_output().bound()) { route.witness.watch(link.producer_output(), now); }
+                route.witness.watch(link.structural_ops().followed_endpoint(link), link.producer_output(), now);
                 link.retain_seen_keys(route, now);
             });
         }
@@ -174,62 +171,94 @@ namespace hgraph
             });
         }
 
-        void TSInputTargetRetainedWitness::watch(const TSOutputHandle &source, DateTime now)
+        TSInputTargetRetainedWitness::~TSInputTargetRetainedWitness()
         {
-            source.data_view().subscribe(this);
-            producer = source;
-            cut_time = now;
+            if (relay != nullptr) { relay->structural_ops().followers_list(*relay).remove(this); }
         }
 
-        void TSInputTargetRetainedWitness::release() noexcept
+        void TSInputTargetRetainedWitness::watch(TSInputTargetLinkStorage *endpoint, const TSOutputHandle &source,
+                                                 DateTime now)
         {
-            if (producer.bound())
-            {
-                const auto source = producer.data_view();
-                if (source.valid() && source.tracking().observers.contains(this)) { source.unsubscribe(this); }
-            }
-            producer.reset();
-        }
-
-        void TSInputTargetRetainedWitness::notify(DateTime time)
-        {
-            // The route is of no use after its cycle, but a cut position can
-            // keep it until the list is written again.
-            if (time > cut_time) { release(); }
-            else if (producer.bound() && producer.data_view().tracking().cleared_at(time)) { cleared = true; }
+            hold(source, now);
+            schema = source.schema();
+            if (endpoint != nullptr) { endpoint->structural_ops().followers_list(*endpoint).add(this); }
+            relay = endpoint;
         }
 
         namespace
         {
-            [[nodiscard]] const TSInputTargetLinkStorage *followed_relay(const TimeSeriesReference &target)
+            /** Ask ``witness``, and then those of the stopped relays that it leads through. */
+            template <typename Test>
+            [[nodiscard]] bool any_stopped_witness(const TSInputTargetRetainedWitness &witness, const Test &test) noexcept
             {
-                if (!target.has_output()) { return nullptr; }
-                const auto *relay = target_link_storage(target.target_output().data_view());
-                return relay && relay->tracks_producer() ? relay : nullptr;
+                const auto next = [](const TSInputTargetRetainedWitness &from) -> const TSInputTargetRetainedWitness * {
+                    return from.relay != nullptr && from.relay->stopped_route()
+                               ? &from.relay->state_.retained_route->witness
+                               : nullptr;
+                };
+                // A saved view can close a cycle of stopped links. The trailing
+                // cursor ends the walk there; growth of the cycle itself throws.
+                const auto *current = &witness;
+                const auto *trailing = current;
+                for (bool advance = false; current != nullptr; advance = !advance)
+                {
+                    // What a relay heard in an earlier cycle was before this cut.
+                    if (current->time == witness.time && test(*current)) { return true; }
+                    current = next(*current);
+                    if (advance) { trailing = next(*trailing); }
+                    if (current == trailing) { break; }
+                }
+                return false;
             }
         }
 
-        bool withdrawn_since_cut(const TSInputTargetRetainedRoute &route)
+        void TSInputTargetRetainedWitness::notify(DateTime when)
         {
-            // A saved view can close a cycle of stopped links. The trailing
-            // cursor ends the walk there; growth of the cycle itself throws.
-            const auto *current = &route;
-            const auto *trailing = current;
-            for (bool advance = false;; advance = !advance)
-            {
-                if (current->witness.cleared) { return true; }
-                const auto *relay = followed_relay(current->target);
-                if (!relay) { return false; }
-                if (relay->state_.withdrawals != current->relay_withdrawals) { return true; }
-                if (!relay->stopped_route()) { return false; }
-                current = relay->state_.retained_route.get();
-                if (advance)
-                {
-                    const auto *behind = followed_relay(trailing->target);
-                    trailing = behind ? behind->state_.retained_route.get() : nullptr;
-                }
-                if (current == trailing) { return false; }
-            }
+            // The route is of no use after its cycle, but a cut position can
+            // keep it until the list is written again.
+            TSInputTargetHeldProducer::notify(when);
+            if (withdrawn || !producer.bound() || !producer.data_view().tracking().cleared_at(when)) { return; }
+            // A stopped relay does not pass on that its own way to the producer
+            // ended. A clear after that no longer reaches this link.
+            withdrawn = !any_stopped_witness(
+                *this, [](const TSInputTargetRetainedWitness &each) { return !each.producer.bound(); });
+        }
+
+        void TSInputTargetRetainedWitness::producer_changed(TSInputTargetLinkProducerMove &move)
+        {
+            if (move.time > time) { release(); return; }
+            const auto next = project_link_producer(schema, relay->producer_output());
+            if (next.same_as(producer)) { return; }
+            // A withdrawal was told before, and has released the producer.
+            left_quietly = left_quietly || producer.bound();
+            hold(next, time);
+        }
+
+        void TSInputTargetRetainedWitness::producer_left(bool value_withdrawn) noexcept
+        {
+            withdrawn = withdrawn || value_withdrawn;
+            left_quietly = left_quietly || (!value_withdrawn && producer.bound());
+            release();
+        }
+
+        void TSInputTargetRetainedWitness::endpoint_expired() noexcept
+        {
+            // The evidence of a stopped relay goes with it.
+            producer_left(withdrawn_since_cut());
+            auto *endpoint = std::exchange(relay, nullptr);
+            endpoint->structural_ops().followers_list(*endpoint).remove(this);
+        }
+
+        void TSInputTargetRetainedWitness::endpoint_relocated(const TSInputTargetLinkStorage &,
+                                                              TSInputTargetLinkStorage &endpoint) noexcept
+        {
+            relay = &endpoint;
+        }
+
+        bool TSInputTargetRetainedWitness::withdrawn_since_cut() const noexcept
+        {
+            return any_stopped_witness(*this,
+                                       [](const TSInputTargetRetainedWitness &each) { return each.withdrawn; });
         }
 
         namespace
@@ -239,11 +268,11 @@ namespace hgraph
                 if (!link.stopped_route()) { return; }
                 if (link.state_.retained_route->time != now || !link.state_.retained_route->target.has_output())
                 {
-                    // Without a relay, the end of the producer ends the target.
-                    const auto &stale = *link.state_.retained_route;
-                    const bool cleared = stale.time == now && stale.had_value && stale.witness.cleared;
-                    link.discard_retained_route(now);
-                    if (cleared) { link.record_target_modified(now); }
+                    // The followed endpoint, a relay or the producer itself,
+                    // has ended. Report what was withdrawn before that.
+                    const bool source_ended = link.state_.retained_route->time == now;
+                    const bool withdrawn = link.discard_retained_route(now, source_ended);
+                    if (source_ended && withdrawn) { link.record_lost_value(now); }
                     return;
                 }
                 const auto kept = std::move(link.state_.retained_route);
@@ -257,7 +286,11 @@ namespace hgraph
                 const auto target = route.target.target_output().view(now);
                 const auto *relay = target_link_storage(target.data_view());
                 if (relay && !relay->tracks_producer()) { relay = nullptr; }
-                const auto prior = route.producer.has_output() ? route.producer.target_output() : TSOutputHandle{};
+                // A relay can lose its way to a producer that lives on. That is
+                // as quiet as the end of the producer.
+                const bool detached = route.witness.left_quietly && !route.witness.withdrawn_since_cut();
+                const auto prior = !detached && route.producer.has_output() ? route.producer.target_output()
+                                                                            : TSOutputHandle{};
 
                 // A relay below another cut is stopped, not moved. Until it
                 // returns, show what it showed, as a follower that was never
@@ -269,7 +302,7 @@ namespace hgraph
                     stopped->followed = true;
                     if (stopped->producer.has_output())
                     {
-                        shown = project_link_producer(target.data_view(), stopped->producer.target_output());
+                        shown = project_link_producer(target.data_view().schema(), stopped->producer.target_output());
                     }
                 }
                 else if (relay) { shown = keyed_link_producer(target.data_view()); }
@@ -279,7 +312,7 @@ namespace hgraph
                 // so the route does. Its end alone is quiet, as for a link that
                 // was never cut, and drops the link's own record.
                 const bool ended = route.had_value && !prior.bound();
-                const bool lost_value = ended && relay && withdrawn_since_cut(route);
+                const bool lost_value = ended && relay && route.witness.withdrawn_since_cut();
                 if (ended && !lost_value) { link.structural_ops().clear_transition(link); }
                 if (relay && (lost_value || !prior.same_as(shown)))
                 {

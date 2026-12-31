@@ -571,7 +571,7 @@ namespace hgraph::detail
             auto &storage = structural_storage(owner);
             if (retain_structural_target)
             {
-                owner.count_withdrawal(modified_time);
+                owner.tell_withdrawal(modified_time);
                 auto &transition = ensure_structural_transition(owner);
                 if (transition.modified_time != modified_time &&
                     transition.modified_time != MIN_DT && !transition.sampled_current &&
@@ -1558,7 +1558,6 @@ namespace hgraph::detail
         tracks_structure = std::exchange(other.tracks_structure, false);
         tracks_key = std::exchange(other.tracks_key, false);
         producer_notified = std::exchange(other.producer_notified, false);
-        withdrawals = other.withdrawals;
         retained_route = std::move(other.retained_route);
         observed_index = std::move(other.observed_index);
         if (producer().bound())
@@ -2418,32 +2417,60 @@ namespace hgraph::detail
         return state_.retained_route != nullptr && !bound();
     }
 
-    void TSInputTargetLinkStorage::count_withdrawal(DateTime time)
+    void TSInputTargetLinkStorage::tell_producer_left(bool withdrawn)
+    {
+        structural_ops_->followers_list(*this).for_each([&](SlotObserver *observer) {
+            static_cast<TSInputTargetEndpointFollower *>(observer)->producer_left(withdrawn);
+        });
+    }
+
+    void TSInputTargetLinkStorage::tell_withdrawal(DateTime time)
     {
         // Followers of a vacant producer heard nothing of the change. If it
         // was cleared in this cycle, they heard of that.
         const auto producer = producer_view();
         if (producer.valid() && (producer.has_current_value() || producer.tracking().cleared_at(time)))
         {
-            ++state_.withdrawals;
+            tell_producer_left(true);
         }
     }
 
-    void TSInputTargetLinkStorage::discard_retained_route(DateTime now)
+    namespace
     {
-        if (!state_.retained_route) { return; }
+        /** Whether dropping ``route`` at ``now`` withdraws the value it showed.
+            An old producer that has already ended withdraws nothing here,
+            unless its value was withdrawn before that. */
+        [[nodiscard]] bool route_withdraws(const TSInputTargetRetainedRoute &route, bool leaves_producer)
+        {
+            return route.had_value && ((leaves_producer && route.producer.has_output()) ||
+                                       route.witness.withdrawn_since_cut());
+        }
+    }  // namespace
+
+    bool TSInputTargetLinkStorage::discard_retained_route(DateTime now, bool source_ended)
+    {
+        if (!state_.retained_route) { return false; }
         const auto &route = *state_.retained_route;
         const bool followed = route.followed && now != MIN_DT && !bound();
-        // An old producer that has already ended withdraws nothing here,
-        // unless its value was withdrawn before that.
-        if (now != MIN_DT && route.time == now && route.had_value &&
-            (route.producer.has_output() || withdrawn_since_cut(route)))
-        {
-            ++state_.withdrawals;
-        }
+        const bool current = now != MIN_DT && route.time == now;
+        const bool withdrawn = current && route_withdraws(route, !source_ended);
+        if (current && route.had_value) { tell_producer_left(withdrawn); }
         structural_ops_->clear_transition(*this);
         state_.retained_route.reset();
-        if (followed) { structural_ops_->producer_changed(*this, now); }
+        // The end of an endpoint is quiet for the links behind it.
+        if (followed) { structural_ops_->producer_changed(*this, source_ended && !withdrawn ? MIN_DT : now); }
+        return withdrawn;
+    }
+
+    void TSInputTargetLinkStorage::record_lost_value(DateTime now)
+    {
+        record_target_modified(now);
+        if (!tracks_keyed_producer()) { return; }
+        // The key set has a clock and observers of its own.
+        const auto &transition = structural_storage(*this).structural_transition;
+        if (!transition || !transition->key_set_requested) { return; }
+        structural_record_key_set_modified(*this, now);
+        transition->key_set_tracking.observers.notify_keys(now);
     }
 
     namespace
@@ -2567,8 +2594,17 @@ namespace hgraph::detail
         if (!adopts_declared_view && !state_.target.same_as(target)) { clear_declared_source_view(); }
         invalidate_sampled_delta();
         const auto previous_producer = producer_output();
-        // No producer is left to count this from, but a follower may still be cut.
-        if (lost_value) { ++state_.withdrawals; }
+        // Detaching reports nothing without a producer, but a follower may
+        // still be cut and must learn of the withdrawal.
+        if (lost_value) { tell_producer_left(true); }
+        // A saved view can rebind a stopped link, which has no producer either.
+        if (const auto *route = state_.retained_route.get();
+            route != nullptr && sampled && route->time == modified_time)
+        {
+            const bool leaves = route->producer.has_output() &&
+                                !route->producer.target_output().same_as(forwarding_producer_for(target));
+            if (route_withdraws(*route, leaves)) { tell_producer_left(true); }
+        }
         // A route change can happen inside the producer's own dispatch.
         // Re-registering its observers would lose the pending tick. Only
         // move the follower registration, leaving the active paths intact.
@@ -3163,12 +3199,12 @@ namespace hgraph::detail
     {
         const auto *link = target_link_storage(view);
         if (link == nullptr || !link->tracks_producer()) { return {}; }
-        return project_link_producer(view, link->producer_output());
+        return project_link_producer(view.schema(), link->producer_output());
     }
 
-    TSOutputHandle project_link_producer(const TSDataView &view, const TSOutputHandle &producer) noexcept
+    TSOutputHandle project_link_producer(const TSValueTypeMetaData *schema, const TSOutputHandle &producer) noexcept
     {
-        if (producer.bound() && view.schema() != nullptr && view.schema()->kind == TSTypeKind::TSS &&
+        if (producer.bound() && schema != nullptr && schema->kind == TSTypeKind::TSS &&
             producer.schema() != nullptr && producer.schema()->kind == TSTypeKind::TSD)
         {
             const auto data = producer.data_view();

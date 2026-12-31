@@ -1,37 +1,48 @@
 #ifndef HGRAPH_CPP_TS_DATA_RETAINED_BINDINGS_H
 #define HGRAPH_CPP_TS_DATA_RETAINED_BINDINGS_H
 
-#include <hgraph/types/time_series/ts_output/base_view.h>
+#include "../ts_input/impl/held_producer.h"
+
+#include <hgraph/types/time_series/ts_input/target_link_structural_state.h>
 #include <hgraph/types/time_series_reference.h>
 #include <hgraph/types/value/value_hash.h>
 
 #include <ankerl/unordered_dense.h>
 
-#include <cstdint>
-
 namespace hgraph::detail
 {
-    struct TSInputTargetLinkStorage;
-
-    /** Stands in for a stopped link at the producer it showed. The producer
-        can clear and end before the link returns, and nothing else would
-        still know of the clear. While it is subscribed, an evaluation that
-        defers its writes records them for the returning link too. */
-    struct TSInputTargetRetainedWitness final : Notifiable
+    /** Stands in for a stopped link during the cycle of the cut: at the
+        producer it showed, and in the follower list of its relay. It hears
+        what the link would have heard, in the same order. A clear, a move or
+        an end can each precede the others, and all of them can precede the
+        return of the link. While it is subscribed, an evaluation that defers
+        its writes records them for the returning link too. */
+    struct TSInputTargetRetainedWitness final : TSInputTargetEndpointFollower, TSInputTargetHeldProducer
     {
         TSInputTargetRetainedWitness() noexcept = default;
-        TSInputTargetRetainedWitness(const TSInputTargetRetainedWitness &) = delete;
-        TSInputTargetRetainedWitness &operator=(const TSInputTargetRetainedWitness &) = delete;
-        ~TSInputTargetRetainedWitness() override { release(); }
+        ~TSInputTargetRetainedWitness() override;
 
-        void watch(const TSOutputHandle &producer, DateTime now);
-        void release() noexcept;
-        void notify(DateTime time) override;
-        void source_invalidated(const TSDataTracking *) noexcept override { producer.reset(); }
+        void watch(TSInputTargetLinkStorage *endpoint, const TSOutputHandle &source, DateTime now);
+        void notify(DateTime when) override;
+        void producer_changed(TSInputTargetLinkProducerMove &move) override;
+        void producer_left(bool value_withdrawn) noexcept override;
+        void endpoint_expired() noexcept override;
+        void endpoint_relocated(const TSInputTargetLinkStorage &previous,
+                                TSInputTargetLinkStorage &endpoint) noexcept override;
 
-        TSOutputHandle producer{};
-        DateTime       cut_time{MIN_DT};
-        bool           cleared{false};
+        /** Whether the value that the link showed was withdrawn since the cut:
+            its producer cleared, or a relay moved, was cleared or was replaced
+            while it still led there. The end of a producer or of a relay is
+            none of these. A stopped relay passes a move on only when it
+            returns, so this also asks the relays that are stopped. */
+        [[nodiscard]] bool withdrawn_since_cut() const noexcept;
+
+        TSInputTargetLinkStorage  *relay{nullptr};
+        const TSValueTypeMetaData *schema{nullptr};
+        bool                       withdrawn{false};
+        /** The relay lost its way to a producer that lived on: an endpoint
+            between them ended. */
+        bool left_quietly{false};
     };
 
     /** The route of a forwarding link that a list cut stopped. The link owns
@@ -51,8 +62,6 @@ namespace hgraph::detail
         bool     writes_parent{false};
         bool     producer_notified{false};
         bool     had_value{false};
-        /** ``TSInputTargetLinkState::withdrawals`` of the followed relay at the cut. */
-        std::uint32_t relay_withdrawals{0};
         /** The net key-set edits of this cycle at the cut, unless a deferral
             scope had still to publish them. Growth replays only what changed
             after them. */
@@ -64,12 +73,6 @@ namespace hgraph::detail
         bool     visiting{false};
         TSInputTargetRetainedWitness witness{};
     };
-
-    /** Whether the value that ``route`` showed was withdrawn since the cut:
-        its producer cleared, or a relay moved, was cleared or was replaced.
-        The end of a producer alone is none of these. A stopped relay learns
-        of a move only when it returns, so this also asks what it follows. */
-    [[nodiscard]] bool withdrawn_since_cut(const TSInputTargetRetainedRoute &route);
 
     /** Record the route of each live forwarding link below ``root``, before a cut stops it. */
     void retain_bindings(const TSDataView &root, DateTime now);

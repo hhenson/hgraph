@@ -32,17 +32,17 @@ namespace hgraph::detail
             auto &storage = forwarding_storage(owner);
             if (retain_structural_target)
             {
-                owner.count_withdrawal(modified_time);
+                owner.tell_withdrawal(modified_time);
                 // P4: anchor the record at the first move of the cycle; later
                 // moves only change the current producer.
                 auto &record = storage.move_record;
                 if (!record) { record = std::make_unique<TSInputTargetLinkForwardingStorage::MoveRecord>(); }
-                if (record->modified_time != modified_time)
+                if (record->time != modified_time)
                 {
                     // A withdrawal stamp only describes its own cycle. Do
                     // not carry it into a new anchor as a value timestamp.
-                    if (record->modified_time != MIN_DT && !record->sampled_current &&
-                        owner.tracking.last_modified_time == record->modified_time &&
+                    if (record->time != MIN_DT && !record->sampled_current &&
+                        owner.tracking.last_modified_time == record->time &&
                         !owner.producer_view().has_current_value())
                     {
                         owner.tracking.last_modified_time = MIN_DT;
@@ -64,22 +64,22 @@ namespace hgraph::detail
         {
             static const TSOutputHandle empty{};
             const auto &record = forwarding_storage(owner).move_record;
-            return record != nullptr ? record->previous_producer : empty;
+            return record != nullptr ? record->producer : empty;
         }
 
         [[nodiscard]] TSDataView forwarding_previous_target_view(
             const TSInputTargetLinkStorage &owner) noexcept
         {
             const auto &record = forwarding_storage(owner).move_record;
-            return record != nullptr ? record->previous_producer.data_view() : TSDataView{};
+            return record != nullptr ? record->producer.data_view() : TSDataView{};
         }
 
         [[nodiscard]] bool forwarding_transition_active(
             const TSInputTargetLinkStorage &owner) noexcept
         {
             const auto &record = forwarding_storage(owner).move_record;
-            return record != nullptr && record->modified_time != MIN_DT &&
-                   owner.tracking.last_modified_time == record->modified_time;
+            return record != nullptr && record->time != MIN_DT &&
+                   owner.tracking.last_modified_time == record->time;
         }
 
         [[nodiscard]] bool forwarding_sampled_transition(
@@ -93,7 +93,7 @@ namespace hgraph::detail
             const TSInputTargetLinkStorage &owner) noexcept
         {
             const auto &record = forwarding_storage(owner).move_record;
-            return record != nullptr ? record->modified_time : MIN_DT;
+            return record != nullptr ? record->time : MIN_DT;
         }
 
         /** P6: the cycle ends where it began — the record is dropped and the
@@ -104,8 +104,8 @@ namespace hgraph::detail
         {
             auto &storage = forwarding_storage(owner);
             const auto &producer = owner.producer_output();
-            if (!storage.move_record || storage.move_record->modified_time != time ||
-                !storage.move_record->previous_producer.same_as(producer))
+            if (!storage.move_record || storage.move_record->time != time ||
+                !storage.move_record->producer.same_as(producer))
             {
                 return false;
             }
@@ -131,8 +131,8 @@ namespace hgraph::detail
             if (!record) { record = std::make_unique<TSInputTargetLinkForwardingStorage::MoveRecord>(); }
             // A record left by an earlier cycle names a prior producer this
             // cycle never moved from; a sample must not replay it (T6).
-            if (record->modified_time != modified_time) { record->clear(); }
-            record->modified_time = modified_time;
+            if (record->time != modified_time) { record->clear(); }
+            record->time = modified_time;
             record->sampled_current = sampled;
         }
 
@@ -201,11 +201,11 @@ namespace hgraph::detail
                                                       DateTime time)
     {
         const auto &record = forwarding_storage(owner).move_record;
-        if (record == nullptr || record->modified_time != time || !record->previous_producer.bound())
+        if (record == nullptr || record->time != time || !record->producer.bound())
         {
             return false;
         }
-        return record->previous_producer.view(time).valid();
+        return record->producer.view(time).valid();
     }
 
     void forwarding_suppress_unpublished_withdrawal(TSInputTargetLinkStorage &owner,
@@ -219,51 +219,22 @@ namespace hgraph::detail
         }
     }
 
-    TSInputTargetLinkForwardingStorage::MoveRecord::~MoveRecord() { clear(); }
-
-    void TSInputTargetLinkForwardingStorage::MoveRecord::notify(DateTime time)
-    {
-        // The prior producer is no longer needed for cancellation. Its
-        // next tick must not erase the distinction between a withdrawal
-        // stamp and a value tick on the link that stopped showing it.
-        if (time > modified_time) { release_previous(); }
-    }
-
-    void TSInputTargetLinkForwardingStorage::MoveRecord::source_invalidated(
-        const TSDataTracking *) noexcept
-    {
-        previous_producer.reset();
-    }
-
     void TSInputTargetLinkForwardingStorage::MoveRecord::begin(
         const TSInputTargetLinkStorage &owner, DateTime move_time) noexcept
     {
-        if (modified_time == move_time) { return; }
+        if (time == move_time) { return; }
         clear();
-        const auto &prior = owner.producer_output();
-        if (prior.bound()) { prior.data_view().subscribe(this); }
-        previous_producer = prior;
-        modified_time = move_time;
+        hold(owner.producer_output(), move_time);
         prior_link_time = owner.tracking.last_modified_time;
         prior_sample_time = owner.last_sample_time;
         prior_producer_notified = owner.state_.producer_notified;
         sampled_current = false;
     }
 
-    void TSInputTargetLinkForwardingStorage::MoveRecord::release_previous() noexcept
-    {
-        if (previous_producer.bound())
-        {
-            const auto prior = previous_producer.data_view();
-            if (prior.valid() && prior.tracking().observers.contains(this)) { prior.unsubscribe(this); }
-        }
-        previous_producer.reset();
-    }
-
     void TSInputTargetLinkForwardingStorage::MoveRecord::clear() noexcept
     {
-        release_previous();
-        modified_time = MIN_DT;
+        release();
+        time = MIN_DT;
         prior_link_time = MIN_DT;
         prior_sample_time = MIN_DT;
         prior_producer_notified = false;

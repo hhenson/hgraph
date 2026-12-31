@@ -462,9 +462,11 @@ TSData implementation families
     edit of that evaluation. If the relay was cleared, replaced or moved to a
     vacant producer, or the producer itself was cleared, the position wakes its
     readers with the withdrawal, also when the producers involved end after
-    that. The end of a producer alone wakes nobody, cut or not. For this the
-    stopped link keeps one subscription on its old producer during the cycle
-    of the cut. The list's own delta reports a relay's
+    that. The end of a producer or of a relay alone wakes nobody, cut or not,
+    and a clear that comes after the relay ended no longer reaches the
+    position. For this the stopped link has a stand-in during the cycle of the
+    cut: it subscribes to the old producer and joins the relay's follower list,
+    so it hears these events in their order. The list's own delta reports a relay's
     move to a vacant producer as it does for a position that was never cut:
     the position is in neither ``removed`` nor ``modified``.
     Only positions still missing count as truncated. New positions start

@@ -3619,14 +3619,14 @@ TEST_CASE("keeping a forwarding dictionary publishes key edits made during the c
   const auto *dict = schema_descriptor<CopyInner>::ts_meta();
   const auto *schema = TypeRegistry::instance().tsl(dict);
   const Value seven{Int{7}}, eight{Int{8}}, nine{Int{9}};
-  Watcher set_watcher, seven_watcher, eight_watcher, nine_watcher;
-  TSOutput producer{dict};
-  copy_put(producer.data_view(), 7, 11, t1);
+  Watcher position_watcher, set_watcher, seven_watcher, eight_watcher, nine_watcher;
+  std::optional<TSOutput> producer{std::in_place, dict};
+  copy_put(producer->data_view(), 7, 11, t1);
   TSOutput output{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
   auto start = output.view(t1);
   start.as_list().resize(1);
   auto first = start.indexed_child_at(0);
-  first.bind_forwarding_target(producer.view(t1));
+  first.bind_forwarding_target(producer->view(t1));
   auto first_dict = first.as_dict();
   auto first_keys = first_dict.key_set();
   REQUIRE(first_keys.last_modified_time() == t1);
@@ -3645,10 +3645,10 @@ TEST_CASE("keeping a forwarding dictionary publishes key edits made during the c
     watch(seven, seven_watcher);
     watch(eight, eight_watcher);
     watch(nine, nine_watcher);
-    if (before) { copy_put(producer.data_view(), 8, 22, t2); }
+    if (before) { copy_put(producer->data_view(), 8, 22, t2); }
     CHECK(eight_watcher.calls == (before ? 1 : 0));
     list.resize(0);
-    if (during) { copy_put(producer.data_view(), 9, 33, t2); }
+    if (during) { copy_put(producer->data_view(), 9, 33, t2); }
     CHECK(nine_watcher.calls == 0);
     list.resize(1, TSLRegrowth::Keep);
 
@@ -3682,14 +3682,14 @@ TEST_CASE("keeping a forwarding dictionary publishes key edits made during the c
     const bool cut = GENERATE(false, true);
     const bool restored = GENERATE(false, true);
     CAPTURE(cut, restored);
-    copy_put(producer.data_view(), 8, 22, t1);
-    REQUIRE(producer.view(t2).begin_mutation(t2).invalidate());
+    copy_put(producer->data_view(), 8, 22, t1);
+    REQUIRE(producer->view(t2).begin_mutation(t2).invalidate());
     // A watched key wakes once in a cycle, and the clear wakes them all.
     // Only a watcher that joins after the clear can hear of the return.
     watch(seven, seven_watcher);
     watch(eight, eight_watcher);
     if (cut) { list.resize(0); }
-    if (restored) { copy_put(producer.data_view(), 7, 33, t2); }
+    if (restored) { copy_put(producer->data_view(), 7, 33, t2); }
     if (cut) { list.resize(1, TSLRegrowth::Keep); }
 
     auto child = list.at(0);
@@ -3701,6 +3701,27 @@ TEST_CASE("keeping a forwarding dictionary publishes key edits made during the c
     CHECK(eight_watcher.calls == 0);
     keys.data_view().unsubscribe_key(eight.view(), &eight_watcher);
     keys.data_view().unsubscribe_key(seven.view(), &seven_watcher);
+  }
+
+  SECTION("a clear before the producer ends") {
+    // The position that is never cut is the reference for the kept one.
+    const bool cut = GENERATE(false, true);
+    CAPTURE(cut);
+    first.subscribe(&position_watcher);
+    first_keys.subscribe(&set_watcher);
+    watch(seven, seven_watcher);
+    if (cut) { list.resize(0); }
+    REQUIRE(producer->view(t2).begin_mutation(t2).invalidate());
+    producer.reset();
+    if (cut) { list.resize(1, TSLRegrowth::Keep); }
+
+    CHECK_FALSE(list.at(0).valid());
+    CHECK(position_watcher.calls == 1);
+    CHECK(set_watcher.calls == 1);
+    CHECK(seven_watcher.calls == 1);
+    first_keys.data_view().unsubscribe_key(seven.view(), &seven_watcher);
+    first_keys.unsubscribe(&set_watcher);
+    first.unsubscribe(&position_watcher);
   }
 }
 

@@ -39,6 +39,11 @@ namespace hgraph::detail
         void on_clear() final {}
 
         virtual void producer_changed(TSInputTargetLinkProducerMove &move) = 0;
+        /** The endpoint leaves the producer that it showed. ``withdrawn``: this
+            withdraws a value, or a clear of this cycle. Called before
+            ``producer_changed``, also by a stopped endpoint. A live follower
+            learns the same from its own subscription. */
+        virtual void producer_left(bool withdrawn) noexcept { static_cast<void>(withdrawn); }
         /** The endpoint ends, or its content is replaced; the follower leaves its list. */
         virtual void endpoint_expired() noexcept = 0;
         /** The endpoint's storage moved; the registration moved with its list. */

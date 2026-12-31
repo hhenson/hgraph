@@ -284,10 +284,6 @@ namespace hgraph::detail
         // A route change can stamp the link at the producer's edit time.
         // Only a notification on this subscription witnesses the edit.
         bool producer_notified{false};
-        /** Counts the values that a move, a clear or a replacement of this
-            link withdrew. The end of a producer does not count, and does not
-            reset it. A follower that was cut compares it on its return. */
-        std::uint32_t withdrawals{0};
         // A list cut stopped this route without replacing its position.
         // Replacement cancels revival even if the link storage is reused.
         std::unique_ptr<TSInputTargetRetainedRoute, TSInputTargetRetainedRouteDelete> retained_route{};
@@ -369,11 +365,17 @@ namespace hgraph::detail
         /** Whether a list cut stopped this link and its position has not
             been replaced or bound since. */
         [[nodiscard]] bool stopped_route() const noexcept;
+        /** Tell the followers that this link leaves the producer it showed. */
+        void tell_producer_left(bool withdrawn);
         /** Called before a sampled change at ``time`` drops the producer. */
-        void count_withdrawal(DateTime time);
-        /** The position was replaced: forget the route. Followers that were
-            kept while this link was stopped move away from it at ``now``. */
-        void discard_retained_route(DateTime now);
+        void tell_withdrawal(DateTime time);
+        /** Forget the route: the position was replaced, or, with
+            ``source_ended``, the endpoint that it followed has ended. Followers
+            that were kept while this link was stopped leave it at ``now``.
+            Returns whether a value was withdrawn. */
+        bool discard_retained_route(DateTime now, bool source_ended = false);
+        /** Publish the withdrawal of a value whose source has since ended. */
+        void record_lost_value(DateTime now);
         /** ``shown`` is what a relay that is itself still stopped showed. */
         void resume_retained_route(const TSValueTypeMetaData &schema, const TSOutputView &output,
                                    const TSOutputHandle *shown = nullptr);
@@ -514,7 +516,7 @@ namespace hgraph::detail
     /** The producer of a keyed link, projected to the supplied endpoint schema. */
     [[nodiscard]] HGRAPH_EXPORT TSOutputHandle keyed_link_producer(const TSDataView &view) noexcept;
     /** ``producer`` as the link endpoint ``view`` shows it: a set endpoint shows a dictionary's keys. */
-    [[nodiscard]] TSOutputHandle project_link_producer(const TSDataView &view, const TSOutputHandle &producer) noexcept;
+    [[nodiscard]] TSOutputHandle project_link_producer(const TSValueTypeMetaData *schema, const TSOutputHandle &producer) noexcept;
     [[nodiscard]] TSInputTargetLinkStorage *mutable_target_link_storage(const TSDataView &view);
     /** Target-link trie/observer bytes reachable through an input-shaped TSData tree. */
     [[nodiscard]] DynamicStorageMetrics input_target_link_dynamic_storage_metrics(
