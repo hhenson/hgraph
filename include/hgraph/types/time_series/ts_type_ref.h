@@ -15,8 +15,8 @@ namespace hgraph
     struct TSDataOps;
     struct TSParentLink;
 
-    // 35: indexed resize takes a regrowth policy.
-    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 35;
+    // 36: a target link owns the route that a list cut stopped.
+    inline constexpr std::uint16_t TS_DATA_OPS_ABI_VERSION = 36;
 
     class HGRAPH_CLASS_EXPORT TSRoleTypeRef
     {

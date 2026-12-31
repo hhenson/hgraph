@@ -3,36 +3,36 @@
 
 #include <hgraph/types/time_series_reference.h>
 
-#include <unordered_map>
-
 namespace hgraph::detail
 {
-    /** Routes of stopped forwarding children in a growing list's retained tail.
-        Only a live ownership walk can consume a route. Its key is never dereferenced. */
-    class RetainedBindings
+    /** The route of a forwarding link that a list cut stopped. The link owns
+        it, so every list above the link, and every link that follows it, reads
+        the same state whichever list was cut or grows first. */
+    struct TSInputTargetRetainedRoute
     {
-      public:
-        void remember(const TSDataView &root);
-        void revive(const TSDataView &root, TSLRegrowth mode, DateTime now);
-        [[nodiscard]] bool empty() const noexcept { return routes_.empty(); }
-        void clear() noexcept { routes_.clear(); }
-        [[nodiscard]] DynamicStorageMetrics dynamic_storage_metrics() const noexcept;
-
-      private:
-        struct Route
-        {
-            TimeSeriesReference target;
-            // The endpoint may follow another producer while we are stopped.
-            TimeSeriesReference producer;
-            DateTime sample_time;
-            DateTime producer_time;
-            bool sampled;
-            bool writes_parent;
-            bool producer_notified;
-            bool had_value;
-        };
-        std::unordered_map<const void *, Route> routes_;
+        TimeSeriesReference target;
+        // What the link showed. The endpoint may follow another producer
+        // while the link is stopped.
+        TimeSeriesReference producer;
+        /** The cut's cycle. Only growth in the same cycle can use the route. */
+        DateTime time{MIN_DT};
+        DateTime sample_time{MIN_DT};
+        DateTime producer_time{MIN_DT};
+        bool     sampled{false};
+        bool     writes_parent{false};
+        bool     producer_notified{false};
+        bool     had_value{false};
+        /** A kept follower shows ``producer`` through this stopped link. */
+        bool     followed{false};
+        /** On the relay chain that growth is walking. */
+        bool     visiting{false};
     };
+
+    /** Record the route of each live forwarding link below ``root``, before a cut stops it. */
+    void retain_bindings(const TSDataView &root, DateTime now);
+    /** Reconnect the links below ``root`` that a cut in this cycle stopped.
+        A link that is still below another cut keeps its route. */
+    void revive_bindings(const TSDataView &root, DateTime now);
 }  // namespace hgraph::detail
 
 #endif  // HGRAPH_CPP_TS_DATA_RETAINED_BINDINGS_H

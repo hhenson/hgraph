@@ -3555,6 +3555,133 @@ TEST_CASE("keeping an outer list respects a nested reset through a saved view") 
   CHECK_FALSE(later.modified());
 }
 
+TEST_CASE("keeping nested lists restores a route whichever list is cut or grows first (hgraph#2692)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  const auto *inner = schema_descriptor<TSL<TS<Int>>>::ts_meta();
+  const auto *outer = TypeRegistry::instance().tsl(inner);
+  for (bool inner_cut_first : {false, true}) {
+    for (bool inner_grows_first : {false, true}) {
+      CAPTURE(inner_cut_first, inner_grows_first);
+      TSOutput producer{inner->element_ts()};
+      TSOutput output{TSEndpointSchema::non_peered_list(outer,
+          TSEndpointSchema::non_peered_list(inner, TSEndpointSchema::peered(inner->element_ts())))};
+      apply_delta(producer.view(t1), Value{Int{11}}.view());
+      auto start = output.view(t1);
+      start.as_list().resize(1);
+      auto row = start.indexed_child_at(0);
+      row.as_list().resize(1);
+      row.indexed_child_at(0).bind_forwarding_target(producer.view(t1));
+      REQUIRE(row.indexed_child_at(0).valid());
+
+      auto current = output.view(t2);
+      auto rows = current.as_list();
+      auto saved = rows.at(0);
+      auto positions = saved.as_list();
+      if (inner_cut_first) { positions.resize(0); }
+      rows.resize(0);
+      if (!inner_cut_first) { positions.resize(0); }
+      if (inner_grows_first) {
+        positions.resize(1, TSLRegrowth::Keep);
+        // The outer list still holds the position back.
+        CHECK_FALSE(positions.at(0).forwarding_bound());
+      }
+      rows.resize(1, TSLRegrowth::Keep);
+      if (!inner_grows_first) { positions.resize(1, TSLRegrowth::Keep); }
+
+      REQUIRE(positions.at(0).forwarding_bound());
+      REQUIRE(positions.at(0).valid());
+      CHECK(positions.at(0).value().checked_as<Int>() == 11);
+      CHECK(positions.at(0).last_modified_time() == t1);
+      apply_delta(producer.view(t3), Value{Int{22}}.view());
+      auto later = output.view(t3);
+      CHECK(later.modified());
+      CHECK(later.indexed_child_at(0).indexed_child_at(0).value().checked_as<Int>() == 22);
+    }
+  }
+}
+
+TEST_CASE("resetting an outer position discards what an inner list had cut (hgraph#2692)") {
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
+  const auto *inner = schema_descriptor<TSL<TS<Int>>>::ts_meta();
+  const auto *outer = TypeRegistry::instance().tsl(inner);
+  for (bool forwarding : {false, true}) {
+    CAPTURE(forwarding);
+    TSOutput producer{inner->element_ts()};
+    TSOutput output = forwarding
+        ? TSOutput{TSEndpointSchema::non_peered_list(outer,
+              TSEndpointSchema::non_peered_list(inner, TSEndpointSchema::peered(inner->element_ts())))}
+        : TSOutput{outer};
+    apply_delta(producer.view(t1), Value{Int{11}}.view());
+    auto start = output.view(t1);
+    start.as_list().resize(1);
+    auto row = start.indexed_child_at(0);
+    row.as_list().resize(1);
+    if (forwarding) { row.indexed_child_at(0).bind_forwarding_target(producer.view(t1)); }
+    else { apply_delta(row.indexed_child_at(0), Value{Int{11}}.view()); }
+    REQUIRE(row.indexed_child_at(0).valid());
+
+    auto current = output.view(t2);
+    auto rows = current.as_list();
+    auto before = rows.at(0);
+    before.as_list().resize(0);
+    rows.resize(0);
+    rows.resize(1, TSLRegrowth::Reset);
+    auto after = rows.at(0);
+    after.as_list().resize(1, TSLRegrowth::Keep);
+    CHECK_FALSE(after.indexed_child_at(0).valid());
+    if (forwarding) {
+      CHECK_FALSE(after.indexed_child_at(0).forwarding_bound());
+      apply_delta(producer.view(t3), Value{Int{22}}.view());
+      CHECK_FALSE(output.view(t3).modified());
+    }
+  }
+}
+
+TEST_CASE("keeping a forwarding dictionary publishes key edits made during the cut (hgraph#2692)") {
+  struct Watcher final : Notifiable {
+    void notify(DateTime) override { ++calls; }
+    int calls{0};
+  };
+  const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD;
+  const auto *dict = schema_descriptor<CopyInner>::ts_meta();
+  const auto *schema = TypeRegistry::instance().tsl(dict);
+  for (bool edited : {false, true}) {
+    CAPTURE(edited);
+    Watcher watcher;
+    TSOutput producer{dict};
+    copy_put(producer.data_view(), 7, 11, t1);
+    TSOutput output{TSEndpointSchema::non_peered_list(schema, TSEndpointSchema::peered(dict))};
+    auto start = output.view(t1);
+    start.as_list().resize(1);
+    auto first = start.indexed_child_at(0);
+    first.bind_forwarding_target(producer.view(t1));
+    auto first_dict = first.as_dict();
+    auto first_keys = first_dict.key_set();
+    REQUIRE(first_keys.last_modified_time() == t1);
+    first_keys.subscribe(&watcher);
+
+    auto current = output.view(t2);
+    auto list = current.as_list();
+    list.resize(0);
+    if (edited) { copy_put(producer.data_view(), 8, 22, t2); }
+    list.resize(1, TSLRegrowth::Keep);
+    auto child = list.at(0);
+    auto child_dict = child.as_dict();
+    auto keys = child_dict.key_set();
+    CHECK(child_dict.contains(Value{Int{8}}.view()) == edited);
+    CHECK(keys.modified() == edited);
+    CHECK(keys.last_modified_time() == (edited ? t2 : t1));
+    CHECK(keys.delta_value().has_value() == edited);
+    CHECK(watcher.calls == (edited ? 1 : 0));
+    if (edited) {
+      auto set = keys.as_set();
+      CHECK(set.was_added(Value{Int{8}}.view()));
+      CHECK_FALSE(set.was_added(Value{Int{7}}.view()));
+    }
+    keys.unsubscribe(&watcher);
+  }
+}
+
 TEST_CASE("keeping a forwarding dictionary restores its producer only while it is alive") {
   const DateTime t1 = MIN_ST, t2 = t1 + MIN_TD, t3 = t2 + MIN_TD;
   const auto *dict = schema_descriptor<CopyInner>::ts_meta();

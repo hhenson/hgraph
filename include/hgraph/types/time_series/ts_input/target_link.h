@@ -41,6 +41,13 @@ namespace hgraph::detail
         void operator()(TSInputTargetObservedIndex *index) const noexcept;
     };
 
+    /** What a list cut keeps of a forwarding link that it stopped. */
+    struct TSInputTargetRetainedRoute;
+    struct TSInputTargetRetainedRouteDelete
+    {
+        void operator()(TSInputTargetRetainedRoute *route) const noexcept;
+    };
+
     /**
      * An active dictionary path's subscription to its own key, held for as
      * long as the path is active. A producer notifies its observers once per
@@ -279,7 +286,7 @@ namespace hgraph::detail
         bool producer_notified{false};
         // A list cut stopped this route without replacing its position.
         // Replacement cancels revival even if the link storage is reused.
-        bool retained_route{false};
+        std::unique_ptr<TSInputTargetRetainedRoute, TSInputTargetRetainedRouteDelete> retained_route{};
         /** Observing nodes by tracking record. Built at the first source
             invalidation, so n invalidations cost n lookups rather than n trie
             walks; entries are checked on use. */
@@ -355,9 +362,21 @@ namespace hgraph::detail
         void unbind(DateTime evaluation_time = MIN_DT);
         void unbind_structural(DateTime modified_time, bool sampled_input = false);
         void unbind_noexcept() noexcept;
-        void discard_retained_route() noexcept;
-        void resume_retained_route(const TSValueTypeMetaData &schema, const TSOutputView &output);
-        void resume_moved_route(const TSValueTypeMetaData &schema, const TSOutputView &relay, DateTime now);
+        /** Whether a list cut stopped this link and its position has not
+            been replaced or bound since. */
+        [[nodiscard]] bool stopped_route() const noexcept;
+        /** The position was replaced: forget the route. Followers that were
+            kept while this link was stopped move away from it at ``now``. */
+        void discard_retained_route(DateTime now);
+        /** ``shown`` is what a relay that is itself still stopped showed. */
+        void resume_retained_route(const TSValueTypeMetaData &schema, const TSOutputView &output,
+                                   const TSOutputHandle *shown = nullptr);
+        /** ``lost_value``: the link showed a value whose producer has ended,
+            so the withdrawal has no prior producer to witness it. */
+        void resume_moved_route(const TSValueTypeMetaData &schema, const TSOutputView &relay, DateTime now,
+                                const TSOutputHandle *shown = nullptr, bool lost_value = false);
+        /** Publish a key-set edit that the producer made while this link was stopped. */
+        void replay_key_set_edit(DateTime now);
         /** Unbind a link whose graph stops at ``time``. What it showed stays on
             record for the rest of that cycle, so a consumer that moved away
             from it reports its change against that. */
@@ -468,7 +487,8 @@ namespace hgraph::detail
         void set_structural_ops(const TSInputTargetLinkStructuralOps &structural_ops) noexcept;
         enum class BindMode { Replay, QuietReplay, Current, Sample, Resume, ResumeSample };
         bool bind_impl(const TSValueTypeMetaData &schema, const TSOutputView &output,
-                       DateTime modified_time, BindMode mode);
+                       DateTime modified_time, BindMode mode, const TSOutputHandle *shown = nullptr,
+                       bool lost_value = false);
         void detach_target(bool retain_structural_target, DateTime modified_time);
         bool sample_producer(DateTime modified_time);
 
@@ -485,6 +505,8 @@ namespace hgraph::detail
     [[nodiscard]] HGRAPH_EXPORT const TSInputTargetLinkStorage *target_link_storage(const TSDataView &view) noexcept;
     /** The producer of a keyed link, projected to the supplied endpoint schema. */
     [[nodiscard]] HGRAPH_EXPORT TSOutputHandle keyed_link_producer(const TSDataView &view) noexcept;
+    /** ``producer`` as the link endpoint ``view`` shows it: a set endpoint shows a dictionary's keys. */
+    [[nodiscard]] TSOutputHandle project_link_producer(const TSDataView &view, const TSOutputHandle &producer) noexcept;
     [[nodiscard]] TSInputTargetLinkStorage *mutable_target_link_storage(const TSDataView &view);
     /** Target-link trie/observer bytes reachable through an input-shaped TSData tree. */
     [[nodiscard]] DynamicStorageMetrics input_target_link_dynamic_storage_metrics(

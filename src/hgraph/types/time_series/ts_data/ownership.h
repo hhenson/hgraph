@@ -62,8 +62,10 @@ namespace hgraph::detail
             on an owner that was not valid before this evaluation. */
         bool (*discard_contents)(const void *, void *, DateTime, bool publish_replacement) = nullptr;
         /** Some leaves retain private history across standalone invalidation.
-            A replacement may require their next delta to start a new history. */
-        void (*discard_child_history)(const void *, void *, DateTime now, bool publish_replacement) noexcept = nullptr;
+            A replacement may require their next delta to start a new history.
+            A growing list's cut positions and a stopped link's route are such
+            history: neither may return after the replacement. */
+        void (*discard_child_history)(const void *, void *, DateTime now, bool publish_replacement) = nullptr;
         /** Reconstruct pre-cycle published membership on a restored scratch clone
             before running ``invalidate_replaced_value`` for a retired child checkpoint. */
         void (*prepare_retired_clone)(const void *, const void *source, void *scratch, DateTime cycle_time) = nullptr;

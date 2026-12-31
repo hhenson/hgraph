@@ -153,10 +153,20 @@ namespace hgraph::ts_data_plan_factory_detail
                 {
                     modified_snapshot_->reset_end = 0;
                     modified_snapshot_->cleared_links.clear();
-                    modified_snapshot_->bindings.clear();
                 }
                 delta_time_ = modified_time;
                 previous_size_ = this->size();
+            }
+
+            /** Positions cut in this window belong to a value that is being
+                replaced. Growth, whatever its policy, clears them. */
+            void discard_retained(DateTime now)
+            {
+                // An older window destroys its tail before the list can grow.
+                if (delta_time_ != now || size() >= retained_size()) { return; }
+                if (!modified_snapshot_) { modified_snapshot_ = std::make_unique<ModifiedSnapshot>(); }
+                modified_snapshot_->reset_begin = size();
+                modified_snapshot_->reset_end = retained_size();
             }
 
             void discard_contents(DateTime now)
@@ -184,13 +194,7 @@ namespace hgraph::ts_data_plan_factory_detail
                         }
                     }
                 }
-                if (size() < retained_size())
-                {
-                    if (!modified_snapshot_) { modified_snapshot_ = std::make_unique<ModifiedSnapshot>(); }
-                    modified_snapshot_->reset_begin = size();
-                    modified_snapshot_->reset_end = retained_size();
-                }
-                if (modified_snapshot_) { modified_snapshot_->bindings.clear(); }
+                discard_retained(delta_time_);
                 truncate_to(0);
             }
 
@@ -455,15 +459,8 @@ namespace hgraph::ts_data_plan_factory_detail
                     // owned containers. Plain values need no saved state.
                     if (element_type_.role() == TypeRole::Output)
                     {
-                        detail::RetainedBindings fresh;
-                        auto &bindings = modified_snapshot_ ? modified_snapshot_->bindings : fresh;
                         for (auto i = size; i < this->size(); ++i)
-                            bindings.remember(TSDataView{element_type_, child_memory(i)});
-                        if (!fresh.empty())
-                        {
-                            modified_snapshot_ = std::make_unique<ModifiedSnapshot>();
-                            modified_snapshot_->bindings = std::move(fresh);
-                        }
+                            detail::retain_bindings(TSDataView{element_type_, child_memory(i)}, delta_time());
                     }
                     truncate_to(size);
                 }
@@ -485,7 +482,6 @@ namespace hgraph::ts_data_plan_factory_detail
                     result.reserved_bytes += sizeof(cache) + (cache.visible.capacity() + cache.published.capacity()) * sizeof(std::size_t);
                     result.live_bytes += cache.cleared_links.size();
                     result.reserved_bytes += cache.cleared_links.capacity();
-                    result += cache.bindings.dynamic_storage_metrics();
                     result += cache.slots.dynamic_storage_metrics();
                 }
                 const auto *ops = element_type_.ops();
@@ -525,7 +521,6 @@ namespace hgraph::ts_data_plan_factory_detail
                 std::vector<std::size_t> visible{};
                 std::vector<std::size_t> published{};
                 std::vector<std::uint8_t> cleared_links{};
-                detail::RetainedBindings bindings{};
                 bool                     valid{false};
                 // Retained before the last whole-owner reset: clear on revival.
                 std::size_t              reset_begin{0};
@@ -613,14 +608,16 @@ namespace hgraph::ts_data_plan_factory_detail
                 auto size_rollback = UnwindCleanupGuard([&] { live_size_ = static_cast<std::int64_t>(old_size); });
                 // By default a returning position is a new member (#2448).
                 // Keep leaves the child untouched, including any earlier edits
-                // in this window. Whole-owner resets above still apply.
-                if (regrowth == TSLRegrowth::Reset || (modified_snapshot_ && !modified_snapshot_->bindings.empty()))
+                // in this window. Whole-owner resets above still apply. A link
+                // holds its own route: an outer list may have stopped it, so
+                // only the walk can tell whether there is one to restore.
+                if (regrowth == TSLRegrowth::Reset || element_type_.role() == TypeRole::Output)
                 {
                     for (std::size_t index = old_size; index < std::min(size, old_extent); ++index)
                     {
                         TSDataView child{element_type_, child_memory(index)};
-                        if (modified_snapshot_) { modified_snapshot_->bindings.revive(child, regrowth, delta_time()); }
                         if (regrowth == TSLRegrowth::Reset) { detail::invalidate_replaced_value(child, delta_time()); }
+                        else { detail::revive_bindings(child, delta_time()); }
                     }
                 }
                 if (modified_snapshot_ && !modified_snapshot_->slots.empty())
@@ -839,6 +836,9 @@ namespace hgraph::ts_data_plan_factory_detail
                     .discard_contents = [](const void *, void *memory, DateTime now, bool) {
                         storage(memory).discard_contents(now);
                         return true;
+                    },
+                    .discard_child_history = [](const void *, void *memory, DateTime now, bool) {
+                        storage(memory).discard_retained(now);
                     },
                     .cancel_child_modified = &dynamic_cancel_child_modified,
                 };

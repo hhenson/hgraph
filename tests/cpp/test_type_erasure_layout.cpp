@@ -100,7 +100,8 @@ TEST_CASE("current type-erasure records retain their baseline layouts")
     // ABI 33 adds the set removal lookup by key.
     // ABI 34 adds moved_delta_to_python_impl (hgraph#2620).
     // ABI 35 changes the indexed resize callback without changing its size.
-    static_assert(TS_DATA_OPS_ABI_VERSION == 35);
+    // ABI 36 changes the target-link record, not this table.
+    static_assert(TS_DATA_OPS_ABI_VERSION == 36);
     using ResizeFn = void (*)(const void *, void *, std::size_t, DateTime, TSLRegrowth);
     static_assert(std::is_same_v<decltype(IndexedTSDataOps::resize_impl), ResizeFn>);
     static_assert(sizeof(TSWDataOps) == sizeof(TSDataOps) + 18 * sizeof(void *),
