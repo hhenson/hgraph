@@ -351,16 +351,12 @@ def test_a_field_of_any_type_holds_an_unseen_subclass_of_a_class_beside_it(extra
         _received(Envelope(LateRate(4, 5), {"n": 3}) if extra_first else Envelope({"n": 3}, LateRate(4, 5)))
 
 
-@pytest.mark.parametrize("tp, wrap", [
-    pytest.param(lambda h: h, lambda x: x, id="bare"),
-    pytest.param(lambda h: list[h], lambda x: [x], id="list"),
-    pytest.param(lambda h: tuple[h, ...], lambda x: (x,), id="tuple"),
-    pytest.param(lambda h: list[tuple[h, ...]], lambda x: [(x,)], id="nested"),
-])
-def test_an_attribute_with_a_new_class_at_each_read_succeeds(tp, wrap):
+@pytest.mark.parametrize("shape", ["bare", "tuple", "dict", "list", "nested"])
+def test_an_attribute_with_a_new_class_at_each_read_succeeds(shape):
     """Single-pass scalar conversion does not loop on a dynamic property that
     synthesises a fresh class on each read; the node receives the value."""
     Holder = _class(extra=object)
+    Outer = _class(holder=Holder)
     reads = 0
 
     class DynamicAttr:
@@ -371,17 +367,32 @@ def test_an_attribute_with_a_new_class_at_each_read_succeeds(tp, wrap):
             cls = _class(n=int)
             return cls(reads)
 
-    scalar_type = tp(Holder)
+    if shape in ("bare", "tuple", "dict"):
+        scalar_type = (
+            Holder if shape == "bare"
+            else tuple[Holder, ...] if shape == "tuple"
+            else dict[str, Holder]
+        )
+        payload = (
+            DynamicAttr() if shape == "bare"
+            else (DynamicAttr(),) if shape == "tuple"
+            else {"a": DynamicAttr()}
+        )
 
-    @hg.graph
-    def typed_app() -> hg.TS[scalar_type]:
-        return hg.const(wrap(DynamicAttr()), hg.TS[scalar_type])
+        @hg.graph
+        def typed_app() -> hg.TS[scalar_type]:
+            return hg.const(payload, hg.TS[scalar_type])
 
-    (result,) = eval_node(typed_app)
-    item = result
-    while isinstance(item, (list, tuple)):
-        assert len(item) == 1
-        item = item[0]
+        (result,) = eval_node(typed_app)
+        item = result["a"] if shape == "dict" else result[0] if shape == "tuple" else result
+    else:
+        payload = [Outer(DynamicAttr())] if shape == "list" else [(Outer(DynamicAttr()),)]
+        (result,) = _received(payload)
+        outer = result[0] if shape == "list" else result[0][0]
+        assert isinstance(outer, Outer)
+        item = outer.holder
+
+    assert reads >= 1
     assert isinstance(item, Holder)
     assert item.extra.n >= 1
 
@@ -448,12 +459,27 @@ def test_plain_dataclass_in_graph_projects_unseen_rate_subclass_as_base():
     def from_node(ts: hg.TS[int]) -> hg.TS[Rate]:
         return produce(ts).rate
 
-    @hg.graph
-    def from_node_copied(ts: hg.TS[int]) -> hg.TS[Rate]:
-        return hg.default(produce(ts), hg.const(Plain(Rate(0)), hg.TS[Plain])).rate
-
     assert eval_node(from_node, [1, 2]) == [Rate(1), Rate(4)]
-    assert eval_node(from_node_copied, [1, 2]) == [Rate(1), Rate(4)]
+
+    # Fresh classes so eval_node's pre-run finalization does not see Late1b
+    # before from_node_copied executes.
+    Rate1b = _class(n=int)
+    Plain1b = _class(None, rate=Rate1b)
+    late_box1b = []
+
+    @hg.compute_node
+    def produce1b(ts: hg.TS[int]) -> hg.TS[Plain1b]:
+        if ts.value == 1:
+            return Plain1b(Rate1b(1))
+        if not late_box1b:
+            late_box1b.append(_class(Rate1b, extra=int))
+        return Plain1b(late_box1b[0](4, 5))
+
+    @hg.graph
+    def from_node_copied(ts: hg.TS[int]) -> hg.TS[Rate1b]:
+        return hg.default(produce1b(ts), hg.const(Plain1b(Rate1b(0)), hg.TS[Plain1b])).rate
+
+    assert eval_node(from_node_copied, [1, 2]) == [Rate1b(1), Rate1b(4)]
 
     # Copying a detached scalar Plain(Late(...)) into a graph TS[Plain] slot
     # rebinds to the destination slot's realization (where Late2 is known to
@@ -509,14 +535,29 @@ def test_plain_dataclass_in_graph_projects_unseen_rate_subclass_as_base():
     def sub_copied_value(ts: hg.TS[int]) -> hg.TS[Plain4]:
         return hg.default(produce_sub(ts), hg.const(Plain4(Rate4(0)), hg.TS[Plain4]))
 
-    @hg.graph
-    def sub_copied_rate(ts: hg.TS[int]) -> hg.TS[Rate4]:
-        return hg.default(produce_sub(ts), hg.const(Plain4(Rate4(0)), hg.TS[Plain4])).rate
-
     got_sub = eval_node(sub_copied_value, [1, 2])
     assert [type(v) for v in got_sub] == [SubPlain4, SubPlain4]
     assert [v.tag for v in got_sub] == ["a", "b"]
-    assert eval_node(sub_copied_rate, [1, 2]) == [Rate4(1), Rate4(4)]
+
+    # Fresh classes so Late5 is genuinely unseen when sub_copied_rate runs.
+    Rate5 = _class(n=int)
+    Plain5 = _class(None, rate=Rate5)
+    SubPlain5 = _class(Plain5, tag=str)
+    late_box5 = []
+
+    @hg.compute_node
+    def produce_sub5(ts: hg.TS[int]) -> hg.TS[Plain5]:
+        if ts.value == 1:
+            return SubPlain5(Rate5(1), "a")
+        if not late_box5:
+            late_box5.append(_class(Rate5, extra=int))
+        return SubPlain5(late_box5[0](4, 5), "b")
+
+    @hg.graph
+    def sub_copied_rate(ts: hg.TS[int]) -> hg.TS[Rate5]:
+        return hg.default(produce_sub5(ts), hg.const(Plain5(Rate5(0)), hg.TS[Plain5])).rate
+
+    assert eval_node(sub_copied_rate, [1, 2]) == [Rate5(1), Rate5(4)]
 
 
 def test_recursive_compound_scalar_preserves_subclass_without_snapshot():
