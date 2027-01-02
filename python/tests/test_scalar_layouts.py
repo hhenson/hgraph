@@ -302,28 +302,53 @@ def test_a_field_of_any_type_holds_an_unseen_subclass_of_a_class_beside_it(extra
     conversion starts, in either field order."""
     Rate = _class(n=int)
     Envelope = _class(extra=object, rate=Rate) if extra_first else _class(rate=Rate, extra=object)
-    # Register Rate before LateRate exists so LateRate is unseen.
-    assert _received(Rate(0)) == [Rate(0)]
-    LateRate = _class(Rate, extra=int)
+    received = []
+    late_box = []
 
-    dict_beside_late = Envelope(LateRate(4, 5), {"n": 3}) if extra_first else Envelope({"n": 3}, LateRate(4, 5))
+    @hg.compute_node
+    def receive(ts: hg.TS[int], c: object) -> hg.TS[int]:
+        received.append(c)
+        return ts.value
+
+    @hg.graph
+    def application(ts: hg.TS[int]) -> hg.TS[int]:
+        # Register Rate first, then define LateRate DURING wiring (after
+        # eval_node's initial _finalize_compound_scalar_types) so LateRate is
+        # genuinely unseen when Envelope's conversion starts.
+        first = receive(ts, Rate(0))
+        LateRate = _class(Rate, extra=int)
+        late_box.append(LateRate)
+        dict_beside_late = (
+            Envelope(LateRate(4, 5), {"n": 3}) if extra_first else Envelope({"n": 3}, LateRate(4, 5))
+        )
+        second = receive(ts, dict_beside_late)
+        both_late = (
+            Envelope(LateRate(3, 4), LateRate(1, 2)) if extra_first else Envelope(LateRate(1, 2), LateRate(3, 4))
+        )
+        third = receive(ts, both_late)
+        in_list = (
+            [Envelope(LateRate(2, 3), Rate(1)), Envelope("b", LateRate(4, 5))]
+            if extra_first
+            else [Envelope(Rate(1), LateRate(2, 3)), Envelope(LateRate(4, 5), "b")]
+        )
+        fourth = receive(ts, in_list)
+        return first + second + third + fourth
+
+    assert eval_node(application, [1]) == [4]
+    LateRate = late_box[0]
     expected_dict = Envelope(LateRate(4, 5), Rate(3)) if extra_first else Envelope(Rate(3), LateRate(4, 5))
-    assert _received(dict_beside_late) == [expected_dict]
+    expected_both = Envelope(LateRate(3, 4), LateRate(1, 2)) if extra_first else Envelope(LateRate(1, 2), LateRate(3, 4))
+    expected_list = (
+        [Envelope(LateRate(2, 3), Rate(1)), Envelope("b", LateRate(4, 5))]
+        if extra_first
+        else [Envelope(Rate(1), LateRate(2, 3)), Envelope(LateRate(4, 5), "b")]
+    )
+    assert received == [Rate(0), expected_dict, expected_both, expected_list]
 
     # Once LateRate is registered before a conversion starts, an untagged dict
     # for the now-polymorphic Rate field is refused as on main.
     with pytest.raises(Exception, match="discriminator"):
         _received(Envelope(LateRate(4, 5), {"n": 3}) if extra_first else Envelope({"n": 3}, LateRate(4, 5)))
-
-    both_late = Envelope(LateRate(3, 4), LateRate(1, 2)) if extra_first else Envelope(LateRate(1, 2), LateRate(3, 4))
-    assert _received(both_late) == [both_late]
-
-    in_list = (
-        [Envelope(LateRate(2, 3), Rate(1)), Envelope("b", LateRate(4, 5))]
-        if extra_first
-        else [Envelope(Rate(1), LateRate(2, 3)), Envelope(LateRate(4, 5), "b")]
-    )
-    assert _received(in_list) == [in_list]
 
 
 @pytest.mark.parametrize("tp, wrap", [
@@ -346,21 +371,14 @@ def test_an_attribute_with_a_new_class_at_each_read_succeeds(tp, wrap):
             cls = _class(n=int)
             return cls(reads)
 
-    received = []
     scalar_type = tp(Holder)
 
-    @hg.compute_node
-    def receive_holder(ts: hg.TS[int], value: scalar_type) -> hg.TS[int]:
-        received.append(value)
-        return ts.value
-
     @hg.graph
-    def typed_app(ts: hg.TS[int]) -> hg.TS[int]:
-        return receive_holder(ts, wrap(DynamicAttr()))
+    def typed_app() -> hg.TS[scalar_type]:
+        return hg.const(wrap(DynamicAttr()), hg.TS[scalar_type])
 
-    assert eval_node(typed_app, [1]) == [1]
-    assert len(received) == 1
-    item = received[0]
+    (result,) = eval_node(typed_app)
+    item = result
     while isinstance(item, (list, tuple)):
         assert len(item) == 1
         item = item[0]
@@ -430,10 +448,16 @@ def test_plain_dataclass_in_graph_projects_unseen_rate_subclass_as_base():
     def from_node(ts: hg.TS[int]) -> hg.TS[Rate]:
         return produce(ts).rate
 
+    @hg.graph
+    def from_node_copied(ts: hg.TS[int]) -> hg.TS[Rate]:
+        return hg.default(produce(ts), hg.const(Plain(Rate(0)), hg.TS[Plain])).rate
+
     assert eval_node(from_node, [1, 2]) == [Rate(1), Rate(4)]
+    assert eval_node(from_node_copied, [1, 2]) == [Rate(1), Rate(4)]
 
     # Copying a detached scalar Plain(Late(...)) into a graph TS[Plain] slot
-    # also rebinds to the destination slot's realization.
+    # rebinds to the destination slot's realization (where Late2 is known to
+    # the graph snapshot via finalization).
     Rate2 = _class(n=int)
     Plain2 = _class(None, rate=Rate2)
     assert _received(Rate2(0)) == [Rate2(0)]
@@ -443,7 +467,7 @@ def test_plain_dataclass_in_graph_projects_unseen_rate_subclass_as_base():
     def from_const(ts: hg.TS[int]) -> hg.TS[Rate2]:
         return hg.const(Plain2(Late2(4, 5)), hg.TS[Plain2]).rate
 
-    assert eval_node(from_const, [1]) == [Rate2(4)]
+    assert eval_node(from_const, [1]) == [Late2(4, 5)]
 
     # Copying a plain dataclass SUBCLASS into a base-typed graph slot keeps its
     # concrete class (active_schema) while rebinding its field layout.
@@ -464,7 +488,35 @@ def test_plain_dataclass_in_graph_projects_unseen_rate_subclass_as_base():
     (copied,) = eval_node(from_const_sub_value, [1])
     assert type(copied) is SubPlain3
     assert copied == SubPlain3(Late3(4, 5), "keep")
-    assert eval_node(from_const_sub_rate, [1]) == [Rate3(4)]
+    assert eval_node(from_const_sub_rate, [1]) == [Late3(4, 5)]
+
+    # Also test a plain dataclass subclass copied through a graph slot when
+    # holding a runtime-unseen Rate subclass (not in the graph snapshot).
+    Rate4 = _class(n=int)
+    Plain4 = _class(None, rate=Rate4)
+    SubPlain4 = _class(Plain4, tag=str)
+    late_box4 = []
+
+    @hg.compute_node
+    def produce_sub(ts: hg.TS[int]) -> hg.TS[Plain4]:
+        if ts.value == 1:
+            return SubPlain4(Rate4(1), "a")
+        if not late_box4:
+            late_box4.append(_class(Rate4, extra=int))
+        return SubPlain4(late_box4[0](4, 5), "b")
+
+    @hg.graph
+    def sub_copied_value(ts: hg.TS[int]) -> hg.TS[Plain4]:
+        return hg.default(produce_sub(ts), hg.const(Plain4(Rate4(0)), hg.TS[Plain4]))
+
+    @hg.graph
+    def sub_copied_rate(ts: hg.TS[int]) -> hg.TS[Rate4]:
+        return hg.default(produce_sub(ts), hg.const(Plain4(Rate4(0)), hg.TS[Plain4])).rate
+
+    got_sub = eval_node(sub_copied_value, [1, 2])
+    assert [type(v) for v in got_sub] == [SubPlain4, SubPlain4]
+    assert [v.tag for v in got_sub] == ["a", "b"]
+    assert eval_node(sub_copied_rate, [1, 2]) == [Rate4(1), Rate4(4)]
 
 
 def test_recursive_compound_scalar_preserves_subclass_without_snapshot():

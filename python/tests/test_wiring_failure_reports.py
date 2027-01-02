@@ -1,10 +1,17 @@
 """A failed wiring call says where: the graphs that led to it (runtime spec WIR-4)."""
 
+from dataclasses import dataclass
+
 import pytest
 
 import hgraph as hg
 from hgraph import TS, TSD, graph
 from hgraph.test import eval_node
+
+
+@dataclass(frozen=True)
+class _FixedPair(hg.CompoundScalar):
+    items: tuple[int, int] = (0, 0)
 
 
 def test_a_wrapped_callable_names_itself_when_its_result_cannot_be_lifted():
@@ -13,7 +20,7 @@ def test_a_wrapped_callable_names_itself_when_its_result_cannot_be_lifted():
     # report names the child as well as the graph that called map_.
     @graph
     def maps_lambda(xs: TSD[str, TS[int]]) -> TSD[str, TS[int]]:
-        return hg.map_(lambda x: ({1: 2}, {"a": "b"}), xs)
+        return hg.map_(lambda x: _FixedPair((1,)), xs)
 
     with pytest.raises(hg.WiringError) as error:
         eval_node(maps_lambda, [{"a": 1}])

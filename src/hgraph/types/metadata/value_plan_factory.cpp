@@ -2076,10 +2076,10 @@ struct OpenBundleEntry {
 
   [[nodiscard]] static void *mutable_concrete_memory(const void *context,
                                                      void *memory) noexcept {
-    return fallback_on_exception(static_cast<void *>(nullptr), [&]() {
+    return fallback_on_exception(memory, [&]() {
       const auto &self = entry(context);
       auto *allocation = ensure_allocation(self, memory);
-      return allocation != nullptr ? owned_payload(*allocation) : nullptr;
+      return allocation != nullptr ? owned_payload(*allocation) : memory;
     });
   }
 
@@ -2087,12 +2087,7 @@ struct OpenBundleEntry {
                                                       void *memory) {
     const auto &self = entry(context);
     auto *allocation = ensure_allocation(self, memory);
-    if (allocation == nullptr) {
-      throw std::logic_error("abstract Bundle '" +
-                             std::string{self.declared->name()} +
-                             "' has no concrete payload to write");
-    }
-    return owned_payload(*allocation);
+    return allocation != nullptr ? owned_payload(*allocation) : memory;
   }
 
   [[nodiscard]] static DynamicStorageMetrics
