@@ -57,6 +57,8 @@ namespace hgraph
             Null retains the canonical qualified Bundle name. */
         const char *discriminator_value{nullptr};
         std::uint64_t generation{0};
+        /** Hierarchy generation when this Bundle first gained a child (0 while monomorphic). */
+        std::uint64_t first_child_generation{0};
     };
 
     /**

@@ -157,11 +157,11 @@ namespace hgraph
         /** Construct an empty store (an empty mutable ``Map<string, Any>``). */
         GlobalState();
 
-        GlobalState(const GlobalState &)                = default;
-        GlobalState &operator=(const GlobalState &)     = default;
-        GlobalState(GlobalState &&) noexcept            = default;
-        GlobalState &operator=(GlobalState &&) noexcept = default;
-        ~GlobalState()                                  = default;
+        GlobalState(const GlobalState &other);
+        GlobalState &operator=(const GlobalState &other);
+        GlobalState(GlobalState &&other) noexcept;
+        GlobalState &operator=(GlobalState &&other) noexcept;
+        ~GlobalState();
 
         /** A view over this store. */
         [[nodiscard]] GlobalStateView view() noexcept { return GlobalStateView{map_, &prepared_, &absent_}; }
@@ -170,9 +170,17 @@ namespace hgraph
         [[nodiscard]] const Value &as_value() const noexcept { return map_; }
 
       private:
+        friend HGRAPH_EXPORT void clear_live_global_states() noexcept;
+        friend HGRAPH_EXPORT void reseed_live_global_states() noexcept;
+
+        void register_live() noexcept;
+        void unregister_live() noexcept;
+
         Value map_;  // mutable Map<string, Any>
         PreparedGlobalTypes prepared_{};
         std::size_t absent_{};
+        GlobalState *live_prev_{nullptr};
+        GlobalState *live_next_{nullptr};
     };
 
     /**
@@ -246,6 +254,10 @@ namespace hgraph
 
     /** Clear the cached ``GlobalState`` backing binding (registry reset — see registry_reset.h). */
     HGRAPH_EXPORT void clear_global_state_binding() noexcept;
+    /** Destroy entries held by live ``GlobalState`` instances before registry reset frees records/pools. */
+    HGRAPH_EXPORT void clear_live_global_states() noexcept;
+    /** Re-seed live ``GlobalState`` instances with the new registry's empty backing map after reset. */
+    HGRAPH_EXPORT void reseed_live_global_states() noexcept;
 }  // namespace hgraph
 
 #endif  // HGRAPH_RUNTIME_GLOBAL_STATE_H

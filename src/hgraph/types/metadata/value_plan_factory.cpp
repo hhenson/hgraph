@@ -15,6 +15,7 @@
 #include <hgraph/util/scope.h>
 
 #include <algorithm>
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -264,6 +265,22 @@ void owned_move_assign(void *dst, void *src, const void *) {
   set_owned_allocation(dst, owned_allocation(src));
   set_owned_allocation(src, nullptr);
   destroy_owned_allocation(previous);
+}
+
+[[nodiscard]] DynamicStorageMetrics
+owned_allocation_dynamic_storage_metrics(const void *memory) noexcept {
+  const auto *allocation = owned_allocation(memory);
+  if (allocation == nullptr) {
+    return {};
+  }
+  const auto type = owned_allocation_type(*allocation);
+  const auto layout = owned_allocation_layout(type.checked_plan());
+  DynamicStorageMetrics result{
+      .live_bytes = layout.size,
+      .reserved_bytes = layout.size,
+  };
+  result += type.ops_ref().dynamic_storage_metrics(owned_payload(*allocation));
+  return result;
 }
 
 using SharedValueAllocation = value_impl::SharedValueAllocation;
@@ -923,12 +940,14 @@ array_dynamic_storage_metrics(const void *context,
 
 struct OwnedValueEntry {
   const ValueTypeMetaData *schema{nullptr};
+  bool scalar_mode{false};
   MemoryUtils::StoragePlan plan{};
   IndexedValueOps ops{};
   ValueTypeRef binding{};
 
-  explicit OwnedValueEntry(const ValueTypeMetaData &owned_schema)
-      : schema{&owned_schema} {
+  explicit OwnedValueEntry(const ValueTypeMetaData &owned_schema,
+                           bool is_scalar_mode = false)
+      : schema{&owned_schema}, scalar_mode{is_scalar_mode} {
     if (!owned_schema.is_owned() || owned_schema.element_type == nullptr) {
       throw std::logic_error(
           "Owned value entry requires an Owned target schema");
@@ -984,6 +1003,15 @@ struct OwnedValueEntry {
   }
 
   [[nodiscard]] static ValueTypeRef
+  target_type(const OwnedValueEntry &self) {
+    if (self.scalar_mode) {
+      return ValuePlanFactory::instance().scalar_type_for(
+          self.schema->element_type);
+    }
+    return owned_target_type(*self.schema);
+  }
+
+  [[nodiscard]] static ValueTypeRef
   allocation_type(const OwnedAllocation *allocation) {
     return owned_allocation_type(*allocation);
   }
@@ -1004,7 +1032,7 @@ struct OwnedValueEntry {
     if (auto *allocation = owned_allocation(memory); allocation != nullptr) {
       return allocation;
     }
-    auto *allocation = allocate_owned(owned_target_type(*self.schema));
+    auto *allocation = allocate_owned(target_type(self));
     set_owned_allocation(memory, allocation);
     return allocation;
   }
@@ -1079,7 +1107,7 @@ struct OwnedValueEntry {
       const auto *allocation = owned_allocation(memory);
       const auto type = allocation != nullptr
                             ? allocation_type(allocation)
-                            : owned_target_type(*entry(context).schema);
+                            : target_type(entry(context));
       const auto &indexed = indexed_ops(type);
       return indexed.size(indexed.context, allocation != nullptr
                                                ? owned_payload(*allocation)
@@ -1106,7 +1134,7 @@ struct OwnedValueEntry {
       const auto *allocation = owned_allocation(memory);
       const auto type = allocation != nullptr
                             ? allocation_type(allocation)
-                            : owned_target_type(*entry(context).schema);
+                            : target_type(entry(context));
       const auto &indexed = indexed_ops(type);
       return indexed.element_binding(
           indexed.context,
@@ -1173,7 +1201,11 @@ struct OwnedValueEntry {
       if (source == binding) {
         return true;
       }
-      const auto target = owned_target_type(*self.schema);
+      if (source.schema() != nullptr && source.schema()->is_owned()) {
+        return TypeRegistry::instance().value_is_a(
+            source.schema()->element_type, self.schema->element_type);
+      }
+      const auto target = target_type(self);
       return target.ops_ref().accepts_source(target, source) ||
              TypeRegistry::instance().value_is_a(source.schema(),
                                                   self.schema->element_type);
@@ -1182,7 +1214,7 @@ struct OwnedValueEntry {
 
   [[nodiscard]] static ValueTypeRef
   destination_type(const OwnedValueEntry &self, ValueTypeRef source) {
-    const auto target = owned_target_type(*self.schema);
+    const auto target = target_type(self);
     if (target.ops_ref().accepts_source(target, source)) {
       return target;
     }
@@ -1203,6 +1235,19 @@ struct OwnedValueEntry {
     }
 
     const auto &self = entry(context);
+    if (source.schema() != nullptr && source.schema()->is_owned()) {
+      const auto *src_allocation = owned_allocation(src);
+      if (src_allocation == nullptr) {
+        auto *previous = owned_allocation(dst);
+        set_owned_allocation(dst, nullptr);
+        destroy_owned_allocation(previous);
+        return;
+      }
+      copy_assign_from(context, binding, dst, allocation_type(src_allocation),
+                       owned_payload(*src_allocation));
+      return;
+    }
+
     auto *allocation = owned_allocation(dst);
     if (allocation != nullptr) {
       const auto current = allocation_type(allocation);
@@ -1233,6 +1278,19 @@ struct OwnedValueEntry {
     }
 
     const auto &self = entry(context);
+    if (source.schema() != nullptr && source.schema()->is_owned()) {
+      auto *src_allocation = owned_allocation(src);
+      if (src_allocation == nullptr) {
+        auto *previous = owned_allocation(dst);
+        set_owned_allocation(dst, nullptr);
+        destroy_owned_allocation(previous);
+        return;
+      }
+      move_assign_from(context, binding, dst, allocation_type(src_allocation),
+                       owned_payload(*src_allocation));
+      return;
+    }
+
     auto *allocation = owned_allocation(dst);
     if (allocation != nullptr) {
       const auto current = allocation_type(allocation);
@@ -1298,31 +1356,20 @@ struct OwnedValueEntry {
 
   [[nodiscard]] static DynamicStorageMetrics
   dynamic_storage_metrics(const void *, const void *memory) noexcept {
-    const auto *allocation = owned_allocation(memory);
-    if (allocation == nullptr) {
-      return {};
-    }
-
-    const auto type = allocation_type(allocation);
-    const auto layout = owned_allocation_layout(type.checked_plan());
-    DynamicStorageMetrics result{
-        .live_bytes = layout.size,
-        .reserved_bytes = layout.size,
-    };
-    result +=
-        type.ops_ref().dynamic_storage_metrics(owned_payload(*allocation));
-    return result;
+    return owned_allocation_dynamic_storage_metrics(memory);
   }
 };
 
 struct SharedValueEntry {
   const ValueTypeMetaData *schema{nullptr};
+  bool scalar_mode{false};
   MemoryUtils::StoragePlan plan{};
   IndexedValueOps ops{};
   ValueTypeRef binding{};
 
-  explicit SharedValueEntry(const ValueTypeMetaData &shared_schema)
-      : schema{&shared_schema} {
+  explicit SharedValueEntry(const ValueTypeMetaData &shared_schema,
+                            bool is_scalar_mode = false)
+      : schema{&shared_schema}, scalar_mode{is_scalar_mode} {
     if (!shared_schema.is_shared() || shared_schema.element_type == nullptr) {
       throw std::logic_error(
           "Shared value entry requires a Shared target schema");
@@ -1376,6 +1423,10 @@ struct SharedValueEntry {
   }
 
   [[nodiscard]] static ValueTypeRef target_type(const SharedValueEntry &self) {
+    if (self.scalar_mode) {
+      return ValuePlanFactory::instance().scalar_type_for(
+          self.schema->element_type);
+    }
     if (const auto *snapshot = active_type_realization(); snapshot != nullptr) {
       return snapshot->type_for(self.schema->element_type);
     }
@@ -1592,13 +1643,42 @@ struct SharedValueEntry {
     }
     auto *replacement =
         const_cast<SharedValueAllocation *>(shared_allocation(src));
-    const auto *source_bundle = replacement != nullptr
-                                    ? allocation_type(replacement).schema()
-                                    : source.schema()->element_type;
-    if (!TypeRegistry::instance().value_is_a(source_bundle,
+    if (replacement == nullptr) {
+      if (!TypeRegistry::instance().value_is_a(source.schema()->element_type,
+                                               self.schema->element_type)) {
+        throw std::invalid_argument(
+            "Shared value received an incompatible source type");
+      }
+      auto *previous = shared_allocation(dst);
+      set_shared_allocation(dst, nullptr);
+      if (move) {
+        set_shared_allocation(const_cast<void *>(src), nullptr);
+      }
+      value_impl::release_shared_value(previous);
+      return true;
+    }
+    const auto inner_type = allocation_type(replacement);
+    if (!TypeRegistry::instance().value_is_a(inner_type.schema(),
                                               self.schema->element_type)) {
       throw std::invalid_argument(
           "Shared value received an incompatible source type");
+    }
+    const bool source_is_scalar =
+        source == ValuePlanFactory::instance().scalar_type_for(source.schema());
+    if (source_is_scalar != self.scalar_mode) {
+      const auto target = destination_type(self, inner_type);
+      auto *converted = construct_allocation(target, [&](void *dest_payload) {
+        target.ops_ref().copy_assign_from(target, dest_payload, inner_type,
+                                          payload(replacement));
+      });
+      auto *previous = shared_allocation(dst);
+      set_shared_allocation(dst, converted);
+      if (move) {
+        set_shared_allocation(const_cast<void *>(src), nullptr);
+        value_impl::release_shared_value(replacement);
+      }
+      value_impl::release_shared_value(previous);
+      return true;
     }
     if (!move) {
       value_impl::retain_shared_value(replacement);
@@ -1671,6 +1751,487 @@ struct SharedValueEntry {
     // Shared storage has one process-wide accounting owner. Charging every
     // handle would multiply the same slot by its reference count.
     return {};
+  }
+};
+
+struct OpenBundleEntry {
+  const ValueTypeMetaData *declared{nullptr};
+  MemoryUtils::StoragePlan plan{};
+  IndexedValueOps ops{};
+  ValueTypeRef binding{};
+  mutable std::mutex default_mutex_{};
+  mutable std::atomic<OwnedAllocation *> default_alloc_{nullptr};
+
+  explicit OpenBundleEntry(const ValueTypeMetaData &bundle_schema)
+      : declared{&bundle_schema} {
+    if (!bundle_schema.is_named_bundle() || bundle_schema.is_indirect()) {
+      throw std::logic_error(
+          "OpenBundleEntry requires a direct named Bundle schema");
+    }
+
+    plan.layout = MemoryUtils::StorageLayout{
+        .size = sizeof(OwnedAllocation *),
+        .alignment = alignof(OwnedAllocation *),
+    };
+    plan.lifecycle = MemoryUtils::LifecycleOps{
+        .construct = &owned_default_construct,
+        .destroy = &owned_destroy,
+        .copy_construct = &owned_copy_construct,
+        .move_construct = &owned_move_construct,
+        .copy_assign = &owned_copy_assign,
+        .move_assign = &owned_move_assign,
+    };
+    plan.lifecycle_context = this;
+    plan.trivially_destructible = false;
+    plan.trivially_copyable = false;
+    plan.trivially_move_constructible = false;
+
+    ops.kind = ValueOpsKind::Indexed;
+    ops.context = this;
+    ops.allows_mutation = true;
+    ops.hash_impl = bundle_schema.is_hashable() ? &hash : nullptr;
+    ops.equals_impl = &equals;
+    ops.compare_impl = &compare;
+    ops.to_string_impl = &to_string;
+    ops.to_python_impl =
+        &python_ops_detail::forwarder<&PythonOps::Realized::open_bundle_to_python>::call;
+    ops.from_python_impl =
+        &python_ops_detail::forwarder<&PythonOps::Realized::open_bundle_from_python>::call;
+    ops.accepts_source_impl = &accepts_source;
+    ops.copy_assign_from_impl = &copy_assign_from;
+    ops.move_assign_from_impl = &move_assign_from;
+    ops.concrete_type_impl = &concrete_type;
+    ops.concrete_memory_impl = &concrete_memory;
+    ops.mutable_concrete_memory_impl = &mutable_concrete_memory;
+    ops.writable_concrete_memory_impl = &writable_concrete_memory;
+    ops.dynamic_storage_metrics_impl = &dynamic_storage_metrics;
+    ops.size = &indexed_size;
+    ops.element_at = &element_at;
+    ops.element_binding = &element_binding;
+    ops.make_range = &make_range;
+    ops.make_mutable_range = &make_mutable_range;
+    ops.mutable_element_at = &mutable_element_at;
+    ops.clear_element = &clear_element;
+
+    binding = intern_value_type(bundle_schema, plan, ops);
+  }
+
+  ~OpenBundleEntry() { clear_default(); }
+
+  OpenBundleEntry(const OpenBundleEntry &) = delete;
+  OpenBundleEntry &operator=(const OpenBundleEntry &) = delete;
+
+  void clear_default() noexcept {
+    std::lock_guard lock(default_mutex_);
+    auto *existing = default_alloc_.exchange(nullptr, std::memory_order_acq_rel);
+    destroy_owned_allocation(existing);
+  }
+
+  [[nodiscard]] const OwnedAllocation *default_allocation() const {
+    if (declared->is_abstract_bundle()) {
+      return nullptr;
+    }
+    if (auto *existing = default_alloc_.load(std::memory_order_acquire)) {
+      return existing;
+    }
+    const auto exact =
+        ValuePlanFactory::instance().exact_scalar_type_for(declared);
+    std::lock_guard lock(default_mutex_);
+    if (auto *existing = default_alloc_.load(std::memory_order_relaxed)) {
+      return existing;
+    }
+    auto *created = allocate_owned(exact);
+    default_alloc_.store(created, std::memory_order_release);
+    return created;
+  }
+
+  [[nodiscard]] static const OpenBundleEntry &
+  entry(const void *context) noexcept {
+    return *static_cast<const OpenBundleEntry *>(context);
+  }
+
+  [[nodiscard]] static const OwnedAllocation *
+  resolve_read(const OpenBundleEntry &self, const void *memory) {
+    if (const auto *allocation = owned_allocation(memory);
+        allocation != nullptr) {
+      return allocation;
+    }
+    return self.default_allocation();
+  }
+
+  [[nodiscard]] static OwnedAllocation *
+  ensure_allocation(const OpenBundleEntry &self, void *memory) {
+    if (auto *allocation = owned_allocation(memory); allocation != nullptr) {
+      return allocation;
+    }
+    if (self.declared->is_abstract_bundle()) {
+      return nullptr;
+    }
+    const auto exact =
+        ValuePlanFactory::instance().exact_scalar_type_for(self.declared);
+    auto *allocation = allocate_owned(exact);
+    set_owned_allocation(memory, allocation);
+    return allocation;
+  }
+
+  [[nodiscard]] static const IndexedValueOps &indexed_ops(ValueTypeRef target) {
+    const auto *indexed =
+        checked_value_ops<IndexedValueOps>(target, "open Bundle concrete");
+    if (indexed->size == nullptr || indexed->element_at == nullptr ||
+        indexed->element_binding == nullptr) {
+      throw std::logic_error(
+          "open Bundle concrete type does not provide indexed operations");
+    }
+    return *indexed;
+  }
+
+  [[nodiscard]] static std::size_t hash(const void *context,
+                                        const void *memory) {
+    const auto &self = entry(context);
+    const auto *allocation = resolve_read(self, memory);
+    if (allocation == nullptr) {
+      throw std::logic_error("abstract Bundle '" +
+                             std::string{self.declared->name()} +
+                             "' has no concrete value to hash");
+    }
+    const auto active = owned_allocation_type(*allocation);
+    return active.ops_ref().hash(owned_payload(*allocation));
+  }
+
+  [[nodiscard]] static bool equals(const void *context, const void *lhs,
+                                   const void *rhs) noexcept {
+    if (lhs == nullptr || rhs == nullptr) {
+      return lhs == rhs;
+    }
+    const auto *left_raw = owned_allocation(lhs);
+    const auto *right_raw = owned_allocation(rhs);
+    if (left_raw == right_raw) {
+      return true;
+    }
+    return fallback_on_exception(false, [&]() {
+      const auto &self = entry(context);
+      const auto *left =
+          left_raw != nullptr ? left_raw : self.default_allocation();
+      const auto *right =
+          right_raw != nullptr ? right_raw : self.default_allocation();
+      if (left == nullptr || right == nullptr) {
+        return left == right;
+      }
+      if (left->record != right->record) {
+        return false;
+      }
+      const auto type = owned_allocation_type(*left);
+      return type.ops_ref().equals(owned_payload(*left), owned_payload(*right));
+    });
+  }
+
+  [[nodiscard]] static std::partial_ordering
+  compare(const void *context, const void *lhs, const void *rhs) noexcept {
+    if (const auto order = value_ops_detail::null_order(lhs, rhs)) {
+      return *order;
+    }
+    const auto *left_raw = owned_allocation(lhs);
+    const auto *right_raw = owned_allocation(rhs);
+    if (left_raw == right_raw) {
+      return std::partial_ordering::equivalent;
+    }
+    return fallback_on_exception(std::partial_ordering::unordered, [&]() {
+      const auto &self = entry(context);
+      const auto *left =
+          left_raw != nullptr ? left_raw : self.default_allocation();
+      const auto *right =
+          right_raw != nullptr ? right_raw : self.default_allocation();
+      if (left == nullptr || right == nullptr) {
+        if (left == right) {
+          return std::partial_ordering::equivalent;
+        }
+        return left == nullptr ? std::partial_ordering::less
+                               : std::partial_ordering::greater;
+      }
+      if (left->record != right->record) {
+        return std::partial_ordering::unordered;
+      }
+      const auto type = owned_allocation_type(*left);
+      return type.ops_ref().compare(owned_payload(*left),
+                                    owned_payload(*right));
+    });
+  }
+
+  [[nodiscard]] static std::string to_string(const void *context,
+                                             const void *memory) {
+    const auto &self = entry(context);
+    const auto *allocation = resolve_read(self, memory);
+    if (allocation == nullptr) {
+      return "<unset " + std::string{self.declared->name()} + ">";
+    }
+    return owned_allocation_type(*allocation)
+        .ops_ref()
+        .to_string(owned_payload(*allocation));
+  }
+
+  [[nodiscard]] static bool accepts_source(const void *context,
+                                           ValueTypeRef binding,
+                                           ValueTypeRef source) noexcept {
+    return fallback_on_exception(false, [&]() {
+      const auto &self = entry(context);
+      if (binding != self.binding || !source || source.schema() == nullptr) {
+        return false;
+      }
+      if (source == self.binding) {
+        return true;
+      }
+      return source.schema()->is_named_bundle() &&
+             TypeRegistry::instance().value_is_a(source.schema(),
+                                                 self.declared);
+    });
+  }
+
+  template <bool Move>
+  static void assign_from(const void *context, ValueTypeRef binding, void *dst,
+                          ValueTypeRef source, const void *src) {
+    const auto &self = entry(context);
+    if (source == binding) {
+      if constexpr (Move) {
+        owned_move_assign(dst, const_cast<void *>(src), context);
+      } else {
+        owned_copy_assign(dst, src, context);
+      }
+      return;
+    }
+    const bool can_move = Move && source.ops_ref().can_begin_mutation();
+    const auto actual_type = source.ops_ref().concrete_type(source, src);
+    const void *actual_memory =
+        can_move
+            ? source.ops_ref().writable_concrete_memory(const_cast<void *>(src))
+            : source.ops_ref().concrete_memory(src);
+    if (!actual_type || actual_type.schema() == nullptr ||
+        actual_memory == nullptr || !actual_type.schema()->is_named_bundle() ||
+        actual_type.schema()->is_abstract_bundle() ||
+        !TypeRegistry::instance().value_is_a(actual_type.schema(),
+                                             self.declared)) {
+      throw UnrepresentableValue(
+          "open Bundle '" + std::string{self.declared->name()} +
+          "' cannot represent source '" +
+          std::string{actual_type && actual_type.schema() != nullptr
+                          ? actual_type.schema()->name()
+                          : "<invalid>"} +
+          "'");
+    }
+    const auto target_type =
+        ValuePlanFactory::instance().exact_scalar_type_for(
+            actual_type.schema());
+    auto *current = owned_allocation(dst);
+    if (current != nullptr && current->record == target_type.record()) {
+      if (can_move) {
+        target_type.ops_ref().move_assign_from(
+            target_type, owned_payload(*current), actual_type,
+            const_cast<void *>(actual_memory));
+      } else {
+        target_type.ops_ref().copy_assign_from(
+            target_type, owned_payload(*current), actual_type, actual_memory);
+      }
+      return;
+    }
+    auto *replacement = allocate_owned(target_type);
+    auto cleanup = make_scope_exit(
+        [&]() noexcept { destroy_owned_allocation(replacement); });
+    if (can_move) {
+      target_type.ops_ref().move_assign_from(
+          target_type, owned_payload(*replacement), actual_type,
+          const_cast<void *>(actual_memory));
+    } else {
+      target_type.ops_ref().copy_assign_from(
+          target_type, owned_payload(*replacement), actual_type, actual_memory);
+    }
+    set_owned_allocation(dst, replacement);
+    cleanup.release();
+    destroy_owned_allocation(current);
+  }
+
+  static void copy_assign_from(const void *context, ValueTypeRef binding,
+                               void *dst, ValueTypeRef source,
+                               const void *src) {
+    assign_from<false>(context, binding, dst, source, src);
+  }
+
+  static void move_assign_from(const void *context, ValueTypeRef binding,
+                               void *dst, ValueTypeRef source, void *src) {
+    assign_from<true>(context, binding, dst, source, src);
+  }
+
+  [[nodiscard]] static ValueTypeRef concrete_type(const void *context,
+                                                  ValueTypeRef binding,
+                                                  const void *memory) noexcept {
+    return fallback_on_exception(binding, [&]() {
+      const auto &self = entry(context);
+      const auto *allocation = resolve_read(self, memory);
+      return allocation != nullptr ? owned_allocation_type(*allocation)
+                                   : binding;
+    });
+  }
+
+  [[nodiscard]] static const void *
+  concrete_memory(const void *context, const void *memory) noexcept {
+    return fallback_on_exception(memory, [&]() {
+      const auto &self = entry(context);
+      const auto *allocation = resolve_read(self, memory);
+      return allocation != nullptr ? owned_payload(*allocation) : memory;
+    });
+  }
+
+  [[nodiscard]] static void *mutable_concrete_memory(const void *context,
+                                                     void *memory) noexcept {
+    return fallback_on_exception(memory, [&]() {
+      const auto &self = entry(context);
+      auto *allocation = ensure_allocation(self, memory);
+      return allocation != nullptr ? owned_payload(*allocation) : memory;
+    });
+  }
+
+  [[nodiscard]] static void *writable_concrete_memory(const void *context,
+                                                      void *memory) {
+    const auto &self = entry(context);
+    auto *allocation = ensure_allocation(self, memory);
+    return allocation != nullptr ? owned_payload(*allocation) : memory;
+  }
+
+  [[nodiscard]] static DynamicStorageMetrics
+  dynamic_storage_metrics(const void *, const void *memory) noexcept {
+    return owned_allocation_dynamic_storage_metrics(memory);
+  }
+
+  [[nodiscard]] static std::size_t indexed_size(const void *context,
+                                                const void *memory) noexcept {
+    return fallback_on_exception(std::size_t{0}, [&]() {
+      const auto &self = entry(context);
+      if (memory == nullptr) {
+        return self.declared->field_count;
+      }
+      const auto *allocation = resolve_read(self, memory);
+      if (allocation == nullptr) {
+        return self.declared->field_count;
+      }
+      const auto type = owned_allocation_type(*allocation);
+      const auto &indexed = indexed_ops(type);
+      return indexed.size(indexed.context, owned_payload(*allocation));
+    });
+  }
+
+  [[nodiscard]] static const void *element_at(const void *context,
+                                              const void *memory,
+                                              std::size_t index) {
+    const auto &self = entry(context);
+    const auto *allocation = resolve_read(self, memory);
+    if (allocation == nullptr) {
+      return nullptr;
+    }
+    const auto type = owned_allocation_type(*allocation);
+    const auto &indexed = indexed_ops(type);
+    return indexed.element_at(indexed.context, owned_payload(*allocation),
+                              index);
+  }
+
+  [[nodiscard]] static ValueTypeRef
+  element_binding(const void *context, const void *memory,
+                  std::size_t index) noexcept {
+    return fallback_on_exception(ValueTypeRef{}, [&]() {
+      const auto &self = entry(context);
+      if (memory == nullptr) {
+        if (index >= self.declared->field_count) {
+          return ValueTypeRef{};
+        }
+        return ValuePlanFactory::instance().scalar_type_for(
+            self.declared->fields[index].type);
+      }
+      const auto *allocation = resolve_read(self, memory);
+      if (allocation == nullptr) {
+        if (index >= self.declared->field_count) {
+          return ValueTypeRef{};
+        }
+        return ValuePlanFactory::instance().scalar_type_for(
+            self.declared->fields[index].type);
+      }
+      const auto type = owned_allocation_type(*allocation);
+      const auto &indexed = indexed_ops(type);
+      return indexed.element_binding(indexed.context,
+                                     owned_payload(*allocation), index);
+    });
+  }
+
+  [[nodiscard]] static void *
+  mutable_element_at(const void *context, void *memory, std::size_t index) {
+    const auto &self = entry(context);
+    auto *allocation = ensure_allocation(self, memory);
+    if (allocation == nullptr) {
+      throw std::logic_error("abstract Bundle '" +
+                             std::string{self.declared->name()} +
+                             "' has no concrete value to mutate");
+    }
+    const auto type = owned_allocation_type(*allocation);
+    const auto &indexed = indexed_ops(type);
+    if (indexed.mutable_element_at != nullptr) {
+      return indexed.mutable_element_at(indexed.context,
+                                        owned_payload(*allocation), index);
+    }
+    return const_cast<void *>(
+        indexed.element_at(indexed.context, owned_payload(*allocation), index));
+  }
+
+  static void clear_element(const void *context, void *memory,
+                            std::size_t index) {
+    const auto &self = entry(context);
+    auto *allocation = ensure_allocation(self, memory);
+    if (allocation == nullptr) {
+      throw std::logic_error("abstract Bundle '" +
+                             std::string{self.declared->name()} +
+                             "' has no concrete value to mutate");
+    }
+    const auto type = owned_allocation_type(*allocation);
+    const auto &indexed = indexed_ops(type);
+    if (indexed.clear_element != nullptr) {
+      indexed.clear_element(indexed.context, owned_payload(*allocation), index);
+    }
+  }
+
+  [[nodiscard]] static ValueView
+  range_projector(const void *context, const void *memory, std::size_t index) {
+    return ValueView{element_binding(context, memory, index),
+                     element_at(context, memory, index)};
+  }
+
+  [[nodiscard]] static ValueView mutable_range_projector(const void *context,
+                                                         const void *memory,
+                                                         std::size_t index) {
+    return writable_element(ValueView{
+        element_binding(context, memory, index),
+        mutable_element_at(context, const_cast<void *>(memory), index)});
+  }
+
+  [[nodiscard]] static Range<ValueView> make_range(const void *context,
+                                                   const void *memory) {
+    return Range<ValueView>{
+        .context = context,
+        .memory = memory,
+        .limit = indexed_size(context, memory),
+        .predicate = nullptr,
+        .projector = &range_projector,
+    };
+  }
+
+  [[nodiscard]] static Range<ValueView> make_mutable_range(const void *context,
+                                                           void *memory) {
+    if (ensure_allocation(entry(context), memory) == nullptr) {
+      throw std::logic_error("abstract Bundle '" +
+                             std::string{entry(context).declared->name()} +
+                             "' has no concrete value to mutate");
+    }
+    return Range<ValueView>{
+        .context = context,
+        .memory = memory,
+        .limit = indexed_size(context, memory),
+        .predicate = nullptr,
+        .projector = &mutable_range_projector,
+    };
   }
 };
 
@@ -1880,6 +2441,60 @@ shared_value_cache() noexcept {
   return cache;
 }
 
+[[nodiscard]] InternTable<const ValueTypeMetaData *,
+                          std::unique_ptr<OwnedValueEntry>> &
+scalar_owned_value_cache() noexcept {
+  static InternTable<const ValueTypeMetaData *,
+                     std::unique_ptr<OwnedValueEntry>>
+      cache;
+  return cache;
+}
+
+[[nodiscard]] InternTable<const ValueTypeMetaData *,
+                          std::unique_ptr<SharedValueEntry>> &
+scalar_shared_value_cache() noexcept {
+  static InternTable<const ValueTypeMetaData *,
+                     std::unique_ptr<SharedValueEntry>>
+      cache;
+  return cache;
+}
+
+struct OpenBundleCache {
+  TypeSystemMutex mutex{};
+  std::unordered_map<const ValueTypeMetaData *, OpenBundleEntry *> index{};
+  std::vector<std::unique_ptr<OpenBundleEntry>> entries{};
+
+  [[nodiscard]] const OpenBundleEntry &get(const ValueTypeMetaData &schema) {
+    std::lock_guard lock(mutex);
+    if (const auto it = index.find(&schema); it != index.end()) {
+      return *it->second;
+    }
+    auto created = std::make_unique<OpenBundleEntry>(schema);
+    auto *raw = created.get();
+    entries.push_back(std::move(created));
+    index.emplace(&schema, raw);
+    return *raw;
+  }
+
+  void clear_defaults() noexcept {
+    std::lock_guard lock(mutex);
+    for (auto &entry : entries) {
+      entry->clear_default();
+    }
+  }
+
+  void clear() noexcept {
+    std::lock_guard lock(mutex);
+    index.clear();
+    entries.clear();
+  }
+};
+
+[[nodiscard]] OpenBundleCache &open_bundle_cache() noexcept {
+  static OpenBundleCache cache;
+  return cache;
+}
+
 [[nodiscard]] const OwnedValueEntry &
 owned_value_entry(const ValueTypeMetaData &schema) {
   // intern_serialized: the entry ctor interns a TypeRecord pointing at
@@ -1892,6 +2507,25 @@ owned_value_entry(const ValueTypeMetaData &schema) {
 shared_value_entry(const ValueTypeMetaData &schema) {
   return *shared_value_cache().intern_serialized(
       &schema, [&] { return std::make_unique<SharedValueEntry>(schema); });
+}
+
+[[nodiscard]] const OwnedValueEntry &
+scalar_owned_value_entry(const ValueTypeMetaData &schema) {
+  return *scalar_owned_value_cache().intern_serialized(
+      &schema,
+      [&] { return std::make_unique<OwnedValueEntry>(schema, true); });
+}
+
+[[nodiscard]] const SharedValueEntry &
+scalar_shared_value_entry(const ValueTypeMetaData &schema) {
+  return *scalar_shared_value_cache().intern_serialized(
+      &schema,
+      [&] { return std::make_unique<SharedValueEntry>(schema, true); });
+}
+
+[[nodiscard]] const OpenBundleEntry &
+open_bundle_entry(const ValueTypeMetaData &schema) {
+  return open_bundle_cache().get(schema);
 }
 
 struct RealizedCompositeKey {
@@ -2093,6 +2727,9 @@ void clear_structured_indexed_ops() noexcept {
   array_indexed_ops_cache().clear();
   owned_value_cache().clear();
   shared_value_cache().clear();
+  scalar_owned_value_cache().clear();
+  scalar_shared_value_cache().clear();
+  open_bundle_cache().clear();
   realized_composite_cache().clear();
   realized_fixed_list_cache().clear();
 }
@@ -2246,6 +2883,39 @@ ValueTypeRef ValuePlanFactory::type_for(const ValueTypeMetaData *schema) {
   }
 
   return synthesise_type(schema);
+}
+
+ValueTypeRef ValuePlanFactory::scalar_type_for(const ValueTypeMetaData *schema) {
+  if (schema == nullptr) {
+    return {};
+  }
+
+  {
+    std::lock_guard lock(mutex_);
+    if (const auto it = scalar_type_cache_.find(schema);
+        it != scalar_type_cache_.end()) {
+      return it->second;
+    }
+  }
+
+  return synthesise_scalar_type(schema);
+}
+
+ValueTypeRef
+ValuePlanFactory::exact_scalar_type_for(const ValueTypeMetaData *schema) {
+  if (schema == nullptr) {
+    return {};
+  }
+
+  {
+    std::lock_guard lock(mutex_);
+    if (const auto it = exact_scalar_type_cache_.find(schema);
+        it != exact_scalar_type_cache_.end()) {
+      return it->second;
+    }
+  }
+
+  return synthesise_exact_scalar_type(schema);
 }
 
 ValueStorageSelection
@@ -2410,10 +3080,16 @@ ValueTypeRef ValuePlanFactory::projected_composite_type_for(
   return realized_composite_cache().get(*schema, std::move(fields));
 }
 
+void ValuePlanFactory::clear_cached_defaults() noexcept {
+  open_bundle_cache().clear_defaults();
+}
+
 void ValuePlanFactory::reset() noexcept {
   std::lock_guard lock(mutex_);
   cache_.clear();
   type_cache_.clear();
+  scalar_type_cache_.clear();
+  exact_scalar_type_cache_.clear();
   clear_structured_indexed_ops();
   clear_value_debug_descriptors();
   if (const PythonStorageProvider *provider = python_storage_provider()) {
@@ -2749,6 +3425,197 @@ ValuePlanFactory::synthesise_type(const ValueTypeMetaData *schema) {
   type_cache_.emplace(schema, type);
   return type;
 }
+
+ValueTypeRef
+ValuePlanFactory::synthesise_scalar_type(const ValueTypeMetaData *schema) {
+  if (schema->is_owned()) {
+    const auto type = scalar_owned_value_entry(*schema).binding;
+    std::lock_guard lock(mutex_);
+    const auto [it, _] = scalar_type_cache_.emplace(schema, type);
+    return it->second;
+  }
+  if (schema->is_shared()) {
+    const auto type = scalar_shared_value_entry(*schema).binding;
+    std::lock_guard lock(mutex_);
+    const auto [it, _] = scalar_type_cache_.emplace(schema, type);
+    return it->second;
+  }
+  if (schema->is_indirect()) {
+    throw std::logic_error(
+        "ValuePlanFactory: unhandled storage category for scalar schema '" +
+        std::string{schema->name()} +
+        "'; a new storage category needs its own scalar plan entry");
+  }
+
+  ValueTypeRef type{};
+  switch (schema->value_kind()) {
+  case ValueTypeKind::Atomic:
+  case ValueTypeKind::Any:
+    type = type_for(schema);
+    break;
+
+  case ValueTypeKind::Bundle: {
+    const PythonStorageProvider *provider = python_storage_provider();
+    const bool python_bundle =
+        provider != nullptr && provider->python_bundle_schema != nullptr &&
+        provider->python_bundle_schema(schema);
+    if (schema->is_named_bundle() && !python_bundle) {
+      type = open_bundle_entry(*schema).binding;
+      break;
+    }
+    std::vector<ValueTypeRef> fields;
+    const bool changed =
+        resolve_scalar_composite_fields(schema, "bundle", fields);
+    if (python_bundle) {
+      if (changed && provider->bundle_binding_for != nullptr) {
+        type = provider->bundle_binding_for(schema, fields);
+      }
+      if (!type) {
+        type = type_for(schema);
+      }
+    } else if (changed) {
+      type = realized_composite_type_for(schema, fields);
+    } else {
+      type = type_for(schema);
+    }
+    break;
+  }
+
+  case ValueTypeKind::Tuple:
+  case ValueTypeKind::Optional: {
+    std::vector<ValueTypeRef> fields;
+    const bool changed =
+        resolve_scalar_composite_fields(schema, "composite", fields);
+    type = changed ? realized_composite_type_for(schema, fields)
+                   : type_for(schema);
+    break;
+  }
+
+  case ValueTypeKind::List: {
+    const auto element = scalar_type_for(schema->element_type);
+    if (!element) {
+      throw std::logic_error(
+          "ValuePlanFactory: list element has no resolvable scalar binding");
+    }
+    if (element == find_type(schema->element_type)) {
+      type = type_for(schema);
+    } else if (schema->is_fixed_size()) {
+      type = realized_fixed_list_type_for(schema, element);
+    } else {
+      type = schema->is_mutable() ? mutable_list_type(element)
+                                  : compact_list_type(element, *schema);
+    }
+    break;
+  }
+
+  case ValueTypeKind::Set: {
+    const auto element = scalar_type_for(schema->element_type);
+    if (!element) {
+      throw std::logic_error(
+          "ValuePlanFactory: set element has no resolvable scalar binding");
+    }
+    if (element == find_type(schema->element_type)) {
+      type = type_for(schema);
+    } else {
+      type = schema->is_mutable() ? mutable_set_type(element)
+                                  : compact_set_type(element);
+    }
+    break;
+  }
+
+  case ValueTypeKind::Map: {
+    const auto key = scalar_type_for(schema->key_type);
+    const auto val = scalar_type_for(schema->element_type);
+    if (!key || !val) {
+      throw std::logic_error(
+          "ValuePlanFactory: map key/value has no resolvable scalar binding");
+    }
+    if (key == find_type(schema->key_type) &&
+        val == find_type(schema->element_type)) {
+      type = type_for(schema);
+    } else {
+      type = schema->is_mutable() ? mutable_map_type(key, val)
+                                  : compact_map_type(key, val);
+    }
+    break;
+  }
+
+  case ValueTypeKind::CyclicBuffer: {
+    const auto element = scalar_type_for(schema->element_type);
+    if (!element) {
+      throw std::logic_error(
+          "ValuePlanFactory: cyclic buffer element has no resolvable scalar binding");
+    }
+    type = element == find_type(schema->element_type)
+               ? type_for(schema)
+               : compact_cyclic_buffer_type(element, schema->fixed_size);
+    break;
+  }
+
+  case ValueTypeKind::Queue: {
+    const auto element = scalar_type_for(schema->element_type);
+    if (!element) {
+      throw std::logic_error(
+          "ValuePlanFactory: queue element has no resolvable scalar binding");
+    }
+    type = element == find_type(schema->element_type)
+               ? type_for(schema)
+               : compact_queue_type(element, schema->fixed_size);
+    break;
+  }
+  }
+
+  if (!type) {
+    throw std::logic_error(
+        "ValuePlanFactory: unhandled ValueTypeKind while synthesising scalar binding");
+  }
+
+  std::lock_guard lock(mutex_);
+  const auto [it, _] = scalar_type_cache_.emplace(schema, type);
+  return it->second;
+}
+
+bool ValuePlanFactory::resolve_scalar_composite_fields(
+    const ValueTypeMetaData *schema, const char *context,
+    std::vector<ValueTypeRef> &fields) {
+  fields.clear();
+  fields.reserve(schema->field_count);
+  bool changed = false;
+  for (std::size_t index = 0; index < schema->field_count; ++index) {
+    const auto *field_schema = schema->fields[index].type;
+    const auto child = scalar_type_for(field_schema);
+    if (!child) {
+      throw std::logic_error("ValuePlanFactory: " + std::string{context} +
+                             " field has no resolvable scalar binding");
+    }
+    fields.push_back(child);
+    changed = changed || child != find_type(field_schema);
+  }
+  return changed;
+}
+
+ValueTypeRef ValuePlanFactory::synthesise_exact_scalar_type(
+    const ValueTypeMetaData *schema) {
+  const PythonStorageProvider *provider = python_storage_provider();
+  const bool python_bundle =
+      provider != nullptr && provider->python_bundle_schema != nullptr &&
+      provider->python_bundle_schema(schema);
+  if (!schema->is_named_bundle() || schema->is_indirect() || python_bundle) {
+    const auto type = scalar_type_for(schema);
+    std::lock_guard lock(mutex_);
+    const auto [it, _] = exact_scalar_type_cache_.emplace(schema, type);
+    return it->second;
+  }
+
+  std::vector<ValueTypeRef> fields;
+  const bool changed =
+      resolve_scalar_composite_fields(schema, "named bundle", fields);
+  const auto type = changed ? realized_composite_type_for(schema, fields)
+                            : type_for(schema);
+  std::lock_guard lock(mutex_);
+  const auto [it, _] = exact_scalar_type_cache_.emplace(schema, type);
+  return it->second;
+}
 // -- RFC 0035 seams: what the bridge's realized_conversions.cpp may reach ------
 namespace realized_detail {
 
@@ -2804,7 +3671,7 @@ void owned_entry_reset(void *memory) noexcept {
 void owned_entry_assign(const void *context, void *memory, FillFn fill,
                         void *fill_context) {
   const auto &self = OwnedValueEntry::entry(context);
-  const auto desired = owned_target_type(*self.schema);
+  const auto desired = OwnedValueEntry::target_type(self);
   auto *allocation = owned_allocation(memory);
   if (allocation == nullptr || allocation->record != desired.record()) {
     auto *replacement = allocate_owned(desired);
@@ -2847,6 +3714,55 @@ void shared_entry_assign(const void *context, void *memory, FillFn fill,
   auto *previous = shared_allocation(memory);
   set_shared_allocation(memory, replacement);
   value_impl::release_shared_value(previous);
+}
+
+const ValueTypeMetaData *open_bundle_declared_schema(const void *context) noexcept {
+  return OpenBundleEntry::entry(context).declared;
+}
+
+ValueTypeRef open_bundle_active_type(const void *context,
+                                     const void *memory) noexcept {
+  return fallback_on_exception(ValueTypeRef{}, [&]() {
+    const auto &self = OpenBundleEntry::entry(context);
+    const auto *allocation = OpenBundleEntry::resolve_read(self, memory);
+    return allocation != nullptr ? owned_allocation_type(*allocation)
+                                 : ValueTypeRef{};
+  });
+}
+
+const void *open_bundle_payload(const void *context,
+                                const void *memory) noexcept {
+  return fallback_on_exception(static_cast<const void *>(nullptr), [&]() {
+    const auto &self = OpenBundleEntry::entry(context);
+    const auto *allocation = OpenBundleEntry::resolve_read(self, memory);
+    return allocation != nullptr ? owned_payload(*allocation) : nullptr;
+  });
+}
+
+void open_bundle_assign(const void *context, void *memory,
+                        const ValueTypeMetaData *concrete_schema, FillFn fill,
+                        void *fill_context) {
+  const auto &self = OpenBundleEntry::entry(context);
+  if (concrete_schema == nullptr || !concrete_schema->is_named_bundle() ||
+      concrete_schema->is_abstract_bundle() ||
+      !TypeRegistry::instance().value_is_a(concrete_schema, self.declared)) {
+    throw std::invalid_argument(
+        "open Bundle '" + std::string{self.declared->name()} +
+        "' cannot store concrete schema '" +
+        std::string{concrete_schema != nullptr ? concrete_schema->name()
+                                               : "<null>"} +
+        "'");
+  }
+  const auto target =
+      ValuePlanFactory::instance().exact_scalar_type_for(concrete_schema);
+  auto *replacement = allocate_owned(target);
+  auto cleanup = make_scope_exit(
+      [&]() noexcept { destroy_owned_allocation(replacement); });
+  fill(fill_context, target, owned_payload(*replacement));
+  auto *previous = owned_allocation(memory);
+  set_owned_allocation(memory, replacement);
+  cleanup.release();
+  destroy_owned_allocation(previous);
 }
 
 } // namespace realized_detail

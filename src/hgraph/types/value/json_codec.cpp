@@ -1687,8 +1687,27 @@ namespace hgraph
                 else
                 {
                     const auto *snapshot = active_type_realization();
-                    polymorphic = view.binding() != self.binding ||
-                                  (snapshot != nullptr && snapshot->is_polymorphic(self.meta));
+                    if (snapshot != nullptr)
+                    {
+                        polymorphic = snapshot->is_polymorphic(self.meta) ||
+                                      concrete.schema() != self.meta;
+                    }
+                    else
+                    {
+                        // Decide the type tag from the registered classes, not
+                        // from the value's layout (hgraph#2665): an open-Bundle
+                        // layout differs from canonical type_for even for a
+                        // monomorphic class with no subclasses.
+                        const auto *provider = ValuePlanFactory::python_storage_provider();
+                        const bool python_bundle =
+                            provider != nullptr && provider->python_bundle_schema != nullptr &&
+                            provider->python_bundle_schema(self.meta);
+                        polymorphic =
+                            concrete.schema() != self.meta ||
+                            (!python_bundle &&
+                             (self.meta->is_abstract_bundle() ||
+                              TypeRegistry::instance().bundle_first_child_generation(self.meta) != 0));
+                    }
                     if (polymorphic)
                     {
                         if (!TypeRegistry::instance().value_is_a(concrete.schema(), self.meta))

@@ -604,6 +604,13 @@ namespace hgraph
         return bundle_hierarchy_generation_;
     }
 
+    std::uint64_t TypeRegistry::bundle_first_child_generation(const ValueTypeMetaData *schema) const noexcept
+    {
+        const std::lock_guard lock(mutex_);
+        if (schema == nullptr || schema->bundle_hierarchy == nullptr) { return 0; }
+        return schema->bundle_hierarchy->first_child_generation;
+    }
+
     std::uint64_t TypeRegistry::reset_generation() const noexcept
     {
         return reset_generation_.load(std::memory_order_acquire);
@@ -1486,6 +1493,11 @@ namespace hgraph
                 parent->bundle_hierarchy->children.push_back(named[index]);
                 parent->bundle_hierarchy->generation =
                     ++bundle_hierarchy_generation_;
+                if (parent->bundle_hierarchy->first_child_generation == 0)
+                {
+                    parent->bundle_hierarchy->first_child_generation =
+                        parent->bundle_hierarchy->generation;
+                }
             }
             register_value_alias(qualified_names[index], named[index]);
         }
@@ -1852,6 +1864,11 @@ namespace hgraph
             {
                 parent->bundle_hierarchy->children.push_back(&meta);
                 parent->bundle_hierarchy->generation = ++bundle_hierarchy_generation_;
+                if (parent->bundle_hierarchy->first_child_generation == 0)
+                {
+                    parent->bundle_hierarchy->first_child_generation =
+                        parent->bundle_hierarchy->generation;
+                }
             }
         }
         register_value_alias(qualified_name, &meta);
@@ -2007,6 +2024,11 @@ namespace hgraph
             {
                 parent->bundle_hierarchy->children.push_back(&meta);
                 parent->bundle_hierarchy->generation = ++bundle_hierarchy_generation_;
+                if (parent->bundle_hierarchy->first_child_generation == 0)
+                {
+                    parent->bundle_hierarchy->first_child_generation =
+                        parent->bundle_hierarchy->generation;
+                }
             }
         }
         return &meta;
@@ -2376,6 +2398,11 @@ namespace hgraph
             if (!created || parent->bundle_hierarchy == nullptr) { continue; }
             parent->bundle_hierarchy->children.push_back(&meta);
             parent->bundle_hierarchy->generation = ++bundle_hierarchy_generation_;
+            if (parent->bundle_hierarchy->first_child_generation == 0)
+            {
+                parent->bundle_hierarchy->first_child_generation =
+                    parent->bundle_hierarchy->generation;
+            }
         }
         return &meta;
     }
