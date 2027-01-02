@@ -152,9 +152,10 @@ def constant(value, tp):
 
 def late_subclass():
     """A subclass that is defined while the graph is wired, after a value of its
-    base was converted. In a typed field hgraph takes its value as one of the
-    base, and signs that."""
+    base was converted. Detached scalars preserve the subclass and sign it, so
+    a 0.9.43 image that sliced it to the base is refused (hgraph#2665)."""
     _run("class", [1], 0)
+    EVALUATED.clear()
     late = functools.cache(lambda: dataclasses.make_dataclass(
         "LateRate", [("extra", int, 0)], bases=(Rate,), frozen=True, module=MODULE))
     return scalar(lambda: (RateHolder(late()(3, 4)),))
