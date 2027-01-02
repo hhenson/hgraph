@@ -68,6 +68,7 @@ namespace hgraph
         // before the records it names.
         value_impl::reset_shared_value_pool();
         clear_global_state_binding();  // borrows a Map<string, Any> ValueTypeRef; withdraw before records/plans
+        ValuePlanFactory::instance().clear_cached_defaults();  // open-Bundle defaults own TypeRecord* payloads
         TypeRecordRegistry::instance().reset();
         clear_type_realization_snapshots();
         clear_executor_runtime_types();

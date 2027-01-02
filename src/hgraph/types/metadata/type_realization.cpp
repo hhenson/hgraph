@@ -374,7 +374,10 @@ struct TypeRealizationSnapshot::Impl {
       return binding == self.binding && source &&
              (source == self.binding || self.contains(source) ||
               self.alternative_for_schema(source.schema()) ||
-              source.schema() == self.declared);
+              source.schema() == self.declared ||
+              (source.schema() != nullptr &&
+               TypeRegistry::instance().value_is_a(source.schema(),
+                                                   self.declared)));
     }
 
     static void copy_assign_from(const void *context, ValueTypeRef, void *dst,
@@ -384,25 +387,24 @@ struct TypeRealizationSnapshot::Impl {
         copy_assign(dst, src, context);
         return;
       }
-      if (!self.contains(source) && source.schema() == self.declared) {
+      if (!self.contains(source)) {
         const auto source_type = source.ops_ref().concrete_type(source, src);
         const auto *source_memory = source.ops_ref().concrete_memory(src);
         const auto target_type =
             self.alternative_for_schema(source_type.schema());
-        if (!target_type) {
+        if (!target_type || source_memory == nullptr) {
           throw UnrepresentableValue(
               "closed Bundle source alternative '" +
-              std::string{source_type.schema() != nullptr
+              std::string{source_type && source_type.schema() != nullptr
                               ? source_type.schema()->name()
                               : "<invalid>"} +
               "' is outside this graph snapshot");
         }
-        self.replace_copy_from(dst, target_type, source_type, source_memory);
-        return;
-      }
-      if (const auto alternative = self.alternative_for_schema(source.schema());
-          alternative && alternative != source) {
-        self.replace_copy_from(dst, alternative, source, src);
+        if (target_type == source_type) {
+          self.replace_copy(dst, source_type, source_memory);
+        } else {
+          self.replace_copy_from(dst, target_type, source_type, source_memory);
+        }
         return;
       }
       self.replace_copy(dst, source, src);
@@ -415,25 +417,49 @@ struct TypeRealizationSnapshot::Impl {
         move_assign(dst, src, context);
         return;
       }
-      if (!self.contains(source) && source.schema() == self.declared) {
+      if (!self.contains(source)) {
         const auto source_type = source.ops_ref().concrete_type(source, src);
-        auto *source_memory = source.ops_ref().writable_concrete_memory(src);
         const auto target_type =
             self.alternative_for_schema(source_type.schema());
-        if (!target_type || source_memory == nullptr) {
+        if (!target_type) {
           throw UnrepresentableValue(
               "closed Bundle source alternative '" +
-              std::string{source_type.schema() != nullptr
+              std::string{source_type && source_type.schema() != nullptr
                               ? source_type.schema()->name()
                               : "<invalid>"} +
               "' is outside this graph snapshot");
         }
-        self.replace_move_from(dst, target_type, source_type, source_memory);
-        return;
-      }
-      if (const auto alternative = self.alternative_for_schema(source.schema());
-          alternative && alternative != source) {
-        self.replace_move_from(dst, alternative, source, src);
+        if (!source.ops_ref().can_begin_mutation()) {
+          const auto *source_memory = source.ops_ref().concrete_memory(src);
+          if (source_memory == nullptr) {
+            throw UnrepresentableValue(
+                "closed Bundle source alternative '" +
+                std::string{source_type && source_type.schema() != nullptr
+                                ? source_type.schema()->name()
+                                : "<invalid>"} +
+                "' is outside this graph snapshot");
+          }
+          if (target_type == source_type) {
+            self.replace_copy(dst, source_type, source_memory);
+          } else {
+            self.replace_copy_from(dst, target_type, source_type, source_memory);
+          }
+          return;
+        }
+        auto *source_memory = source.ops_ref().writable_concrete_memory(src);
+        if (source_memory == nullptr) {
+          throw UnrepresentableValue(
+              "closed Bundle source alternative '" +
+              std::string{source_type && source_type.schema() != nullptr
+                              ? source_type.schema()->name()
+                              : "<invalid>"} +
+              "' is outside this graph snapshot");
+        }
+        if (target_type == source_type) {
+          self.replace_move(dst, source_type, source_memory);
+        } else {
+          self.replace_move_from(dst, target_type, source_type, source_memory);
+        }
         return;
       }
       self.replace_move(dst, source, src);

@@ -10,6 +10,7 @@
 #include <hgraph/types/value/any_ops.h>
 #include <hgraph/types/value/key_conversion.h>
 #include <hgraph/types/value/mutable_container_ops.h>
+#include <hgraph/types/value/shared_value_pool.h>
 #include <hgraph/types/value/value.h>
 #include <hgraph/types/value/value_builder.h>
 #include <hgraph/types/value/value_hash.h>
@@ -478,4 +479,372 @@ TEST_CASE("value layouts: wiring compares equal scalars field by field in any tw
             CHECK_FALSE(scalars.equal(in(*types.first, 0.0), in(*types.second, -0.0)));
         }
     }
+}
+
+TEST_CASE("value layouts: scalar_type_for gives every named Bundle one eternal open handle (hgraph#2665)")
+{
+    auto &registry = TypeRegistry::instance();
+    auto &factory  = ValuePlanFactory::instance();
+    const auto *number = scalar_descriptor<Float>::value_meta();
+    static std::atomic<int> counter{0};
+    const std::string       scope = "tests.scalar_type_for.open" + std::to_string(++counter);
+
+    const auto *rate   = registry.bundle(scope, "Rate", {{"n", number}});
+    const auto *holder = registry.bundle(scope, "Holder", {{"rate", rate}});
+    const auto *unnamed = registry.un_named_bundle({{"rate", rate}});
+
+    // Before any subclass exists, named native Bundles already get an 8-byte
+    // open handle, while exact_scalar_type_for reuses canonical type_for when
+    // no field differs. Unnamed structural Bundles stay inline composites.
+    const auto open_rate_before   = factory.scalar_type_for(rate);
+    const auto open_holder_before = factory.scalar_type_for(holder);
+    const auto scalar_unnamed     = factory.scalar_type_for(unnamed);
+    REQUIRE(open_rate_before != factory.type_for(rate));
+    CHECK(open_rate_before.checked_plan().layout.size == sizeof(void *));
+    CHECK(open_holder_before.checked_plan().layout.size == sizeof(void *));
+    CHECK(factory.exact_scalar_type_for(rate) == factory.type_for(rate));
+    CHECK(factory.exact_scalar_type_for(holder) != factory.type_for(holder));
+    CHECK(scalar_unnamed.checked_plan().is_composite());
+
+    // Default-constructed open Bundle makes no heap allocation, yet reads,
+    // hashes, compares and projects identically to an explicit unset Bundle.
+    const Value default_open{open_rate_before};
+    const Value default_canonical{factory.type_for(rate)};
+    CHECK(default_open.binding().ops_ref().dynamic_storage_metrics(default_open.view().data()).live_bytes == 0);
+    CHECK(default_open.view().concrete().schema() == rate);
+    CHECK(default_open.view().equals(default_canonical.view()));
+    CHECK(default_canonical.view().equals(default_open.view()));
+    CHECK(default_open.view().hash() == default_canonical.view().hash());
+    CHECK(default_open.view().compare(default_canonical.view()) == std::partial_ordering::equivalent);
+    CHECK(default_open.view().as_bundle().size() == 1);
+    CHECK_FALSE(default_open.view().as_bundle().at(0).has_value());
+
+    // Mutating a default-constructed open Bundle allocates its concrete payload.
+    Value allocated_unset{open_rate_before};
+    allocated_unset.as_bundle().begin_mutation().at(0).checked_mutable_as<Float>() = 5.0;
+    CHECK(allocated_unset.binding().ops_ref().dynamic_storage_metrics(allocated_unset.view().data()).live_bytes > 0);
+    CHECK(allocated_unset.view().as_bundle().at(0).checked_as<Float>() == 5.0);
+    const auto *open_indexed = checked_value_ops<IndexedValueOps>(allocated_unset.binding(), "open Bundle");
+    REQUIRE(open_indexed->clear_element != nullptr);
+    open_indexed->clear_element(open_indexed->context, allocated_unset.view().begin_mutation().mutable_data(), 0);
+    CHECK(allocated_unset.view().equals(default_open.view()));
+    CHECK(allocated_unset.view().hash() == default_open.view().hash());
+
+    // Registering subclasses later must never change scalar_type_for.
+    const auto *named_rate = registry.bundle(scope, "NamedRate", {{"n", number}, {"m", number}}, {rate});
+    const auto *late_rate  = registry.bundle(scope, "LateRate", {{"n", number}, {"a", number}, {"b", number}}, {rate});
+    CHECK(factory.scalar_type_for(rate) == open_rate_before);
+    CHECK(factory.scalar_type_for(holder) == open_holder_before);
+
+    // Open handle holds base, subclass, and late subclass cleanly, outside shared_value_pool.
+    const auto pool_before = shared_value_pool_metrics();
+    {
+        BundleBuilder named_builder{factory.exact_scalar_type_for(named_rate)};
+        named_builder.set("n", Value{Float{3.0}});
+        named_builder.set("m", Value{Float{4.0}});
+        const Value exact_named = named_builder.build();
+
+        BundleBuilder late_builder{factory.exact_scalar_type_for(late_rate)};
+        late_builder.set("n", Value{Float{3.0}});
+        late_builder.set("a", Value{Float{7.0}});
+        late_builder.set("b", Value{Float{8.0}});
+        const Value exact_late = late_builder.build();
+
+        Value open_named{open_rate_before};
+        open_rate_before.ops_ref().copy_assign_from(
+            open_rate_before, const_cast<void *>(open_named.view().data()),
+            exact_named.binding(), exact_named.view().data());
+        CHECK(open_named.view().concrete().schema() == named_rate);
+        CHECK(open_named.view().equals(exact_named.view()));
+        CHECK(open_named.view().hash() == exact_named.view().hash());
+
+        Value open_late{open_rate_before};
+        open_rate_before.ops_ref().copy_assign_from(
+            open_rate_before, const_cast<void *>(open_late.view().data()),
+            exact_late.binding(), exact_late.view().data());
+        CHECK(open_late.view().concrete().schema() == late_rate);
+        CHECK_FALSE(open_named.view().equals(open_late.view()));
+        CHECK(open_named.view().compare(open_late.view()) == std::partial_ordering::unordered);
+
+        // Copy & move preserve deep independent ownership (no shared pool usage).
+        Value copy_late{open_late};
+        CHECK(copy_late.view().equals(open_late.view()));
+        copy_late.view().begin_mutation().concrete().as_bundle().begin_mutation().at("a").checked_mutable_as<Float>() =
+            99.0;
+        CHECK(open_late.view().concrete().as_bundle().at("a").checked_as<Float>() == 7.0);
+        CHECK(copy_late.view().concrete().as_bundle().at("a").checked_as<Float>() == 99.0);
+
+        const auto pool_during = shared_value_pool_metrics();
+        CHECK(pool_during.live_values == pool_before.live_values);
+    }
+
+    // Abstract named Bundle can be default-constructed before any subclass exists.
+    const auto *abstract_base = registry.bundle(scope, "AbstractBase", {{"n", number}}, {}, true);
+    const auto open_abstract  = factory.scalar_type_for(abstract_base);
+    Value empty_abstract{open_abstract};
+    CHECK(empty_abstract.view().concrete().binding() == open_abstract);
+    const auto *impl_leaf = registry.bundle(scope, "ImplLeaf", {{"n", number}, {"k", number}}, {abstract_base});
+    BundleBuilder leaf_builder{factory.exact_scalar_type_for(impl_leaf)};
+    leaf_builder.set("n", Value{Float{11.0}});
+    leaf_builder.set("k", Value{Float{12.0}});
+    const Value leaf_val = leaf_builder.build();
+    open_abstract.ops_ref().copy_assign_from(
+        open_abstract, const_cast<void *>(empty_abstract.view().data()),
+        leaf_val.binding(), leaf_val.view().data());
+    CHECK(empty_abstract.view().concrete().schema() == impl_leaf);
+    CHECK(empty_abstract.view().concrete().as_bundle().at("k").checked_as<Float>() == 12.0);
+}
+
+TEST_CASE("value layouts: multi-level OpenBundle unwraps into inline and pooled closed Unions (hgraph#2665)")
+{
+    auto &registry     = TypeRegistry::instance();
+    auto &factory      = ValuePlanFactory::instance();
+    const auto *number = scalar_descriptor<Float>::value_meta();
+    static std::atomic<int> counter{0};
+    const std::string       scope = "tests.scalar_type_for.multilevel" + std::to_string(++counter);
+
+    const auto *base = registry.bundle(scope, "Base", {{"n", number}});
+    const auto *mid  = registry.bundle(scope, "Mid", {{"n", number}, {"m", number}}, {base});
+    const auto *grand = registry.bundle(scope, "Grand",
+                                        {{"n", number}, {"m", number}, {"a", number}, {"b", number},
+                                         {"c", number}, {"d", number}, {"e", number}},
+                                        {mid});
+    const auto *abs_mid = registry.bundle(scope, "AbsMid", {{"n", number}}, {base}, true);
+    const auto *abs_leaf = registry.bundle(scope, "AbsLeaf", {{"n", number}, {"z", number}}, {abs_mid});
+
+    const auto inline_snap = TypeRealizationSnapshot::capture(registry);
+    const auto pooled_snap = TypeRealizationSnapshot::capture(
+        registry, TypeRealizationOptions{.polymorphic_compound_storage = PolymorphicCompoundStoragePolicy::Pooled});
+    REQUIRE(inline_snap->inspect(base).representation == GraphValueRepresentation::InlineUnion);
+    REQUIRE(pooled_snap->inspect(base).representation == GraphValueRepresentation::PooledUnion);
+
+    // Subclass registered after snapshot capture must be rejected as UnrepresentableValue.
+    const auto *late_grand = registry.bundle(scope, "LateGrand", {{"n", number}, {"m", number}, {"x", number}}, {mid});
+
+    const auto make_open = [&](const ValueTypeMetaData *declared, const ValueTypeMetaData *concrete, double n,
+                               const char *extra_field, double extra_val) {
+        BundleBuilder builder{factory.exact_scalar_type_for(concrete)};
+        builder.set("n", Value{Float{n}});
+        if (extra_field != nullptr) { builder.set(extra_field, Value{Float{extra_val}}); }
+        const Value exact = builder.build();
+        const auto open_type = factory.scalar_type_for(declared);
+        Value open{open_type};
+        open_type.ops_ref().copy_assign_from(
+            open_type, const_cast<void *>(open.view().data()), exact.binding(), exact.view().data());
+        return open;
+    };
+
+    for (const auto *snap : {inline_snap.get(), pooled_snap.get()})
+    {
+        const auto graph_base = snap->graph_type_for(base);
+        Value::storage_type slot{*graph_base.record()};
+
+        // Copy & move OpenBundle(Mid) holding Grand into UnionEntry(Base) / PooledUnionEntry(Base).
+        const Value open_mid_copy = make_open(mid, grand, 1.0, "e", 42.0);
+        graph_base.ops_ref().copy_assign_from(
+            graph_base, slot.data(), open_mid_copy.binding(), open_mid_copy.view().data());
+        CHECK(ValueView{graph_base, slot.data()}.concrete().schema() == grand);
+        CHECK(ValueView{graph_base, slot.data()}.concrete().as_bundle().at("e").checked_as<Float>() == 42.0);
+        CHECK(ValueView{graph_base, slot.data()}.equals(open_mid_copy.view()));
+
+        Value open_mid_move = make_open(mid, grand, 2.0, "e", 43.0);
+        graph_base.ops_ref().move_assign_from(
+            graph_base, slot.data(), open_mid_move.binding(), const_cast<void *>(open_mid_move.view().data()));
+        CHECK(ValueView{graph_base, slot.data()}.concrete().schema() == grand);
+        CHECK(ValueView{graph_base, slot.data()}.concrete().as_bundle().at("e").checked_as<Float>() == 43.0);
+
+        // Copy OpenBundle(AbsMid) holding AbsLeaf into UnionEntry(Base) / PooledUnionEntry(Base).
+        const Value open_abs = make_open(abs_mid, abs_leaf, 3.0, "z", 99.0);
+        graph_base.ops_ref().copy_assign_from(
+            graph_base, slot.data(), open_abs.binding(), open_abs.view().data());
+        CHECK(ValueView{graph_base, slot.data()}.concrete().schema() == abs_leaf);
+        CHECK(ValueView{graph_base, slot.data()}.concrete().as_bundle().at("z").checked_as<Float>() == 99.0);
+
+        // LateGrand outside snapshot throws UnrepresentableValue (both copy and move).
+        Value open_late = make_open(mid, late_grand, 4.0, "x", 7.0);
+        CHECK_THROWS_AS(graph_base.ops_ref().copy_assign_from(
+                            graph_base, slot.data(), open_late.binding(), open_late.view().data()),
+                        UnrepresentableValue);
+        CHECK_THROWS_AS(graph_base.ops_ref().move_assign_from(
+                            graph_base, slot.data(), open_late.binding(),
+                            const_cast<void *>(open_late.view().data())),
+                        UnrepresentableValue);
+    }
+}
+
+TEST_CASE("value layouts: scalar_type_for preserves subclasses across recursive Owned and Shared edges (hgraph#2665)")
+{
+    auto &registry     = TypeRegistry::instance();
+    auto &factory      = ValuePlanFactory::instance();
+    const auto *number = scalar_descriptor<Float>::value_meta();
+    static std::atomic<int> counter{0};
+    const std::string       scope = "tests.scalar_type_for.recursive" + std::to_string(++counter);
+
+    // Owned recursive edge: Tree(n, child: Owned[Tree]) and NamedTree(Tree, tag)
+    const auto *tree       = registry.recursive_bundle(scope, "Tree", {{"n", number}, {"child", nullptr}});
+    const auto *owned_tree = registry.owned(tree);
+    const auto *named_tree = registry.bundle(scope, "NamedTree", {{"n", number}, {"child", owned_tree}, {"tag", number}},
+                                             {tree});
+
+    REQUIRE(active_type_realization() == nullptr);
+    const auto scalar_tree       = factory.scalar_type_for(tree);
+    const auto scalar_owned_tree = factory.scalar_type_for(owned_tree);
+    CHECK(scalar_owned_tree != factory.type_for(owned_tree));
+
+    // Build NamedTree(2, nullptr, 9) inside scalar_owned_tree, then Tree(1, child).
+    BundleBuilder leaf_builder{factory.exact_scalar_type_for(named_tree)};
+    leaf_builder.set("n", Value{Float{2.0}});
+    leaf_builder.set("tag", Value{Float{9.0}});
+    const Value leaf_exact = leaf_builder.build();
+
+    Value scalar_child{scalar_owned_tree};
+    scalar_owned_tree.ops_ref().copy_assign_from(
+        scalar_owned_tree, const_cast<void *>(scalar_child.view().data()),
+        leaf_exact.binding(), leaf_exact.view().data());
+    CHECK(scalar_child.view().concrete().schema() == named_tree);
+
+    BundleBuilder root_builder{factory.exact_scalar_type_for(tree)};
+    root_builder.set("n", Value{Float{1.0}});
+    root_builder.set("child", scalar_child.view());
+    const Value root_exact = root_builder.build();
+    Value scalar_root{scalar_tree};
+    scalar_tree.ops_ref().copy_assign_from(
+        scalar_tree, const_cast<void *>(scalar_root.view().data()),
+        root_exact.binding(), root_exact.view().data());
+
+    CHECK(scalar_root.view().concrete().schema() == tree);
+    const auto child_view = scalar_root.view().as_bundle().at("child");
+    CHECK(child_view.concrete().schema() == named_tree);
+    CHECK(child_view.concrete().as_bundle().at("tag").checked_as<Float>() == 9.0);
+
+    // Cross-domain copy into a graph snapshot (including null leaf child edge).
+    const auto snap = TypeRealizationSnapshot::capture(registry);
+    {
+        TypeRealizationScope scope_guard{snap.get()};
+        const auto snap_tree = snap->type_for(tree);
+        Value graph_root{snap_tree};
+        snap_tree.ops_ref().copy_assign_from(
+            snap_tree, const_cast<void *>(graph_root.view().data()),
+            scalar_root.binding(), scalar_root.view().data());
+        CHECK(graph_root.view().equals(scalar_root.view()));
+        CHECK(graph_root.view().as_bundle().at("child").concrete().schema() == named_tree);
+        CHECK(graph_root.view().as_bundle().at("child").concrete().as_bundle().at("tag").checked_as<Float>() == 9.0);
+    }
+
+    // Shared edge: SharedNode(n) -> NamedSharedNode(n, tag), held via Shared[SharedNode]
+    const auto *sbase = registry.bundle(scope, "SharedNode", {{"n", number}});
+    const auto *ssub  = registry.bundle(scope, "NamedSharedNode", {{"n", number}, {"tag", number}}, {sbase});
+    const auto *shared_sbase = registry.shared(sbase);
+    const auto scalar_shared = factory.scalar_type_for(shared_sbase);
+    CHECK(scalar_shared != factory.type_for(shared_sbase));
+
+    BundleBuilder ssub_builder{factory.exact_scalar_type_for(ssub)};
+    ssub_builder.set("n", Value{Float{5.0}});
+    ssub_builder.set("tag", Value{Float{77.0}});
+    const Value ssub_exact = ssub_builder.build();
+
+    Value scalar_shared_val{scalar_shared};
+    scalar_shared.ops_ref().copy_assign_from(
+        scalar_shared, const_cast<void *>(scalar_shared_val.view().data()),
+        ssub_exact.binding(), ssub_exact.view().data());
+    CHECK(scalar_shared_val.view().concrete().schema() == ssub);
+    CHECK(scalar_shared_val.view().concrete().as_bundle().at("tag").checked_as<Float>() == 77.0);
+
+    // Cross-domain copy of Shared[SharedNode] into graph snapshot and back.
+    const auto shared_snap = TypeRealizationSnapshot::capture(registry);
+    const auto *late_ssub  = registry.bundle(scope, "LateSharedNode", {{"n", number}, {"extra", number}}, {sbase});
+    {
+        TypeRealizationScope scope_guard{shared_snap.get()};
+        const auto graph_shared = shared_snap->type_for(shared_sbase);
+        Value graph_shared_val{graph_shared};
+        graph_shared.ops_ref().copy_assign_from(
+            graph_shared, const_cast<void *>(graph_shared_val.view().data()),
+            scalar_shared_val.binding(), scalar_shared_val.view().data());
+        CHECK(graph_shared_val.view().concrete().schema() == ssub);
+        CHECK(graph_shared_val.view().equals(scalar_shared_val.view()));
+
+        // LateSharedNode outside snapshot throws UnrepresentableValue when copied to graph Shared.
+        BundleBuilder late_builder{factory.exact_scalar_type_for(late_ssub)};
+        late_builder.set("n", Value{Float{6.0}});
+        late_builder.set("extra", Value{Float{88.0}});
+        const Value late_exact = late_builder.build();
+        Value scalar_late_shared{scalar_shared};
+        scalar_shared.ops_ref().copy_assign_from(
+            scalar_shared, const_cast<void *>(scalar_late_shared.view().data()),
+            late_exact.binding(), late_exact.view().data());
+        CHECK_THROWS_AS(graph_shared.ops_ref().copy_assign_from(
+                            graph_shared, const_cast<void *>(graph_shared_val.view().data()),
+                            scalar_late_shared.binding(), scalar_late_shared.view().data()),
+                        UnrepresentableValue);
+    }
+}
+
+TEST_CASE("value layouts: scalar_type_for and snapshot containers compare, hash and look up identically (hgraph#2665)")
+{
+    const Generations types;
+    auto &factory = ValuePlanFactory::instance();
+    const wiring_detail::ScalarComparison scalars;
+    const Value one{Float{1.0}};
+
+    const auto scalar_env = [&](const ValueTypeMetaData *rate_schema, double n) {
+        const Value rate_exact = types.plain(rate_schema, n);
+        BundleBuilder holder_b{factory.exact_scalar_type_for(types.holder)};
+        holder_b.set("rate", rate_exact.view());
+        const Value holder_exact = holder_b.build();
+        BundleBuilder env_b{factory.exact_scalar_type_for(types.env)};
+        env_b.set("holder", holder_exact.view());
+        const Value env_exact = env_b.build();
+        const auto open_env = factory.scalar_type_for(types.env);
+        Value result{open_env};
+        open_env.ops_ref().copy_assign_from(
+            open_env, const_cast<void *>(result.view().data()),
+            env_exact.binding(), env_exact.view().data());
+        return result;
+    };
+
+    for (const auto *schema : {types.rate, types.named_rate})
+    {
+        const Value from_scalar = scalar_env(schema, 3.0);
+        const Value from_first  = types.env_in(*types.first, types.plain(schema, 3.0));
+        const Value from_second = types.env_in(*types.second, types.plain(schema, 3.0));
+
+        CHECK(from_scalar.view().equals(from_first.view()));
+        CHECK(from_scalar.view().equals(from_second.view()));
+        CHECK(from_scalar.view().hash() == from_first.view().hash());
+        CHECK(from_scalar.view().hash() == from_second.view().hash());
+        CHECK(scalars.equal(from_scalar, from_first));
+        CHECK(scalars.equal(from_scalar, from_second));
+
+        SetBuilder scalar_set_b{factory.scalar_type_for(types.env)};
+        scalar_set_b.insert(from_scalar.view());
+        const Value scalar_set = scalar_set_b.build();
+
+        SetBuilder snap_set_b{types.first->type_for(types.env)};
+        snap_set_b.insert(from_first.view());
+        const Value snap_set = snap_set_b.build();
+
+        CHECK(scalar_set.view().equals(snap_set.view()));
+        CHECK(scalar_set.view().hash() == snap_set.view().hash());
+        CHECK(scalar_set.view().as_set().contains(from_first.view()));
+        CHECK(scalar_set.view().as_set().contains(from_second.view()));
+        CHECK(snap_set.view().as_set().contains(from_scalar.view()));
+
+        MapBuilder scalar_map_b{factory.scalar_type_for(types.env), one.binding()};
+        scalar_map_b.set_item(from_scalar.view(), one.view());
+        const Value scalar_map = scalar_map_b.build();
+
+        MapBuilder snap_map_b{types.first->type_for(types.env), one.binding()};
+        snap_map_b.set_item(from_first.view(), one.view());
+        const Value snap_map = snap_map_b.build();
+
+        CHECK(scalar_map.view().equals(snap_map.view()));
+        CHECK(scalar_map.view().as_map().at(from_second.view()).checked_as<Float>() == 1.0);
+        CHECK(snap_map.view().as_map().at(from_scalar.view()).checked_as<Float>() == 1.0);
+    }
+
+    // ScalarComparison still distinguishes +0.0 from -0.0 across scalar and snapshot layouts.
+    const Value pos_zero = scalar_env(types.rate, 0.0);
+    const Value neg_zero = types.env_in(*types.first, types.plain(types.rate, -0.0));
+    CHECK(pos_zero.view().equals(neg_zero.view()));
+    CHECK_FALSE(scalars.equal(pos_zero, neg_zero));
 }

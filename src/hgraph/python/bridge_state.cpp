@@ -8,6 +8,7 @@
 #if HGRAPH_ENABLE_PYTHON_USER_NODES
 
 #include <hgraph/types/frame.h>
+#include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
 #include <hgraph/types/series.h>
@@ -441,7 +442,27 @@ struct PythonBundleBindingEntry {
           *static_cast<const PythonBundleValue *>(concrete_memory);
       if (stored.object != nullptr &&
           nb::isinstance(nb::handle{stored.object}, self.class_info().type)) {
-        value(dst) = stored;
+        // Keep the value's concrete class (active_schema) when copying a
+        // subclass into a base slot, and rebind only its layout to the
+        // destination's realization (clearing cached field projections).
+        const auto *target_schema =
+            stored.active_schema != nullptr ? stored.active_schema : self.schema;
+        ValueTypeRef target_binding = self.binding;
+        if (target_schema != self.schema) {
+          const auto resolved =
+              active_type_realization() != nullptr
+                  ? value_type_for_active_realization(target_schema)
+                  : (self.binding ==
+                             ValuePlanFactory::instance().scalar_type_for(
+                                 self.schema)
+                         ? ValuePlanFactory::instance().scalar_type_for(
+                               target_schema)
+                         : ValuePlanFactory::instance().type_for(target_schema));
+          if (resolved && is_python_bundle_binding(resolved)) {
+            target_binding = resolved;
+          }
+        }
+        value(dst).set(nb::handle{stored.object}, target_schema, target_binding);
         return;
       }
     }

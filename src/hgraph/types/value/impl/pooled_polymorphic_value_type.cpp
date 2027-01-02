@@ -1,6 +1,7 @@
 #include "pooled_polymorphic_value_type.h"
 
 #include "../../metadata/detail/realized_value_seams.h"
+#include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/python_ops.h>
 
 #include <hgraph/types/value/container_ops.h>
@@ -264,11 +265,8 @@ struct PooledUnionEntry {
   copy_source(ValueTypeRef source, const void *src) const {
     if (source == binding)
       return {active_type(src), payload(stored_allocation(src))};
-    if (source.schema() == declared) {
-      const auto concrete = source.ops_ref().concrete_type(source, src);
-      return {concrete, source.ops_ref().concrete_memory(src)};
-    }
-    return {source, src};
+    const auto concrete = source.ops_ref().concrete_type(source, src);
+    return {concrete, source.ops_ref().concrete_memory(src)};
   }
 
   [[nodiscard]] std::pair<ValueTypeRef, void *> move_source(ValueTypeRef source,
@@ -276,19 +274,19 @@ struct PooledUnionEntry {
     if (source == binding)
       return {active_type(src),
               const_cast<void *>(payload(stored_allocation(src)))};
-    if (source.schema() == declared) {
-      const auto concrete = source.ops_ref().concrete_type(source, src);
-      return {concrete, source.ops_ref().writable_concrete_memory(src)};
-    }
-    return {source, src};
+    const auto concrete = source.ops_ref().concrete_type(source, src);
+    return {concrete, source.ops_ref().writable_concrete_memory(src)};
   }
 
   static bool accepts_source(const void *context, ValueTypeRef binding,
                              ValueTypeRef source) noexcept {
     const auto &self = entry(context);
     return binding == self.binding && source &&
-           (source.schema() == self.declared ||
-            self.alternative_for_schema(source.schema()));
+           (source == self.binding || source.schema() == self.declared ||
+            self.alternative_for_schema(source.schema()) ||
+            (source.schema() != nullptr &&
+             TypeRegistry::instance().value_is_a(source.schema(),
+                                                 self.declared)));
   }
 
   static void copy_assign_from(const void *context, ValueTypeRef, void *dst,
@@ -312,6 +310,10 @@ struct PooledUnionEntry {
     const auto &self = entry(context);
     if (source == self.binding) {
       move_assign(dst, src, context);
+      return;
+    }
+    if (!source.ops_ref().can_begin_mutation()) {
+      copy_assign_from(context, self.binding, dst, source, src);
       return;
     }
     const auto [actual_type, actual_memory] = self.move_source(source, src);
