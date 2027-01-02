@@ -6,6 +6,9 @@ by the class and the values, never by that layout. A class registers once in a
 process, so each test makes its own.
 """
 import dataclasses
+import subprocess
+import sys
+import typing
 from itertools import count
 
 import hgraph as hg
@@ -289,4 +292,229 @@ def test_a_container_keeps_the_subclass_in_a_tuple_field(hold):
     family = _Family()
     Row = _class(row=tuple[family.Rate, ...])
     value = hold(Row((family.NamedRate(3, "x"),)))
+    assert _received(value) == [value]
+
+
+def test_a_field_of_any_type_holds_an_unseen_subclass_of_a_class_beside_it():
+    """An Any field holding an unseen subclass beside a base-typed field keeps
+    both values and does not alter dict conversion of the base field."""
+    Rate = _class(n=int)
+    Envelope = _class(rate=Rate, extra=object)
+    # Register Rate before LateRate exists so LateRate is unseen.
+    assert _received(Rate(0)) == [Rate(0)]
+    LateRate = _class(Rate, extra=int)
+
+    dict_beside_late = Envelope({"n": 3}, LateRate(4, 5))
+    assert _received(dict_beside_late) == [Envelope(Rate(3), LateRate(4, 5))]
+
+    both_late = Envelope(LateRate(1, 2), LateRate(3, 4))
+    assert _received(both_late) == [both_late]
+
+    in_list = [Envelope(Rate(1), LateRate(2, 3)), Envelope(LateRate(4, 5), "b")]
+    assert _received(in_list) == [in_list]
+
+
+@pytest.mark.parametrize("tp, wrap", [
+    pytest.param(lambda h: h, lambda x: x, id="bare"),
+    pytest.param(lambda h: list[h], lambda x: [x], id="list"),
+    pytest.param(lambda h: tuple[h, ...], lambda x: (x,), id="tuple"),
+    pytest.param(lambda h: list[tuple[h, ...]], lambda x: [(x,)], id="nested"),
+])
+def test_an_attribute_with_a_new_class_at_each_read_is_read_once(tp, wrap):
+    """Single-pass scalar conversion reads a dynamic attribute once per object
+    and never retries into a loop (replaces #2668's two-pass retry-limit error)."""
+    Holder = _class(extra=object)
+    reads = 0
+
+    class DynamicAttr:
+        @property
+        def extra(self):
+            nonlocal reads
+            reads += 1
+            cls = _class(n=int)
+            return cls(reads)
+
+    received = []
+    scalar_type = tp(Holder)
+
+    @hg.compute_node
+    def receive_holder(ts: hg.TS[int], value: scalar_type) -> hg.TS[int]:
+        received.append(value)
+        return ts.value
+
+    @hg.graph
+    def typed_app(ts: hg.TS[int]) -> hg.TS[int]:
+        return receive_holder(ts, wrap(DynamicAttr()))
+
+    assert eval_node(typed_app, [1]) == [1]
+    assert reads == 1
+    assert len(received) == 1
+
+
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda h, c: (h(c(1, 2)),), id="homogeneous-tuple"),
+    pytest.param(lambda h, c: (h(c(1, 2)), 1), id="heterogeneous-tuple"),
+    pytest.param(lambda h, c: ((h(c(1, 2)),),), id="nested-tuple"),
+])
+def test_tuple_scalars_preserve_subclass_in_field(make):
+    """hgraph#2660: tuples of CompoundScalar values keep subclass fields."""
+    Base = _class(n=int)
+    Child = _class(Base, m=int)
+    Holder = _class(item=Base)
+    value = make(Holder, Child)
+    assert _received(value) == [value]
+
+
+@pytest.mark.parametrize("mode", ["object", "typed", "tuple"])
+def test_late_subclass_is_preserved_outside_a_running_graph(mode):
+    """Operator Ruling A: a subclass defined after its base was used stays
+    intact in detached scalars instead of being sliced to its base."""
+    Rate = _class(n=int)
+    Holder = _class(rate=Rate)
+    assert _received(Holder(Rate(1))) == [Holder(Rate(1))]
+
+    Late = _class(Rate, extra=int)
+    expected = (Holder(Late(4, 5)),) if mode == "tuple" else Holder(Late(4, 5))
+
+    if mode == "typed":
+        received = []
+
+        @hg.compute_node
+        def receive_typed(ts: hg.TS[int], c: Holder) -> hg.TS[int]:
+            received.append(c)
+            return ts.value
+
+        @hg.graph
+        def application(ts: hg.TS[int]) -> hg.TS[int]:
+            return receive_typed(ts, expected)
+
+        assert eval_node(application, [1]) == [1]
+        assert received == [expected]
+    else:
+        assert _received(expected) == [expected]
+
+
+def test_plain_dataclass_in_graph_projects_unseen_rate_subclass_as_base():
+    """Edit 3: a plain dataclass in a running graph projects an unseen Rate
+    subclass through the graph snapshot's Rate binding without throwing."""
+    Rate = _class(n=int)
+    Plain = _class(None, rate=Rate)
+    late_box = []
+
+    @hg.compute_node
+    def produce(ts: hg.TS[int]) -> hg.TS[Plain]:
+        if ts.value == 1:
+            return Plain(Rate(1))
+        if not late_box:
+            late_box.append(_class(Rate, extra=int))
+        return Plain(late_box[0](4, 5))
+
+    @hg.graph
+    def from_node(ts: hg.TS[int]) -> hg.TS[Rate]:
+        return produce(ts).rate
+
+    assert eval_node(from_node, [1, 2]) == [Rate(1), Rate(4)]
+
+    # Copying a detached scalar Plain(Late(...)) into a graph TS[Plain] slot
+    # also rebinds to the destination slot's realization.
+    Rate2 = _class(n=int)
+    Plain2 = _class(None, rate=Rate2)
+    assert _received(Rate2(0)) == [Rate2(0)]
+    Late2 = _class(Rate2, extra=int)
+
+    @hg.graph
+    def from_const(ts: hg.TS[int]) -> hg.TS[Rate2]:
+        return hg.const(Plain2(Late2(4, 5)), hg.TS[Plain2]).rate
+
+    assert eval_node(from_const, [1]) == [Rate2(4)]
+
+
+def test_recursive_compound_scalar_preserves_subclass_without_snapshot():
+    """Edit 4: recursive Owned edges preserve subclasses in detached scalars."""
+    ns = f"tests.scalar_layouts.tree_{next(_NUMBER)}"
+
+    @dataclasses.dataclass(frozen=True)
+    class Tree(hg.CompoundScalar, namespace=ns):
+        n: int = 0
+        child: typing.Optional["Tree"] = None
+
+    @dataclasses.dataclass(frozen=True)
+    class NamedTree(Tree, namespace=ns):
+        name: str = ""
+
+    value = Tree(1, NamedTree(2, None, "x"))
+    assert _received(value) == [value]
+    assert _received((value,)) == [(value,)]
+    assert _received({"t": value}) == [{"t": value}]
+
+
+def test_reset_registries_with_compound_scalar_in_global_state_exits_cleanly():
+    """Edit 5: reset_registries with CompoundScalar values alive in GlobalState
+    neither calls std::terminate nor crashes on interpreter teardown."""
+    code = (
+        "import dataclasses, hgraph as hg, _hgraph\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class Rate(hg.CompoundScalar):\n"
+        "    n: int = 0\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class NamedRate(Rate):\n"
+        "    name: str = ''\n"
+        "state = hg.GlobalState()\n"
+        "state['a'] = Rate(3)\n"
+        "state['b'] = NamedRate(3, 'x')\n"
+        "_hgraph.reset_registries()\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("hold, typed", [
+    pytest.param(lambda cfg: {"a": cfg}, False, id="dict-value-object"),
+    pytest.param(lambda cfg: {"a": cfg}, True, id="dict-value-typed"),
+    pytest.param(lambda cfg: {cfg: 1}, False, id="dict-key"),
+    pytest.param(lambda cfg: frozenset({cfg}), False, id="frozenset"),
+    pytest.param(lambda cfg: {cfg}, False, id="set"),
+])
+def test_dict_and_set_scalars_preserve_compound_scalar_fields_with_subclass(hold, typed):
+    """hgraph#2653: dicts and sets of CompoundScalar keep real field values
+    when the class has a subclass."""
+    Cfg = _class(n=int)
+    _class(Cfg, m=int)
+    value = hold(Cfg(7))
+    if typed:
+        received = []
+
+        @hg.compute_node
+        def receive_typed(ts: hg.TS[int], c: dict[str, Cfg]) -> hg.TS[int]:
+            received.append(c)
+            return ts.value
+
+        @hg.graph
+        def application(ts: hg.TS[int]) -> hg.TS[int]:
+            return receive_typed(ts, value)
+
+        assert eval_node(application, [1]) == [1]
+        assert received == [value]
+    else:
+        assert _received(value) == [value]
+
+
+@pytest.mark.parametrize("make", [
+    pytest.param(lambda e, u: (e(1, "a"), e(3, u("hi")), e(5, "b")), id="tuple"),
+    pytest.param(lambda e, u: ((e(1, "a"),), (e(3, u("hi")),), (e(5, "b"),)), id="nested"),
+    pytest.param(lambda e, u: [e(1, "a"), e(3, u("hi")), e(5, "b")], id="list"),
+    pytest.param(lambda e, u: {"a": e(1, "a"), "b": e(3, u("hi")), "c": e(5, "b")}, id="dict-value"),
+    pytest.param(lambda e, u: frozenset({e(1, "a"), e(3, u("hi")), e(5, "b")}), id="frozenset"),
+    pytest.param(lambda e, u: {e(1, "a"), e(3, u("hi")), e(5, "b")}, id="set"),
+    pytest.param(lambda e, u: {u("hi"): e(1, "a"), u("lo"): e(3, "b")}, id="unseen-dict-key"),
+    pytest.param(lambda e, u: {e(1, "a"): u("hi"), e(3, "b"): u("lo")}, id="unseen-dict-value"),
+])
+def test_a_container_holds_an_unseen_class_between_subclass_values(make):
+    """Finding 2: a container holding an unseen class between subclass-bearing
+    values converts in one layout without crashing or slicing."""
+    KeyBase = _class(k=int)
+    KeyChild = _class(KeyBase, m=int)
+    Envelope = _class(item=KeyBase, extra=object)
+    Unseen = _class(label=str)
+    value = make(lambda k, extra: Envelope(KeyChild(k, k + 1), extra), Unseen)
     assert _received(value) == [value]
