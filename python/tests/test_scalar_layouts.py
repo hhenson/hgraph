@@ -688,8 +688,9 @@ def test_cyclic_python_object_in_open_box_beside_unseen_class():
 
 
 def test_reset_registries_with_compound_scalar_in_global_state_exits_cleanly():
-    """Edit 5: reset_registries with CompoundScalar values alive in GlobalState
-    neither calls std::terminate nor crashes on interpreter teardown."""
+    """Edit 5: reset_registries with CompoundScalar and Shared[T] values alive
+    in GlobalState neither calls std::terminate nor crashes on post-reset use
+    or interpreter teardown."""
     code = (
         "import dataclasses, hgraph as hg, _hgraph\n"
         "@dataclasses.dataclass(frozen=True)\n"
@@ -698,13 +699,34 @@ def test_reset_registries_with_compound_scalar_in_global_state_exits_cleanly():
         "@dataclasses.dataclass(frozen=True)\n"
         "class NamedRate(Rate):\n"
         "    name: str = ''\n"
+        "@dataclasses.dataclass(frozen=True)\n"
+        "class SharedHolder(hg.CompoundScalar):\n"
+        "    item: hg.Shared[Rate] = None\n"
         "state = hg.GlobalState()\n"
         "state['a'] = Rate(3)\n"
         "state['b'] = NamedRate(3, 'x')\n"
+        "state['s'] = SharedHolder(NamedRate(7, 's'))\n"
         "_hgraph.reset_registries()\n"
+        "assert len(state) == 0\n"
+        "# Allocate fresh values after reset to churn heap memory before teardown.\n"
+        "fresh = hg.GlobalState()\n"
+        "for i in range(64):\n"
+        "    fresh[f'k{i}'] = [i, str(i)]\n"
+        "state['after'] = 42\n"
+        "assert state['after'] == 42\n"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_homogeneous_none_tuple_refused_like_list_while_heterogeneous_allows_none():
+    """Homogeneous tuples reject None elements like List from_python (matching
+    0.9.43/main and tuple[object, ...]); heterogeneous tuples keep unset slots."""
+    with pytest.raises(Exception, match="List value does not allow None elements"):
+        _received((None,))
+    with pytest.raises(Exception, match="List value does not allow None elements"):
+        _received((None, None))
+    assert _received((1, None)) == [(1, None)]
 
 
 @pytest.mark.parametrize("hold, typed", [

@@ -267,6 +267,22 @@ void owned_move_assign(void *dst, void *src, const void *) {
   destroy_owned_allocation(previous);
 }
 
+[[nodiscard]] DynamicStorageMetrics
+owned_allocation_dynamic_storage_metrics(const void *memory) noexcept {
+  const auto *allocation = owned_allocation(memory);
+  if (allocation == nullptr) {
+    return {};
+  }
+  const auto type = owned_allocation_type(*allocation);
+  const auto layout = owned_allocation_layout(type.checked_plan());
+  DynamicStorageMetrics result{
+      .live_bytes = layout.size,
+      .reserved_bytes = layout.size,
+  };
+  result += type.ops_ref().dynamic_storage_metrics(owned_payload(*allocation));
+  return result;
+}
+
 using SharedValueAllocation = value_impl::SharedValueAllocation;
 
 [[nodiscard]] const SharedValueAllocation *
@@ -1340,20 +1356,7 @@ struct OwnedValueEntry {
 
   [[nodiscard]] static DynamicStorageMetrics
   dynamic_storage_metrics(const void *, const void *memory) noexcept {
-    const auto *allocation = owned_allocation(memory);
-    if (allocation == nullptr) {
-      return {};
-    }
-
-    const auto type = allocation_type(allocation);
-    const auto layout = owned_allocation_layout(type.checked_plan());
-    DynamicStorageMetrics result{
-        .live_bytes = layout.size,
-        .reserved_bytes = layout.size,
-    };
-    result +=
-        type.ops_ref().dynamic_storage_metrics(owned_payload(*allocation));
-    return result;
+    return owned_allocation_dynamic_storage_metrics(memory);
   }
 };
 
@@ -1977,7 +1980,8 @@ struct OpenBundleEntry {
       if (source == self.binding) {
         return true;
       }
-      return TypeRegistry::instance().value_is_a(source.schema(),
+      return source.schema()->is_named_bundle() &&
+             TypeRegistry::instance().value_is_a(source.schema(),
                                                  self.declared);
     });
   }
@@ -2001,7 +2005,8 @@ struct OpenBundleEntry {
             ? source.ops_ref().writable_concrete_memory(const_cast<void *>(src))
             : source.ops_ref().concrete_memory(src);
     if (!actual_type || actual_type.schema() == nullptr ||
-        actual_memory == nullptr || actual_type.schema()->is_abstract_bundle() ||
+        actual_memory == nullptr || !actual_type.schema()->is_named_bundle() ||
+        actual_type.schema()->is_abstract_bundle() ||
         !TypeRegistry::instance().value_is_a(actual_type.schema(),
                                              self.declared)) {
       throw UnrepresentableValue(
@@ -2092,19 +2097,7 @@ struct OpenBundleEntry {
 
   [[nodiscard]] static DynamicStorageMetrics
   dynamic_storage_metrics(const void *, const void *memory) noexcept {
-    const auto *allocation = owned_allocation(memory);
-    if (allocation == nullptr) {
-      return {};
-    }
-    const auto type = owned_allocation_type(*allocation);
-    const auto layout = owned_allocation_layout(type.checked_plan());
-    DynamicStorageMetrics result{
-        .live_bytes = layout.size,
-        .reserved_bytes = layout.size,
-    };
-    result +=
-        type.ops_ref().dynamic_storage_metrics(owned_payload(*allocation));
-    return result;
+    return owned_allocation_dynamic_storage_metrics(memory);
   }
 
   [[nodiscard]] static std::size_t indexed_size(const void *context,
@@ -3471,18 +3464,8 @@ ValuePlanFactory::synthesise_scalar_type(const ValueTypeMetaData *schema) {
       break;
     }
     std::vector<ValueTypeRef> fields;
-    fields.reserve(schema->field_count);
-    bool changed = false;
-    for (std::size_t index = 0; index < schema->field_count; ++index) {
-      const auto *field_schema = schema->fields[index].type;
-      const auto child = scalar_type_for(field_schema);
-      if (!child) {
-        throw std::logic_error(
-            "ValuePlanFactory: bundle field has no resolvable scalar binding");
-      }
-      fields.push_back(child);
-      changed = changed || child != find_type(field_schema);
-    }
+    const bool changed =
+        resolve_scalar_composite_fields(schema, "bundle", fields);
     if (python_bundle) {
       if (changed && provider->bundle_binding_for != nullptr) {
         type = provider->bundle_binding_for(schema, fields);
@@ -3501,18 +3484,8 @@ ValuePlanFactory::synthesise_scalar_type(const ValueTypeMetaData *schema) {
   case ValueTypeKind::Tuple:
   case ValueTypeKind::Optional: {
     std::vector<ValueTypeRef> fields;
-    fields.reserve(schema->field_count);
-    bool changed = false;
-    for (std::size_t index = 0; index < schema->field_count; ++index) {
-      const auto *field_schema = schema->fields[index].type;
-      const auto child = scalar_type_for(field_schema);
-      if (!child) {
-        throw std::logic_error(
-            "ValuePlanFactory: composite field has no resolvable scalar binding");
-      }
-      fields.push_back(child);
-      changed = changed || child != find_type(field_schema);
-    }
+    const bool changed =
+        resolve_scalar_composite_fields(schema, "composite", fields);
     type = changed ? realized_composite_type_for(schema, fields)
                    : type_for(schema);
     break;
@@ -3602,6 +3575,25 @@ ValuePlanFactory::synthesise_scalar_type(const ValueTypeMetaData *schema) {
   return it->second;
 }
 
+bool ValuePlanFactory::resolve_scalar_composite_fields(
+    const ValueTypeMetaData *schema, const char *context,
+    std::vector<ValueTypeRef> &fields) {
+  fields.clear();
+  fields.reserve(schema->field_count);
+  bool changed = false;
+  for (std::size_t index = 0; index < schema->field_count; ++index) {
+    const auto *field_schema = schema->fields[index].type;
+    const auto child = scalar_type_for(field_schema);
+    if (!child) {
+      throw std::logic_error("ValuePlanFactory: " + std::string{context} +
+                             " field has no resolvable scalar binding");
+    }
+    fields.push_back(child);
+    changed = changed || child != find_type(field_schema);
+  }
+  return changed;
+}
+
 ValueTypeRef ValuePlanFactory::synthesise_exact_scalar_type(
     const ValueTypeMetaData *schema) {
   const PythonStorageProvider *provider = python_storage_provider();
@@ -3616,18 +3608,8 @@ ValueTypeRef ValuePlanFactory::synthesise_exact_scalar_type(
   }
 
   std::vector<ValueTypeRef> fields;
-  fields.reserve(schema->field_count);
-  bool changed = false;
-  for (std::size_t index = 0; index < schema->field_count; ++index) {
-    const auto *field_schema = schema->fields[index].type;
-    const auto child = scalar_type_for(field_schema);
-    if (!child) {
-      throw std::logic_error(
-          "ValuePlanFactory: named bundle field has no resolvable scalar binding");
-    }
-    fields.push_back(child);
-    changed = changed || child != find_type(field_schema);
-  }
+  const bool changed =
+      resolve_scalar_composite_fields(schema, "named bundle", fields);
   const auto type = changed ? realized_composite_type_for(schema, fields)
                             : type_for(schema);
   std::lock_guard lock(mutex_);
@@ -3761,7 +3743,8 @@ void open_bundle_assign(const void *context, void *memory,
                         const ValueTypeMetaData *concrete_schema, FillFn fill,
                         void *fill_context) {
   const auto &self = OpenBundleEntry::entry(context);
-  if (concrete_schema == nullptr || concrete_schema->is_abstract_bundle() ||
+  if (concrete_schema == nullptr || !concrete_schema->is_named_bundle() ||
+      concrete_schema->is_abstract_bundle() ||
       !TypeRegistry::instance().value_is_a(concrete_schema, self.declared)) {
     throw std::invalid_argument(
         "open Bundle '" + std::string{self.declared->name()} +

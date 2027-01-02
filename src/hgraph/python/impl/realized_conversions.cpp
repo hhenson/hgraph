@@ -569,49 +569,71 @@ namespace hgraph::python_bridge
             throw std::invalid_argument("Python structured scalar schema inference is ambiguous");
         }
 
-        [[nodiscard]] ValueTypeRef python_source_type(const PolymorphicAlternatives &view, nb::handle source)
+        [[nodiscard]] const ValueTypeMetaData *
+        resolve_bundle_schema_from_python(const ValueTypeMetaData *declared,
+                                          std::span<const ValueTypeMetaData *const> candidates,
+                                          nb::handle source,
+                                          bool allow_monomorphic_fallback)
         {
-            std::vector<const ValueTypeMetaData *> schemas;
-            schemas.reserve(view.alternatives.size());
-            for (const auto alternative : view.alternatives) { schemas.push_back(alternative.schema()); }
-            if (const auto *matched = match_bundle_schema_by_class(schemas, source))
+            if (const auto *matched = match_bundle_schema_by_class(candidates, source))
             {
-                for (const auto alternative : view.alternatives)
-                {
-                    if (alternative.schema() == matched) { return alternative; }
-                }
+                return matched;
             }
 
             nb::object object = nb::borrow<nb::object>(source);
             if (nb::isinstance<nb::dict>(object))
             {
-                const auto discriminator = view.declared->bundle_discriminator();
+                const auto discriminator = declared->bundle_discriminator();
                 nb::dict   map           = nb::cast<nb::dict>(object);
                 nb::str    key{std::string{discriminator}.c_str()};
                 if (!map.contains(key))
                 {
+                    if (allow_monomorphic_fallback) { return declared; }
                     throw std::invalid_argument("polymorphic Bundle dictionaries require the configured type discriminator");
                 }
-                const auto   requested = nb::cast<std::string>(map[key]);
-                ValueTypeRef match{};
-                for (const auto alternative : view.alternatives)
+                if (!allow_monomorphic_fallback || nb::isinstance<nb::str>(map[key]))
                 {
-                    if (alternative.schema()->matches_bundle_discriminator(requested))
+                    const auto               requested = nb::cast<std::string>(map[key]);
+                    const ValueTypeMetaData *match     = nullptr;
+                    for (const auto *candidate : candidates)
                     {
-                        if (match) { throw std::invalid_argument("polymorphic Bundle discriminator is ambiguous"); }
-                        match = alternative;
+                        if (candidate->matches_bundle_discriminator(requested))
+                        {
+                            if (match != nullptr)
+                            {
+                                throw std::invalid_argument("polymorphic Bundle discriminator is ambiguous");
+                            }
+                            match = candidate;
+                        }
                     }
+                    if (match != nullptr) { return match; }
                 }
-                if (match) { return match; }
+                if (allow_monomorphic_fallback) { return declared; }
                 throw std::invalid_argument("polymorphic Bundle discriminator names no valid alternative");
             }
+
+            if (allow_monomorphic_fallback) { return declared; }
+
             const nb::object  source_class    = nb::getattr(object, "__class__");
             const nb::object  source_module   = nb::getattr(source_class, "__module__");
             const nb::object  source_qualname = nb::getattr(source_class, "__qualname__");
             const std::string source_name =
                 nb::cast<std::string>(source_module) + "." + nb::cast<std::string>(source_qualname);
             throw std::invalid_argument("value of Python type '" + source_name + "' is not an instance of closed Bundle '" +
-                                        std::string{view.declared->name()} + "'");
+                                        std::string{declared->name()} + "'");
+        }
+
+        [[nodiscard]] ValueTypeRef python_source_type(const PolymorphicAlternatives &view, nb::handle source)
+        {
+            std::vector<const ValueTypeMetaData *> schemas;
+            schemas.reserve(view.alternatives.size());
+            for (const auto alternative : view.alternatives) { schemas.push_back(alternative.schema()); }
+            const auto *matched = resolve_bundle_schema_from_python(view.declared, schemas, source, false);
+            for (const auto alternative : view.alternatives)
+            {
+                if (alternative.schema() == matched) { return alternative; }
+            }
+            throw std::logic_error("resolved Bundle schema is missing from closed alternatives");
         }
 
         ValueTypeRef polymorphic_source_type(const void *context, PyRef source)
@@ -642,7 +664,7 @@ namespace hgraph::python_bridge
         [[nodiscard]] const ValueTypeMetaData *resolve_open_bundle_schema(const ValueTypeMetaData *declared,
                                                                           nb::handle source)
         {
-            nb::object object = nb::borrow<nb::object>(source);
+            nb::object object  = nb::borrow<nb::object>(source);
             const bool is_dict = nb::isinstance<nb::dict>(object);
             if (!is_dict && !is_python_sequence(source) && !is_python_text_or_bytes(source))
             {
@@ -652,12 +674,8 @@ namespace hgraph::python_bridge
                 }
             }
 
-            auto &registry = TypeRegistry::instance();
+            auto      &registry    = TypeRegistry::instance();
             const auto descendants = registry.bundle_descendants(declared);
-            if (const auto *matched = match_bundle_schema_by_class(descendants, source))
-            {
-                return matched;
-            }
 
             // Whether a discriminator-free dict / sequence / attribute proxy is
             // accepted depends on the classes known when the outermost
@@ -669,46 +687,7 @@ namespace hgraph::python_bridge
                 return start_gen.has_value() && first_child > *start_gen;
             }();
 
-            if (is_dict)
-            {
-                const auto discriminator = declared->bundle_discriminator();
-                nb::dict   map           = nb::cast<nb::dict>(object);
-                nb::str    key{std::string{discriminator}.c_str()};
-                if (!map.contains(key))
-                {
-                    if (monomorphic_at_start) { return declared; }
-                    throw std::invalid_argument("polymorphic Bundle dictionaries require the configured type discriminator");
-                }
-                if (nb::isinstance<nb::str>(map[key]))
-                {
-                    const auto               requested = nb::cast<std::string>(map[key]);
-                    const ValueTypeMetaData *match     = nullptr;
-                    for (const auto *candidate : descendants)
-                    {
-                        if (candidate->matches_bundle_discriminator(requested))
-                        {
-                            if (match != nullptr)
-                            {
-                                throw std::invalid_argument("polymorphic Bundle discriminator is ambiguous");
-                            }
-                            match = candidate;
-                        }
-                    }
-                    if (match != nullptr) { return match; }
-                }
-                if (monomorphic_at_start) { return declared; }
-                throw std::invalid_argument("polymorphic Bundle discriminator names no valid alternative");
-            }
-
-            if (monomorphic_at_start) { return declared; }
-
-            const nb::object  source_class    = nb::getattr(object, "__class__");
-            const nb::object  source_module   = nb::getattr(source_class, "__module__");
-            const nb::object  source_qualname = nb::getattr(source_class, "__qualname__");
-            const std::string source_name =
-                nb::cast<std::string>(source_module) + "." + nb::cast<std::string>(source_qualname);
-            throw std::invalid_argument("value of Python type '" + source_name + "' is not an instance of closed Bundle '" +
-                                        std::string{declared->name()} + "'");
+            return resolve_bundle_schema_from_python(declared, descendants, source, monomorphic_at_start);
         }
 
         void open_bundle_from_python(const void *context, const ValueTypeRef &, void *memory, nb::handle source)

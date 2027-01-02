@@ -273,18 +273,18 @@ then changes, so recovery refuses a checkpoint that contains the extra node
 
 Detached scalars outside a running graph now use one fixed layout per declared
 schema (`ValuePlanFactory::scalar_type_for`) rather than a snapshot-dependent
-layout or flat fallback. Recovery also refuses `0.9.43`/`0.9.44` images whose
+layout or flat fallback. Recovery also refuses `0.9.43`–`0.9.46` images whose
 saved scalar signatures recorded corrupted or silently sliced values:
 
 - A dictionary or set holding a `CompoundScalar` that has a subclass
-  (`hgraph#2653`), where `0.9.43`/`0.9.44` copied realized union bytes into
+  (`hgraph#2653`), where `0.9.43`–`0.9.46` copied realized union bytes into
   canonical flat storage and signed pointer bytes in place of field values.
 - A tuple holding a `CompoundScalar` whose base-typed field held a subclass
-  (`hgraph#2660`), where `0.9.43`/`0.9.44` re-converted the tuple into flat
+  (`hgraph#2660`), where `0.9.43`–`0.9.46` re-converted the tuple into flat
   storage and signed the sliced base fields.
 - A late subclass defined during wiring after its base was already used (for
   example `Holder(Late(4, 5))` typed `object` or `Holder`, or
-  `(Holder(Late(4, 5)),)`), where `0.9.43`/`0.9.44` silently cut `Late(4, 5)`
+  `(Holder(Late(4, 5)),)`), where `0.9.43`–`0.9.46` silently cut `Late(4, 5)`
   down to `Rate(4)` and signed that; detached scalars now preserve `Late(4, 5)`
   outside a running graph.
 
@@ -297,8 +297,8 @@ start without a previous checkpoint. This change leaves the image format,
 schema descriptors, recordings and value stores unchanged.
 
 `extensions/persistence/python/tests/test_released_class_checkpoints.py` checks
-31 images written by the published 0.9.43 wheels, including 17 that still load
-and 14 that are refused by name before restore.
+36 images written by the published 0.9.43 wheels, including 17 that still load
+and 19 that are refused by name before restore.
 The adjacent `compare_released_scalars.py` compares 7,476 scalar arguments
 against a release. It runs each write, standalone execution and restore in a
 fresh process so the intervening class registers on every trial.

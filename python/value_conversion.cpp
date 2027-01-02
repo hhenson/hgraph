@@ -565,6 +565,10 @@ namespace hgraph::python_bridge
                     });
                 if (homogeneous)
                 {
+                    if (std::ranges::any_of(is_none, [](bool absent) { return absent; }))
+                    {
+                        throw std::invalid_argument("List value does not allow None elements");
+                    }
                     const auto *elem_schema = elements.front().schema();
                     const auto  elem_binding =
                         detached ? factory.scalar_type_for(elem_schema)
@@ -572,16 +576,9 @@ namespace hgraph::python_bridge
                     const auto *tuple_schema = registry.list(elem_schema, 0, true);
                     ListBuilder builder{elem_binding, *tuple_schema};
                     builder.reserve(elements.size());
-                    for (std::size_t index = 0; index < elements.size(); ++index)
+                    for (auto &element : elements)
                     {
-                        if (is_none[index] && elem_schema->value_kind() == ValueTypeKind::Any)
-                        {
-                            builder.push_back(Value{elem_binding});
-                        }
-                        else
-                        {
-                            builder.push_back(std::move(elements[index]));
-                        }
+                        builder.push_back(std::move(element));
                     }
                     return builder.build();
                 }

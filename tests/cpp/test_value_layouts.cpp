@@ -4,9 +4,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <hgraph/runtime/global_state.h>
 #include <hgraph/types/metadata/type_realization.h>
 #include <hgraph/types/metadata/type_registry.h>
 #include <hgraph/types/metadata/value_plan_factory.h>
+#include <hgraph/types/registry_reset.h>
 #include <hgraph/types/value/any_ops.h>
 #include <hgraph/types/value/key_conversion.h>
 #include <hgraph/types/value/mutable_container_ops.h>
@@ -896,4 +898,143 @@ TEST_CASE("value layouts: MutableSetView and MutableMapView convert mismatched b
     CHECK(open_map.view().as_map().at(snap2_named.view()).equals(snap2_late.view()));
     CHECK(open_mut.remove(snap2_named.view()));
     CHECK(open_map.view().as_map().empty());
+
+    // Direct subclass ValueView (schema == NamedRate / LateRate) works on polymorphic
+    // MutableSet<Rate> and MutableMap<Rate, Rate> (hgraph#2665 review finding 4).
+    const Value direct_named = types.plain(types.named_rate, 7.0);
+    const Value direct_late  = types.plain(types.late_rate, 9.0);
+    CHECK(mset_mut.add(direct_named.view()));
+    CHECK_FALSE(mset_mut.add(direct_named.view()));
+    CHECK(mset.view().as_set().contains(direct_named.view()));
+    CHECK_THROWS_AS(mset_mut.add(direct_late.view()), UnrepresentableValue);
+    CHECK_FALSE(mset_mut.remove(direct_late.view()));
+    CHECK(mset_mut.remove(direct_named.view()));
+    CHECK_THROWS_AS(mset_mut.add(one.view()), std::logic_error);
+
+    mmap_mut.set_item(direct_named.view(), direct_named.view());
+    CHECK(mmap_mut.value(direct_named.view()).equals(direct_named.view()));
+    CHECK_THROWS_AS(mmap_mut.set_item(direct_late.view(), direct_named.view()), UnrepresentableValue);
+    CHECK_THROWS_AS(mmap_mut.set_item(direct_named.view(), direct_late.view()), UnrepresentableValue);
+    CHECK_FALSE(mmap_mut.remove(direct_late.view()));
+    CHECK(mmap_mut.remove(direct_named.view()));
+    CHECK_THROWS_AS(mmap_mut.set_item(one.view(), direct_named.view()), std::logic_error);
+    CHECK_THROWS_AS(mmap_mut.set_item(direct_named.view(), one.view()), std::logic_error);
+
+    Value open_set{factory.scalar_type_for(types.registry.mutable_set(types.rate))};
+    auto  open_set_mut = open_set.as_set().begin_mutation();
+    CHECK(open_set_mut.add(direct_late.view()));
+    CHECK(open_set.view().as_set().contains(direct_late.view()));
+    CHECK(open_set_mut.remove(direct_late.view()));
+    open_mut.set_item(direct_named.view(), direct_late.view());
+    CHECK(open_mut.value(direct_named.view()).equals(direct_late.view()));
+    CHECK(open_mut.remove(direct_named.view()));
+}
+
+TEST_CASE("value layouts: OpenBundle rejects unnamed structural twins for concrete and abstract schemas (hgraph#2665)")
+{
+    auto       &registry = TypeRegistry::instance();
+    auto       &factory  = ValuePlanFactory::instance();
+    const auto *integer  = registry.register_scalar<Int>("int");
+
+    const auto *concrete = registry.bundle("tests.open_unnamed", "Concrete", {{"n", integer}});
+    const auto *abstract_base = registry.abstract_bundle("tests.open_unnamed", "AbstractBase", {{"n", integer}});
+    REQUIRE(concrete->wrapped_un_named != nullptr);
+    REQUIRE(abstract_base->wrapped_un_named != nullptr);
+
+    const auto open_concrete = factory.scalar_type_for(concrete);
+    const auto open_abstract = factory.scalar_type_for(abstract_base);
+    const auto structural_concrete = factory.type_for(concrete->wrapped_un_named);
+    const auto structural_abstract = factory.type_for(abstract_base->wrapped_un_named);
+
+    CHECK_FALSE(open_concrete.ops_ref().accepts_source(open_concrete, structural_concrete));
+    CHECK_FALSE(open_abstract.ops_ref().accepts_source(open_abstract, structural_abstract));
+
+    BundleBuilder unnamed_concrete_b{structural_concrete};
+    unnamed_concrete_b.set("n", Value{Int{7}});
+    const Value unnamed_concrete = unnamed_concrete_b.build();
+
+    BundleBuilder unnamed_abstract_b{structural_abstract};
+    unnamed_abstract_b.set("n", Value{Int{8}});
+    const Value unnamed_abstract = unnamed_abstract_b.build();
+
+    Value dst_concrete{open_concrete};
+    CHECK_THROWS_AS(open_concrete.ops_ref().copy_assign_from(
+                        open_concrete, const_cast<void *>(dst_concrete.view().data()),
+                        unnamed_concrete.binding(), unnamed_concrete.view().data()),
+                    UnrepresentableValue);
+    Value dst_abstract{open_abstract};
+    CHECK_THROWS_AS(open_abstract.ops_ref().copy_assign_from(
+                        open_abstract, const_cast<void *>(dst_abstract.view().data()),
+                        unnamed_abstract.binding(), unnamed_abstract.view().data()),
+                    UnrepresentableValue);
+
+    // BundleBuilder on an OpenBundle assembles via wrapped_un_named and must not
+    // smuggle an unnamed TypeRecord into OpenBundle(Concrete) or OpenBundle(AbstractBase).
+    CHECK_THROWS_AS(([&]() {
+        BundleBuilder b{open_concrete};
+        b.set("n", Value{Int{7}});
+        (void)b.build();
+    }()), UnrepresentableValue);
+    CHECK_THROWS_AS(([&]() {
+        BundleBuilder b{open_abstract};
+        b.set("n", Value{Int{8}});
+        (void)b.build();
+    }()), UnrepresentableValue);
+
+    // exact_scalar_type_for(Concrete) stays named and assigns cleanly into OpenBundle(Concrete).
+    BundleBuilder exact_b{factory.exact_scalar_type_for(concrete)};
+    exact_b.set("n", Value{Int{7}});
+    const Value exact_val = exact_b.build();
+    open_concrete.ops_ref().copy_assign_from(
+        open_concrete, const_cast<void *>(dst_concrete.view().data()),
+        exact_val.binding(), exact_val.view().data());
+    CHECK(dst_concrete.view().concrete().schema() == concrete);
+    CHECK(dst_concrete.view().concrete().schema()->is_named_bundle());
+    CHECK(dst_concrete.view().equals(exact_val.view()));
+}
+
+TEST_CASE("value layouts: live GlobalState holding OpenBundle and Shared scalars survives reset_all_registries (hgraph#2665)")
+{
+    GlobalState state;
+    {
+        auto       &registry = TypeRegistry::instance();
+        auto       &factory  = ValuePlanFactory::instance();
+        const auto *integer  = registry.register_scalar<Int>("int");
+
+        const auto *base   = registry.bundle("tests.gs_reset", "Rate", {{"n", integer}});
+        const auto *child  = registry.bundle("tests.gs_reset", "NamedRate", {{"n", integer}, {"m", integer}}, {base});
+        const auto *holder = registry.bundle("tests.gs_reset", "SharedHolder", {{"item", registry.shared(base)}});
+
+        BundleBuilder child_b{factory.exact_scalar_type_for(child)};
+        child_b.set("n", Value{Int{3}});
+        child_b.set("m", Value{Int{4}});
+        const Value child_val = child_b.build();
+
+        const auto open_base = factory.scalar_type_for(base);
+        Value      open_val{open_base};
+        open_base.ops_ref().copy_assign_from(
+            open_base, const_cast<void *>(open_val.view().data()),
+            child_val.binding(), child_val.view().data());
+
+        BundleBuilder holder_b{factory.exact_scalar_type_for(holder)};
+        holder_b.set("item", open_val.view());
+        const Value holder_val = holder_b.build();
+
+        const auto open_holder = factory.scalar_type_for(holder);
+        Value      open_holder_val{open_holder};
+        open_holder.ops_ref().copy_assign_from(
+            open_holder, const_cast<void *>(open_holder_val.view().data()),
+            holder_val.binding(), holder_val.view().data());
+
+        state.view().set("open", open_val.view());
+        state.view().set("shared", open_holder_val.view());
+        REQUIRE(state.view().size() == 2);
+    }
+
+    // Must release OpenBundle and Shared[T] entries before reset frees pools/records,
+    // then re-seed the live GlobalState with the fresh registry's backing map.
+    reset_all_registries();
+    CHECK(state.view().size() == 0);
+    state.view().set("after", Value{Int{42}});
+    CHECK(state.view().get_as<Int>("after") == 42);
 }

@@ -6,8 +6,10 @@
 #include <hgraph/types/value/mutable_container_ops.h>
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace hgraph
 {
@@ -55,6 +57,20 @@ namespace hgraph
             }
             return binding;
         }
+        struct LiveGlobalStateRegistry
+        {
+            std::mutex   mutex{};
+            GlobalState *head{nullptr};
+            bool         alive{true};
+
+            ~LiveGlobalStateRegistry() noexcept { alive = false; }
+        };
+
+        LiveGlobalStateRegistry &live_state_registry() noexcept
+        {
+            static LiveGlobalStateRegistry registry{};
+            return registry;
+        }
     }  // namespace
 
     void clear_global_state_binding() noexcept
@@ -62,7 +78,117 @@ namespace hgraph
         global_state_binding_cache().store(ValueTypeRef{}, std::memory_order_release);
     }
 
-    GlobalState::GlobalState() : map_{global_state_binding()} {}
+    void clear_live_global_states() noexcept
+    {
+        auto &registry = live_state_registry();
+        if (!registry.alive) { return; }
+        // Destroy moved-out maps outside the mutex so any Python __del__ or
+        // custom destructor that touches GlobalState cannot deadlock.
+        while (true)
+        {
+            std::vector<Value> to_destroy;
+            {
+                std::lock_guard lock(registry.mutex);
+                for (GlobalState *gs = registry.head; gs != nullptr; gs = gs->live_next_)
+                {
+                    if (gs->map_.has_value()) { to_destroy.push_back(std::move(gs->map_)); }
+                    gs->prepared_.clear();
+                    gs->absent_ = 0;
+                }
+            }
+            if (to_destroy.empty()) { break; }
+            to_destroy.clear();
+        }
+    }
+
+    void reseed_live_global_states() noexcept
+    {
+        auto &registry = live_state_registry();
+        if (!registry.alive) { return; }
+        bool any_live = false;
+        {
+            std::lock_guard lock(registry.mutex);
+            any_live = registry.head != nullptr;
+        }
+        if (!any_live) { return; }
+        try
+        {
+            const ValueTypeRef binding = global_state_binding();
+            std::lock_guard    lock(registry.mutex);
+            for (GlobalState *gs = registry.head; gs != nullptr; gs = gs->live_next_)
+            {
+                if (!gs->map_.has_value()) { gs->map_ = Value{binding}; }
+            }
+        }
+        catch (const std::exception &)
+        {
+            // Registry reset is noexcept; leave cleared GlobalStates empty if
+            // re-seeding cannot allocate.
+        }
+    }
+
+    void GlobalState::register_live() noexcept
+    {
+        auto &registry = live_state_registry();
+        if (!registry.alive) { return; }
+        std::lock_guard lock(registry.mutex);
+        live_prev_ = nullptr;
+        live_next_ = registry.head;
+        if (registry.head != nullptr) { registry.head->live_prev_ = this; }
+        registry.head = this;
+    }
+
+    void GlobalState::unregister_live() noexcept
+    {
+        auto &registry = live_state_registry();
+        if (!registry.alive) { return; }
+        std::lock_guard lock(registry.mutex);
+        if (live_prev_ != nullptr) { live_prev_->live_next_ = live_next_; }
+        else if (registry.head == this) { registry.head = live_next_; }
+        if (live_next_ != nullptr) { live_next_->live_prev_ = live_prev_; }
+        live_prev_ = nullptr;
+        live_next_ = nullptr;
+    }
+
+    GlobalState::GlobalState() : map_{global_state_binding()} { register_live(); }
+
+    GlobalState::GlobalState(const GlobalState &other)
+        : map_{other.map_}, prepared_{other.prepared_}, absent_{other.absent_}
+    {
+        register_live();
+    }
+
+    GlobalState &GlobalState::operator=(const GlobalState &other)
+    {
+        if (this != &other)
+        {
+            map_      = other.map_;
+            prepared_ = other.prepared_;
+            absent_   = other.absent_;
+        }
+        return *this;
+    }
+
+    GlobalState::GlobalState(GlobalState &&other) noexcept
+        : map_{std::move(other.map_)}, prepared_{std::move(other.prepared_)}, absent_{other.absent_}
+    {
+        other.absent_ = 0;
+        register_live();
+    }
+
+    GlobalState &GlobalState::operator=(GlobalState &&other) noexcept
+    {
+        if (this != &other)
+        {
+            map_          = std::move(other.map_);
+            prepared_     = std::move(other.prepared_);
+            absent_       = other.absent_;
+            other.absent_ = 0;
+        }
+        return *this;
+    }
+
+    GlobalState::~GlobalState() { unregister_live(); }
 
     PreparedGlobalEntry GlobalStateView::prepare(std::string_view key, ValueTypeRef binding) const
     {

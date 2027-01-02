@@ -23,11 +23,11 @@ loading state. The affected arguments are
 The error identifies the two components and the scalar class and field where
 available. Start without the previous checkpoint to continue from empty state.
 
-### Detached scalar layout (hgraph 0.9.46)
+### Detached scalar layout (hgraph 0.9.47)
 
 Detached scalars outside a running graph now use one fixed layout per declared
-schema. Recovery also refuses earlier checkpoints whose saved scalar signatures
-recorded corrupted or silently sliced values:
+schema. Recovery also refuses `0.9.43`–`0.9.46` checkpoints whose saved scalar
+signatures recorded corrupted or silently sliced values:
 
 - dictionaries or sets holding a `CompoundScalar` that has a subclass,
 - tuples holding a `CompoundScalar` whose base-typed field held a subclass, and

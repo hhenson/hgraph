@@ -268,6 +268,9 @@ namespace hgraph
         ValueTypeRef synthesise_type(const ValueTypeMetaData *schema);
         ValueTypeRef synthesise_scalar_type(const ValueTypeMetaData *schema);
         ValueTypeRef synthesise_exact_scalar_type(const ValueTypeMetaData *schema);
+        bool resolve_scalar_composite_fields(const ValueTypeMetaData *schema,
+                                             const char *context,
+                                             std::vector<ValueTypeRef> &fields);
 
         mutable TypeSystemMutex                                                         mutex_;
         std::unordered_map<const ValueTypeMetaData *, const MemoryUtils::StoragePlan *> cache_;

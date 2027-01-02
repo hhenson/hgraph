@@ -1706,7 +1706,7 @@ namespace hgraph
                             concrete.schema() != self.meta ||
                             (!python_bundle &&
                              (self.meta->is_abstract_bundle() ||
-                              !TypeRegistry::instance().bundle_descendants(self.meta, false).empty()));
+                              TypeRegistry::instance().bundle_first_child_generation(self.meta) != 0));
                     }
                     if (polymorphic)
                     {

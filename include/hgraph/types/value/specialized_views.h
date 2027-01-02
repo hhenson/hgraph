@@ -865,7 +865,7 @@ namespace hgraph
         }
         void require_element(const ValueView &key, const char *what) const
         {
-            if (!key.valid() || key.schema() != element_schema())
+            if (!key.valid() || !key_schema_accepted(key.schema(), element_schema()))
             {
                 throw std::logic_error(std::string{"MutableSetView::"} + what + ": element schema mismatch");
             }
@@ -1097,14 +1097,14 @@ namespace hgraph
         }
         void require_key(const ValueView &key, const char *what) const
         {
-            if (!key.valid() || key.schema() != key_schema())
+            if (!key.valid() || !key_schema_accepted(key.schema(), key_schema()))
             {
                 throw std::logic_error(std::string{"MutableMapView::"} + what + ": key schema mismatch");
             }
         }
         void require_value(const ValueView &value, const char *what) const
         {
-            if (!value.valid() || value.schema() != value_schema())
+            if (!value.valid() || !key_schema_accepted(value.schema(), value_schema()))
             {
                 throw std::logic_error(std::string{"MutableMapView::"} + what + ": value schema mismatch");
             }

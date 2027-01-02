@@ -132,33 +132,62 @@ def used(ts: hg.TS[int], value: object) -> hg.TS[int]:
     return ts.value
 
 
+def used_holder(ts: hg.TS[int], value: RateHolder) -> hg.TS[int]:
+    EVALUATED.append(value)
+    return ts.value
+
+
 def used_constant(ts: hg.TS[int], value: hg.TS[hg.SCALAR]) -> hg.TS[int]:
     EVALUATED.append(value.value)
     return ts.value
 
 
-for _function in (used, used_constant):
+for _function in (used, used_holder, used_constant):
     _function.__module__ = MODULE
-used, used_constant = hg.compute_node(used), hg.compute_node(used_constant)
+used, used_holder, used_constant = (
+    hg.compute_node(used),
+    hg.compute_node(used_holder),
+    hg.compute_node(used_constant),
+)
 
 
 def scalar(value):
     return lambda ts: used(ts, value())
 
 
+def holder_scalar(value):
+    return lambda ts: used_holder(ts, value())
+
+
 def constant(value, tp):
     return lambda ts: used_constant(ts, hg.const(value(), hg.TS[tp]))
+
+
+def _make_late_rate_factory():
+    _run("class", [1], 0)
+    EVALUATED.clear()
+    return functools.cache(lambda: dataclasses.make_dataclass(
+        "LateRate", [("extra", int, 0)], bases=(Rate,), frozen=True, module=MODULE))
 
 
 def late_subclass():
     """A subclass that is defined while the graph is wired, after a value of its
     base was converted. Detached scalars preserve the subclass and sign it, so
     a 0.9.43 image that sliced it to the base is refused (hgraph#2665)."""
-    _run("class", [1], 0)
-    EVALUATED.clear()
-    late = functools.cache(lambda: dataclasses.make_dataclass(
-        "LateRate", [("extra", int, 0)], bases=(Rate,), frozen=True, module=MODULE))
+    late = _make_late_rate_factory()
     return scalar(lambda: (RateHolder(late()(3, 4)),))
+
+
+def late_subclass_object():
+    """Ruling A (object-typed): Holder(Late(3, 4)) typed object."""
+    late = _make_late_rate_factory()
+    return scalar(lambda: RateHolder(late()(3, 4)))
+
+
+def late_subclass_typed():
+    """Ruling A (typed): Holder(Late(3, 4)) typed RateHolder."""
+    late = _make_late_rate_factory()
+    return holder_scalar(lambda: RateHolder(late()(3, 4)))
 
 
 def unlike(first, second):
@@ -201,6 +230,11 @@ REFUSED = {
     "plain-not-compared": lambda: unlike(Plain(Rate(3), "p"), Plain(Rate(3), "q")),
     "plain-custom-eq": lambda: unlike(Custom(Rate(3), "p"), Custom(Rate(3), "q")),
     "late-subclass": late_subclass,
+    "late-subclass-object": late_subclass_object,
+    "late-subclass-typed": late_subclass_typed,
+    "tuple-of-child": lambda: scalar(lambda: (RateHolder(NamedRate(3, "x")),)),
+    "dict-of-rate": lambda: scalar(lambda: {"a": Rate(3)}),
+    "constant-set-rate": lambda: constant(lambda: frozenset({Rate(3)}), frozenset[Rate]),
 }
 LOCATION = {
     "constant-set": "RateHolder.rate",
@@ -217,6 +251,11 @@ LOCATION = {
     "plain-not-compared": "Plain.note",
     "plain-custom-eq": "Custom",
     "late-subclass": "RateHolder.rate",
+    "late-subclass-object": "RateHolder.rate",
+    "late-subclass-typed": "RateHolder.rate",
+    "tuple-of-child": "RateHolder.rate",
+    "dict-of-rate": f"{MODULE}::Rate.",
+    "constant-set-rate": f"{MODULE}::Rate.",
 }
 CASES = LOADED | REFUSED
 _REGISTRATIONS = count()

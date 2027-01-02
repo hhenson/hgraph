@@ -845,4 +845,19 @@ TEST_CASE("json: open-Bundle scalar layout writes type tags only for polymorphic
         holder_built.binding(), holder_built.view().data());
     CHECK(to_json_string(holder_open.view()) ==
           R"({"item": {"__type__": "tests.json_open::PolySub", "n": 3, "m": 4}})");
+
+    // Concrete base with only an abstract child still counts as polymorphic
+    // (matching TypeRealizationSnapshot::is_polymorphic, hgraph#2665).
+    const auto *abs_parent = registry.bundle("tests.json_open", "AbsParent", {{"n", integer}});
+    (void)registry.abstract_bundle("tests.json_open", "AbsChild", {{"n", integer}, {"k", integer}}, {abs_parent});
+    BundleBuilder abs_parent_exact{factory.exact_scalar_type_for(abs_parent)};
+    abs_parent_exact.set("n", Value{Int{9}});
+    const Value abs_parent_built = abs_parent_exact.build();
+    const auto  open_abs_parent  = factory.scalar_type_for(abs_parent);
+    Value       abs_parent_open{open_abs_parent};
+    open_abs_parent.ops_ref().copy_assign_from(
+        open_abs_parent, const_cast<void *>(abs_parent_open.view().data()),
+        abs_parent_built.binding(), abs_parent_built.view().data());
+    CHECK(to_json_string(abs_parent_open.view()) ==
+          R"({"__type__": "tests.json_open::AbsParent", "n": 9})");
 }
