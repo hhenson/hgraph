@@ -937,7 +937,7 @@ TEST_CASE("value layouts: OpenBundle rejects unnamed structural twins for concre
     const auto *integer  = registry.register_scalar<Int>("int");
 
     const auto *concrete = registry.bundle("tests.open_unnamed", "Concrete", {{"n", integer}});
-    const auto *abstract_base = registry.abstract_bundle("tests.open_unnamed", "AbstractBase", {{"n", integer}});
+    const auto *abstract_base = registry.bundle("tests.open_unnamed", "AbstractBase", {{"n", integer}}, {}, true);
     REQUIRE(concrete->wrapped_un_named != nullptr);
     REQUIRE(abstract_base->wrapped_un_named != nullptr);
 

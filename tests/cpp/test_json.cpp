@@ -849,7 +849,7 @@ TEST_CASE("json: open-Bundle scalar layout writes type tags only for polymorphic
     // Concrete base with only an abstract child still counts as polymorphic
     // (matching TypeRealizationSnapshot::is_polymorphic, hgraph#2665).
     const auto *abs_parent = registry.bundle("tests.json_open", "AbsParent", {{"n", integer}});
-    (void)registry.abstract_bundle("tests.json_open", "AbsChild", {{"n", integer}, {"k", integer}}, {abs_parent});
+    (void)registry.bundle("tests.json_open", "AbsChild", {{"n", integer}, {"k", integer}}, {abs_parent}, true);
     BundleBuilder abs_parent_exact{factory.exact_scalar_type_for(abs_parent)};
     abs_parent_exact.set("n", Value{Int{9}});
     const Value abs_parent_built = abs_parent_exact.build();
