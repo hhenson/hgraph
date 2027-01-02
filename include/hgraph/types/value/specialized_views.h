@@ -817,16 +817,34 @@ namespace hgraph
         {
             require_element(key, "add");
             const auto *ops = mutable_ops("add");
-            return specialized_view_detail::require_mutation_hook(ops->add, "MutableSetView", "add", "add")(
-                nullptr, mutable_data(), key.data());
+            const auto stored = ops->element_binding(ops->context, data(), 0);
+            const auto add_fn = specialized_view_detail::require_mutation_hook(ops->add, "MutableSetView", "add", "add");
+            if (specialized_view_detail::binding_matches(key, stored))
+            {
+                return add_fn(nullptr, mutable_data(), key.data());
+            }
+            ConvertedKeyView converted;
+            if (!convert_key(converted, stored, key))
+            {
+                throw UnrepresentableValue("MutableSetView::add: element cannot be represented in stored layout");
+            }
+            return add_fn(nullptr, mutable_data(), converted.view.data());
         }
         /** Remove ``key`` if present; returns whether the set changed. */
         bool remove(const ValueView &key) const
         {
             require_element(key, "remove");
             const auto *ops = mutable_ops("remove");
-            return specialized_view_detail::require_mutation_hook(ops->remove, "MutableSetView", "remove",
-                                                                   "remove")(nullptr, mutable_data(), key.data());
+            const auto stored = ops->element_binding(ops->context, data(), 0);
+            const auto remove_fn =
+                specialized_view_detail::require_mutation_hook(ops->remove, "MutableSetView", "remove", "remove");
+            if (specialized_view_detail::binding_matches(key, stored))
+            {
+                return remove_fn(nullptr, mutable_data(), key.data());
+            }
+            ConvertedKeyView converted;
+            if (!try_convert_key_for_lookup(converted, stored, key)) { return false; }
+            return remove_fn(nullptr, mutable_data(), converted.view.data());
         }
         /** Remove every element. */
         void clear() const
@@ -847,7 +865,7 @@ namespace hgraph
         }
         void require_element(const ValueView &key, const char *what) const
         {
-            if (!key.valid() || key.schema() != element_schema())
+            if (!key.valid() || !key_schema_accepted(key.schema(), element_schema()))
             {
                 throw std::logic_error(std::string{"MutableSetView::"} + what + ": element schema mismatch");
             }
@@ -986,8 +1004,30 @@ namespace hgraph
             require_key(key, "set_item");
             require_value(value, "set_item");
             const auto *ops = mutable_ops("set_item");
+            const auto stored_key = ops->element_binding(ops->context, data(), 0);
+            const auto stored_val = ops->value_binding(ops->context, data());
+            ConvertedKeyView converted_key;
+            const void *key_data = key.data();
+            if (!specialized_view_detail::binding_matches(key, stored_key))
+            {
+                if (!convert_key(converted_key, stored_key, key))
+                {
+                    throw UnrepresentableValue("MutableMapView::set_item: key cannot be represented in stored layout");
+                }
+                key_data = converted_key.view.data();
+            }
+            ConvertedKeyView converted_val;
+            const void *val_data = value.data();
+            if (!specialized_view_detail::binding_matches(value, stored_val))
+            {
+                if (!convert_key(converted_val, stored_val, value))
+                {
+                    throw UnrepresentableValue("MutableMapView::set_item: value cannot be represented in stored layout");
+                }
+                val_data = converted_val.view.data();
+            }
             specialized_view_detail::require_mutation_hook(ops->insert, "MutableMapView", "set_item", "insert")(
-                nullptr, mutable_data(), key.data(), value.data());
+                nullptr, mutable_data(), key_data, val_data);
         }
 
         /**
@@ -1000,10 +1040,21 @@ namespace hgraph
         [[nodiscard]] ValueView value(const ValueView &key) const
         {
             require_key(key, "value");
-            const auto *ops  = mutable_ops("value");
-            void       *slot = specialized_view_detail::require_mutation_hook(
+            const auto *ops = mutable_ops("value");
+            const auto stored_key = ops->element_binding(ops->context, data(), 0);
+            ConvertedKeyView converted_key;
+            const void *key_data = key.data();
+            if (!specialized_view_detail::binding_matches(key, stored_key))
+            {
+                if (!convert_key(converted_key, stored_key, key))
+                {
+                    throw UnrepresentableValue("MutableMapView::value: key cannot be represented in stored layout");
+                }
+                key_data = converted_key.view.data();
+            }
+            void *slot = specialized_view_detail::require_mutation_hook(
                 ops->value_or_emplace, "MutableMapView", "value", "value_or_emplace")(
-                nullptr, mutable_data(), key.data());
+                nullptr, mutable_data(), key_data);
             return writable_element(ValueView{ops->value_binding(nullptr, mutable_data()), slot});
         }
 
@@ -1012,10 +1063,18 @@ namespace hgraph
         {
             require_key(key, "remove");
             const auto *ops = mutable_ops("remove");
+            const auto stored_key = ops->element_binding(ops->context, data(), 0);
+            ConvertedKeyView converted_key;
+            const void *key_data = key.data();
+            if (!specialized_view_detail::binding_matches(key, stored_key))
+            {
+                if (!try_convert_key_for_lookup(converted_key, stored_key, key)) { return false; }
+                key_data = converted_key.view.data();
+            }
             const auto erase = specialized_view_detail::require_mutation_hook(ops->erase, "MutableMapView", "remove",
                                                                                "erase");
-            const bool had = contains(key);
-            erase(nullptr, mutable_data(), key.data());
+            const bool had = ops->contains(ops->context, data(), key_data);
+            if (had) { erase(nullptr, mutable_data(), key_data); }
             return had;
         }
 
@@ -1038,14 +1097,14 @@ namespace hgraph
         }
         void require_key(const ValueView &key, const char *what) const
         {
-            if (!key.valid() || key.schema() != key_schema())
+            if (!key.valid() || !key_schema_accepted(key.schema(), key_schema()))
             {
                 throw std::logic_error(std::string{"MutableMapView::"} + what + ": key schema mismatch");
             }
         }
         void require_value(const ValueView &value, const char *what) const
         {
-            if (!value.valid() || value.schema() != value_schema())
+            if (!value.valid() || !key_schema_accepted(value.schema(), value_schema()))
             {
                 throw std::logic_error(std::string{"MutableMapView::"} + what + ": value schema mismatch");
             }

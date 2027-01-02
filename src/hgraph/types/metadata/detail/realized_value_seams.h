@@ -102,6 +102,16 @@ namespace hgraph::realized_detail
         ``external_type``'s schema, filled by ``fill``. */
     void pooled_entry_assign(const void *context, void *memory, ValueTypeRef external_type, FillFn fill,
                              void *fill_context);
+
+    // -- open Bundle (``value_plan_factory.cpp``) ------------------------------
+    [[nodiscard]] const ValueTypeMetaData *open_bundle_declared_schema(const void *context) noexcept;
+    [[nodiscard]] ValueTypeRef open_bundle_active_type(const void *context, const void *memory) noexcept;
+    [[nodiscard]] const void *open_bundle_payload(const void *context, const void *memory) noexcept;
+    /** Allocate ``exact_scalar_type_for(concrete_schema)``, fill it via
+        ``fill``, and swap it into ``memory``. A failed fill leaves ``memory``
+        unchanged. */
+    void open_bundle_assign(const void *context, void *memory, const ValueTypeMetaData *concrete_schema, FillFn fill,
+                            void *fill_context);
 }  // namespace hgraph::realized_detail
 
 #endif  // HGRAPH_TYPES_METADATA_DETAIL_REALIZED_VALUE_SEAMS_H

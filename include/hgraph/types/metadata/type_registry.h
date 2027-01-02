@@ -268,6 +268,8 @@ namespace hgraph
         [[nodiscard]] std::vector<const ValueTypeMetaData *> named_bundles() const;
         /** Current hierarchy generation; incremented whenever a bundle edge or abstract flag is added. */
         [[nodiscard]] std::uint64_t bundle_hierarchy_generation() const noexcept;
+        /** Hierarchy generation at which ``schema`` first gained a child, or 0 while monomorphic. */
+        [[nodiscard]] std::uint64_t bundle_first_child_generation(const ValueTypeMetaData *schema) const noexcept;
         /**
          * Current reset generation; incremented by every ``reset()``.
          *

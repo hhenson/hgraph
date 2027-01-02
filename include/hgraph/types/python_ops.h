@@ -116,6 +116,8 @@ namespace hgraph
             void (*shared_from_python)(const void *context, const ValueTypeRef &binding, void *memory, PyRef source){nullptr};
             PyNewRef (*closed_bundle_to_python)(const void *context, const void *memory){nullptr};
             void (*closed_bundle_from_python)(const void *context, const ValueTypeRef &binding, void *memory, PyRef source){nullptr};
+            PyNewRef (*open_bundle_to_python)(const void *context, const void *memory){nullptr};
+            void (*open_bundle_from_python)(const void *context, const ValueTypeRef &binding, void *memory, PyRef source){nullptr};
             PyNewRef (*pooled_to_python)(const void *context, const void *memory){nullptr};
             void (*pooled_from_python)(const void *context, const ValueTypeRef &binding, void *memory, PyRef source){nullptr};
             /** Which realized alternative a Python source belongs to

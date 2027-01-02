@@ -63,11 +63,16 @@ namespace hgraph
         // Records borrow plan/ops contexts from the endpoint and TSData
         // factories. Their cached handles are trivial and are not dereferenced
         // while those factories are subsequently cleared.
+        // Destroy entries held by any live GlobalState (including Python
+        // _GlobalState objects holding detached OpenBundle or Shared[T]
+        // scalars) before shared pools, TypeRecords, and plans are freed.
+        clear_live_global_states();
         // Shared slots borrow concrete TypeRecords and their plans/ops. No
         // handles may survive this test-only reset, so withdraw the arena
         // before the records it names.
         value_impl::reset_shared_value_pool();
         clear_global_state_binding();  // borrows a Map<string, Any> ValueTypeRef; withdraw before records/plans
+        ValuePlanFactory::instance().clear_cached_defaults();  // open-Bundle defaults own TypeRecord* payloads
         TypeRecordRegistry::instance().reset();
         clear_type_realization_snapshots();
         clear_executor_runtime_types();
@@ -82,5 +87,6 @@ namespace hgraph
         clear_mutable_container_plans();
         MemoryUtils::clear_synthesised_plans();
         type_registry.reset();  // re-seeds the standard scalar/TS vocabulary
+        reseed_live_global_states();
     }
 }  // namespace hgraph

@@ -142,6 +142,28 @@ namespace hgraph
         [[nodiscard]] ValueTypeRef type_for(const ValueTypeMetaData *schema);
 
         /**
+         * Look up or synthesise the generation-independent detached scalar
+         * binding for ``schema`` (hgraph#2665).
+         *
+         * Every named native non-indirect non-Python-owned Bundle becomes one
+         * eternal 8-byte open-Bundle handle so a later subclass registration
+         * never changes the layout of detached scalars. ``Owned`` and
+         * ``Shared`` indirect schemas bind to dedicated scalar entries whose
+         * target is ``scalar_type_for(element_type)``. Containers, tuples,
+         * unnamed Bundles and Python-owned Bundles compose recursively over
+         * ``scalar_type_for`` of their children.
+         */
+        [[nodiscard]] ValueTypeRef scalar_type_for(const ValueTypeMetaData *schema);
+
+        /**
+         * Look up or synthesise the inline composite payload binding used
+         * inside an open-Bundle handle for concrete named Bundle ``schema``:
+         * fields are laid out over ``scalar_type_for(field_i.type)`` (reusing
+         * ``type_for(schema)`` when no field differs from canonical layout).
+         */
+        [[nodiscard]] ValueTypeRef exact_scalar_type_for(const ValueTypeMetaData *schema);
+
+        /**
          * Select output-local value storage for ``native_binding``.
          *
          * ``NativeWithPythonCache`` keeps the canonical C++ value and an
@@ -227,6 +249,13 @@ namespace hgraph
         [[nodiscard]] ValueTypeRef find_type(const ValueTypeMetaData *schema) const;
 
         /**
+         * Destroy lazily cached default values held by open-Bundle entries
+         * while all TypeRecords and plans are still live. Called by
+         * ``reset_all_registries()`` before ``TypeRecordRegistry::reset()``.
+         */
+        void clear_cached_defaults() noexcept;
+
+        /**
          * Drop every cached schema → plan mapping. Test-only helper used to
          * isolate tests from each other; production code must not call it.
          */
@@ -237,10 +266,17 @@ namespace hgraph
 
         const MemoryUtils::StoragePlan *synthesise(const ValueTypeMetaData *schema);
         ValueTypeRef synthesise_type(const ValueTypeMetaData *schema);
+        ValueTypeRef synthesise_scalar_type(const ValueTypeMetaData *schema);
+        ValueTypeRef synthesise_exact_scalar_type(const ValueTypeMetaData *schema);
+        bool resolve_scalar_composite_fields(const ValueTypeMetaData *schema,
+                                             const char *context,
+                                             std::vector<ValueTypeRef> &fields);
 
         mutable TypeSystemMutex                                                         mutex_;
         std::unordered_map<const ValueTypeMetaData *, const MemoryUtils::StoragePlan *> cache_;
         std::unordered_map<const ValueTypeMetaData *, ValueTypeRef>                  type_cache_;
+        std::unordered_map<const ValueTypeMetaData *, ValueTypeRef>                  scalar_type_cache_;
+        std::unordered_map<const ValueTypeMetaData *, ValueTypeRef>                  exact_scalar_type_cache_;
     };
 }  // namespace hgraph
 

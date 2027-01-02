@@ -1117,6 +1117,32 @@ converts more than one part owes the same guarantee. The guarantee is per
 value: a dictionary, list or bundle *time series* applied child by child
 keeps the children it had already written and recorded.
 
+**One scalar layout outside a running graph.** Detached Python scalars — values
+converted while ``active_type_realization() == nullptr`` (wiring-time scalar
+arguments, ``py_to_value``, ``py_container_to_value``, and ``py_to_value_as``
+outside a graph) — use one fixed layout per declared schema
+(``ValuePlanFactory::scalar_type_for``), independent of
+``bundle_hierarchy_generation`` (hgraph#2665). Every named native non-indirect
+non-Python-owned Bundle becomes an 8-byte open-Bundle handle owning a heap
+``OwnedAllocation`` of ``exact_scalar_type_for(C)`` outside
+``shared_value_pool``; ``Owned[T]`` and ``Shared[T]`` use dedicated scalar
+indirect entries targeting ``scalar_type_for(T)``; Python-owned dataclasses use
+a single scalar ``PythonBundleBindingEntry`` outside a graph while retaining
+per-snapshot entries inside a running graph; and containers compose recursively
+over ``scalar_type_for`` in a single pass with no ``TypeRealizationSnapshot``
+capture. Inside a running graph or graph construction
+(``active_type_realization() != nullptr``), conversions keep the active graph
+snapshot unchanged so running graphs add zero per-tick allocations or copies.
+``ask_dsl_about`` suspends ``TypeRealizationScope{nullptr}`` while the DSL
+registers an unseen class so DSL-internal helper conversions stay detached.
+Whether a discriminator-free dict is accepted for a Bundle field is decided
+from the classes known when the outermost detached conversion started
+(``ScalarConversionGenerationScope`` and
+``TypeRegistry::bundle_first_child_generation``), so field order cannot turn a
+valid dict into an error. JSON serialization outside a realization-bound
+converter decides type tags from the registered class hierarchy rather than
+comparing bindings against canonical ``type_for``.
+
 Platform notes
 --------------
 
