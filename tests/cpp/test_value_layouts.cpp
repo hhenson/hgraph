@@ -848,3 +848,52 @@ TEST_CASE("value layouts: scalar_type_for and snapshot containers compare, hash 
     CHECK(pos_zero.view().equals(neg_zero.view()));
     CHECK_FALSE(scalars.equal(pos_zero, neg_zero));
 }
+
+TEST_CASE("value layouts: MutableSetView and MutableMapView convert mismatched bindings safely (hgraph#2665)")
+{
+    const Generations types;
+    auto             &factory = ValuePlanFactory::instance();
+    const Value       one{Float{1.0}};
+    const Value       two{Float{2.0}};
+
+    const Value snap1_named = types.rate_in(*types.first, types.plain(types.named_rate, 3.0));
+    const Value snap2_named = types.rate_in(*types.second, types.plain(types.named_rate, 3.0));
+    const Value snap2_late  = types.rate_in(*types.second, types.plain(types.late_rate, 5.0));
+
+    // MutableSetView with snapshot-1 layout accepts snapshot-2 NamedRate,
+    // rejects LateRate on add with UnrepresentableValue, and returns false on remove(LateRate).
+    Value mset{mutable_set_type(types.first->type_for(types.rate))};
+    auto  mset_mut = mset.as_set().begin_mutation();
+    CHECK(mset_mut.add(snap2_named.view()));
+    CHECK_FALSE(mset_mut.add(snap1_named.view()));
+    CHECK(mset.view().as_set().size() == 1);
+    CHECK(mset.view().as_set().contains(snap1_named.view()));
+    CHECK(mset.view().as_set().contains(snap2_named.view()));
+    CHECK_THROWS_AS(mset_mut.add(snap2_late.view()), UnrepresentableValue);
+    CHECK(mset.view().as_set().size() == 1);
+    CHECK_FALSE(mset_mut.remove(snap2_late.view()));
+    CHECK(mset_mut.remove(snap2_named.view()));
+    CHECK(mset.view().as_set().empty());
+
+    // MutableMapView converts both keys and values across layouts (and remove converts key).
+    Value mmap{mutable_map_type(types.first->type_for(types.rate), types.first->type_for(types.rate))};
+    auto  mmap_mut = mmap.as_map().begin_mutation();
+    mmap_mut.set_item(snap2_named.view(), snap2_named.view());
+    CHECK(mmap.view().as_map().size() == 1);
+    CHECK(mmap.view().as_map().at(snap1_named.view()).equals(snap1_named.view()));
+    CHECK_THROWS_AS(mmap_mut.set_item(snap2_late.view(), snap1_named.view()), UnrepresentableValue);
+    CHECK_THROWS_AS(mmap_mut.set_item(snap1_named.view(), snap2_late.view()), UnrepresentableValue);
+    CHECK(mmap.view().as_map().size() == 1);
+    CHECK_FALSE(mmap_mut.remove(snap2_late.view()));
+    CHECK(mmap_mut.value(snap2_named.view()).equals(snap1_named.view()));
+    CHECK(mmap_mut.remove(snap2_named.view()));
+    CHECK(mmap.view().as_map().empty());
+
+    // OpenBundle mutable containers accept snapshot-realized keys & values including LateRate.
+    Value open_map{factory.scalar_type_for(types.registry.mutable_map(types.rate, types.rate))};
+    auto  open_mut = open_map.as_map().begin_mutation();
+    open_mut.set_item(snap1_named.view(), snap2_late.view());
+    CHECK(open_map.view().as_map().at(snap2_named.view()).equals(snap2_late.view()));
+    CHECK(open_mut.remove(snap2_named.view()));
+    CHECK(open_map.view().as_map().empty());
+}

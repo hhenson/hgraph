@@ -184,7 +184,6 @@ LOADED = {
     "by-name": lambda: scalar(lambda: NameHolder({"a": Rate(3)})),
     "constant-dict-of-row": lambda: constant(lambda: {"a": RowHolder((Rate(3),))}, dict[str, RowHolder]),
     "plain": lambda: scalar(lambda: Plain(Rate(3), "p")),
-    "late-subclass": late_subclass,
 }
 REFUSED = {
     "constant-set": lambda: constant(lambda: frozenset({RateHolder(Rate(3))}), frozenset[RateHolder]),
@@ -200,6 +199,7 @@ REFUSED = {
     "dict-of-by-name": lambda: scalar(lambda: {"a": NameHolder({"a": Rate(3)})}),
     "plain-not-compared": lambda: unlike(Plain(Rate(3), "p"), Plain(Rate(3), "q")),
     "plain-custom-eq": lambda: unlike(Custom(Rate(3), "p"), Custom(Rate(3), "q")),
+    "late-subclass": late_subclass,
 }
 LOCATION = {
     "constant-set": "RateHolder.rate",
@@ -215,6 +215,7 @@ LOCATION = {
     "dict-of-by-name": "NameHolder.by_name",
     "plain-not-compared": "Plain.note",
     "plain-custom-eq": "Custom",
+    "late-subclass": "RateHolder.rate",
 }
 CASES = LOADED | REFUSED
 _REGISTRATIONS = count()

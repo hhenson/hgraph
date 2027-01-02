@@ -4,11 +4,13 @@
 #if HGRAPH_ENABLE_PYTHON_USER_NODES
 
 #include <compare>
+#include <cstdint>
 #include <hgraph/hgraph_export.h>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/string.h>  // one std::string caster for every unit (see conversion.h)
 
+#include <optional>
 #include <utility>
 #include <span>
 #include <unordered_map>
@@ -107,6 +109,31 @@ using PyBundleSourceSchemaFn =
 
 [[nodiscard]] HGRAPH_EXPORT PyBundleSourceSchemaFn &
 py_bundle_source_schema_slot();
+
+/** Ask the Python DSL to register an unseen Python class before detached
+    open-Bundle conversion resolves live bundle descendants (hgraph#2665). */
+using PyAskDslAboutFn = void (*)(PyTypeObject *);
+
+[[nodiscard]] HGRAPH_EXPORT PyAskDslAboutFn &py_ask_dsl_about_slot();
+
+/** Records the bundle hierarchy generation when an outermost detached scalar
+    conversion begins, so untagged dict acceptance depends on the classes known
+    at conversion start rather than field order (hgraph#2665). */
+class HGRAPH_CLASS_EXPORT ScalarConversionGenerationScope {
+public:
+  explicit ScalarConversionGenerationScope(std::uint64_t generation) noexcept;
+  ScalarConversionGenerationScope(const ScalarConversionGenerationScope &) =
+      delete;
+  ScalarConversionGenerationScope &
+  operator=(const ScalarConversionGenerationScope &) = delete;
+  ~ScalarConversionGenerationScope() noexcept;
+
+private:
+  std::optional<std::uint64_t> previous_{};
+};
+
+[[nodiscard]] HGRAPH_EXPORT std::optional<std::uint64_t>
+active_scalar_conversion_generation() noexcept;
 
 /** Native JSON's Python boundary. JSON retains Any storage, but unlike a
     general Any its public value must preserve the nominal JSON identity. */

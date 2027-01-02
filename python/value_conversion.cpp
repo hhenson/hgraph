@@ -4,6 +4,7 @@
 #include <hgraph/python/object_semantics.h>
 #include <hgraph/python/ts_data_conversion.h>
 #include <hgraph/types/metadata/type_realization.h>
+#include <hgraph/types/value/mutable_container_ops.h>
 #include <hgraph/util/scope.h>
 #include "py_carriers.h"   // PyValueType: the resolver hands back the DSL's ValueType carrier
 
@@ -493,56 +494,67 @@ namespace hgraph::python_bridge
 
         [[nodiscard]] Value py_container_to_value(nb::handle object)
         {
-            auto &registry = TypeRegistry::instance();
-            const auto build = [&](const ValueTypeMetaData *schema, auto &&fill) {
-                const auto type = ValuePlanFactory::instance().type_for(schema);
-                Value      value{type};
-                fill(value.begin_mutation());
-                return value;
-            };
+            auto &registry      = TypeRegistry::instance();
+            auto &factory       = ValuePlanFactory::instance();
+            const bool detached = active_type_realization() == nullptr;
+
             if (nb::isinstance<nb::frozenset>(object) || nb::isinstance<nb::set>(object))
             {
                 std::vector<Value> elements;
                 for (nb::handle item : object) { elements.push_back(py_to_value(item)); }
                 if (elements.empty()) { return box_python_object(object); }
+                const auto *elem_schema = elements.front().schema();
                 if (std::ranges::any_of(elements, [&](const Value &element) {
-                        return element.schema() != elements.front().schema();
+                        return element.schema() != elem_schema;
                     }))
                 {
                     return box_python_object(object);
                 }
-                return build(registry.mutable_set(elements.front().schema()), [&](ValueView view) {
-                    MutableSetView set{std::move(view)};
-                    for (const auto &element : elements) { set.add(element.view()); }
-                });
+                const auto set_type =
+                    detached ? factory.scalar_type_for(registry.mutable_set(elem_schema))
+                             : mutable_set_type(elements.front().binding());
+                Value          value{set_type};
+                MutableSetView set{value.begin_mutation()};
+                for (const auto &element : elements) { set.add(element.view()); }
+                return value;
             }
             if (nb::isinstance<nb::dict>(object))
             {
                 std::vector<std::pair<Value, Value>> entries;
                 for (auto [key, item] : nb::cast<nb::dict>(object))
                 {
-                    entries.emplace_back(py_to_value(key), py_to_value(item));
+                    // Sequenced key-then-value evaluation (platform-independent).
+                    Value converted_key  = py_to_value(key);
+                    Value converted_item = py_to_value(item);
+                    entries.emplace_back(std::move(converted_key), std::move(converted_item));
                 }
                 if (entries.empty()) { return box_python_object(object); }
+                const auto *key_schema = entries.front().first.schema();
+                const auto *val_schema = entries.front().second.schema();
                 if (std::ranges::any_of(entries, [&](const auto &entry) {
-                        return entry.first.schema() != entries.front().first.schema() ||
-                               entry.second.schema() != entries.front().second.schema();
+                        return entry.first.schema() != key_schema ||
+                               entry.second.schema() != val_schema;
                     }))
                 {
                     return box_python_object(object);
                 }
-                return build(registry.mutable_map(entries.front().first.schema(), entries.front().second.schema()),
-                             [&](ValueView view) {
-                                 MutableMapView map{std::move(view)};
-                                 for (const auto &[key, item] : entries) { map.set_item(key.view(), item.view()); }
-                             });
+                const auto map_type =
+                    detached ? factory.scalar_type_for(registry.mutable_map(key_schema, val_schema))
+                             : mutable_map_type(entries.front().first.binding(),
+                                                entries.front().second.binding());
+                Value          value{map_type};
+                MutableMapView map{value.begin_mutation()};
+                for (const auto &[key, item] : entries) { map.set_item(key.view(), item.view()); }
+                return value;
             }
             if (nb::isinstance<nb::tuple>(object))
             {
-                std::vector<Value> elements;
+                std::vector<Value>                     elements;
+                std::vector<bool>                      is_none;
                 std::vector<const ValueTypeMetaData *> schemas;
                 for (nb::handle item : object)
                 {
+                    is_none.push_back(item.is_none());
                     elements.push_back(py_to_value(item));
                     schemas.push_back(elements.back().schema());
                 }
@@ -553,31 +565,65 @@ namespace hgraph::python_bridge
                     });
                 if (homogeneous)
                 {
-                    Value value{ValuePlanFactory::instance().type_for(
-                        registry.list(elements.front().schema(), 0, true))};
-                    python_bridge::assign_from_python(value.view(), object);
-                    return value;
+                    const auto *elem_schema = elements.front().schema();
+                    const auto  elem_binding =
+                        detached ? factory.scalar_type_for(elem_schema)
+                                 : elements.front().binding();
+                    const auto *tuple_schema = registry.list(elem_schema, 0, true);
+                    ListBuilder builder{elem_binding, *tuple_schema};
+                    builder.reserve(elements.size());
+                    for (std::size_t index = 0; index < elements.size(); ++index)
+                    {
+                        if (is_none[index] && elem_schema->value_kind() == ValueTypeKind::Any)
+                        {
+                            builder.push_back(Value{elem_binding});
+                        }
+                        else
+                        {
+                            builder.push_back(std::move(elements[index]));
+                        }
+                    }
+                    return builder.build();
                 }
-                Value value{ValuePlanFactory::instance().type_for(
-                    registry.tuple(schemas))};
-                python_bridge::assign_from_python(value.view(), object);
-                return value;
+                const auto *tuple_schema = registry.tuple(schemas);
+                ValueTypeRef tuple_binding{};
+                if (detached)
+                {
+                    tuple_binding = factory.scalar_type_for(tuple_schema);
+                }
+                else
+                {
+                    std::vector<ValueTypeRef> bindings;
+                    bindings.reserve(elements.size());
+                    for (const auto &element : elements) { bindings.push_back(element.binding()); }
+                    tuple_binding = factory.realized_composite_type_for(tuple_schema, bindings);
+                }
+                BundleBuilder builder{tuple_binding};
+                for (std::size_t index = 0; index < elements.size(); ++index)
+                {
+                    if (!is_none[index]) { builder.set(index, std::move(elements[index])); }
+                }
+                return builder.build();
             }
             if (nb::isinstance<nb::list>(object))
             {
                 std::vector<Value> elements;
                 for (nb::handle item : object) { elements.push_back(py_to_value(item)); }
                 if (elements.empty()) { return box_python_object(object); }
+                const auto *elem_schema = elements.front().schema();
                 if (std::ranges::any_of(elements, [&](const Value &element) {
-                        return element.schema() != elements.front().schema();
+                        return element.schema() != elem_schema;
                     }))
                 {
                     return box_python_object(object);
                 }
-                return build(registry.mutable_list(elements.front().schema()), [&](ValueView view) {
-                    MutableListView list{std::move(view)};
-                    for (const auto &element : elements) { list.push_back(element.view()); }
-                });
+                const auto list_type =
+                    detached ? factory.scalar_type_for(registry.mutable_list(elem_schema))
+                             : mutable_list_type(elements.front().binding());
+                Value           value{list_type};
+                MutableListView list{value.begin_mutation()};
+                for (const auto &element : elements) { list.push_back(element.view()); }
+                return value;
             }
             throw nb::type_error("unsupported Python value for hgraph");
         }
@@ -631,12 +677,22 @@ namespace hgraph::python_bridge
             const nb::handle python_type{reinterpret_cast<PyObject *>(type)};
             if (asked_classes().contains(type)) { return; }
             asked_classes().emplace(type, nb::borrow<nb::object>(python_type));
+            // Suspend any active graph realization while the DSL registers an
+            // unseen class so DSL-internal helper conversions remain detached.
+            TypeRealizationScope suspend_realization{nullptr};
             static_cast<void>(python_annotation_schema(python_type));
         }
     }  // namespace
 
     Value py_to_value(nb::handle object)
     {
+        std::optional<ScalarConversionGenerationScope> scalar_gen_scope;
+        if (active_type_realization() == nullptr &&
+            !active_scalar_conversion_generation().has_value())
+        {
+            scalar_gen_scope.emplace(
+                TypeRegistry::instance().bundle_hierarchy_generation());
+        }
         if (PyTypeObject *type = Py_TYPE(object.ptr()); !conversion_knows_type(type)) { ask_dsl_about(type); }
         // Preserve nominal Python enum identity before considering primitive
         // base classes: IntEnum and StrEnum deliberately satisfy isinstance
@@ -955,30 +1011,40 @@ namespace hgraph::python_bridge
         // field-wise hgraph entries in the Arrow schema metadata. Validate
         // those entries while the target schema is available.
         const bool frame_target = meta != nullptr && TypeRegistry::instance().is_frame(meta);
-        // Conversion goes through the binding's from_python operation; no
-        // schema-kind switch is needed at this boundary.
-        std::shared_ptr<const TypeRealizationSnapshot> conversion_snapshot;
+        // Detached scalars (active_type_realization() == nullptr) use the
+        // single generation-independent scalar_type_for layout with no
+        // TypeRealizationSnapshot capture. Inside an active graph realization,
+        // conversions keep that snapshot untouched (hgraph#2665).
         const auto *snapshot = active_type_realization();
-        if (snapshot == nullptr && meta != nullptr &&
-            meta->value_kind() != ValueTypeKind::Atomic &&
-            meta->value_kind() != ValueTypeKind::Any)
+        Value result{};
+        if (snapshot == nullptr)
         {
-            conversion_snapshot = TypeRealizationSnapshot::capture(TypeRegistry::instance());
-            snapshot = conversion_snapshot.get();
+            std::optional<ScalarConversionGenerationScope> scalar_gen_scope;
+            if (!active_scalar_conversion_generation().has_value())
+            {
+                scalar_gen_scope.emplace(
+                    TypeRegistry::instance().bundle_hierarchy_generation());
+            }
+            const auto type = ValuePlanFactory::instance().scalar_type_for(meta);
+            if (!type) { throw nb::type_error("schema has no canonical type"); }
+            result = Value{type};
+            python_bridge::assign_from_python(result.view(), object);
         }
-        const auto canonical = ValuePlanFactory::instance().type_for(meta);
-        const auto realized = snapshot != nullptr ? snapshot->type_for(meta) : ValueTypeRef{};
-        const bool uses_realized_storage = realized && realized != canonical;
-        const auto *storage_schema = uses_realized_storage
-                                         ? meta
-                                         : python_bundle_source_schema(object, meta);
-        const auto type = uses_realized_storage
-                              ? realized
-                              : ValuePlanFactory::instance().type_for(storage_schema);
-        if (!type) { throw nb::type_error("schema has no canonical type"); }
-        TypeRealizationScope realization_scope{snapshot};
-        Value result{type};
-        python_bridge::assign_from_python(result.view(), object);
+        else
+        {
+            const auto canonical = ValuePlanFactory::instance().type_for(meta);
+            const auto realized = snapshot->type_for(meta);
+            const bool uses_realized_storage = realized && realized != canonical;
+            const auto *storage_schema = uses_realized_storage
+                                             ? meta
+                                             : python_bundle_source_schema(object, meta);
+            const auto type = uses_realized_storage
+                                  ? realized
+                                  : ValuePlanFactory::instance().type_for(storage_schema);
+            if (!type) { throw nb::type_error("schema has no canonical type"); }
+            result = Value{type};
+            python_bridge::assign_from_python(result.view(), object);
+        }
         if (frame_target)
         {
             const auto frame = result.view().checked_as<Frame>();
@@ -1036,6 +1102,7 @@ namespace hgraph::python_bridge
 
         py_value_from_schema_slot() = &py_to_value_as;
         py_bundle_source_schema_slot() = &python_bundle_source_schema;
+        py_ask_dsl_about_slot() = &ask_dsl_about;
         py_json_from_python_slot() = &python_to_json;
         py_json_to_python_slot() = [](const Value &inner) -> nb::object {
             Value outer = stdlib::json_tree::box(

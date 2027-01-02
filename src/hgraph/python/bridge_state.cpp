@@ -347,11 +347,18 @@ struct PythonBundleBindingEntry {
            std::string{self.schema->name()} + "'")
               .c_str());
     }
+    const bool detached = active_type_realization() == nullptr;
+    if (detached) {
+      if (const auto ask = py_ask_dsl_about_slot(); ask != nullptr) {
+        ask(Py_TYPE(source.ptr()));
+      }
+    }
     const auto select = py_bundle_source_schema_slot();
     const auto *concrete_schema =
         select != nullptr ? select(source, self.schema) : self.schema;
     const auto concrete_binding =
-        value_type_for_active_realization(concrete_schema);
+        detached ? ValuePlanFactory::instance().scalar_type_for(concrete_schema)
+                 : value_type_for_active_realization(concrete_schema);
     if (!concrete_binding || !is_python_bundle_binding(concrete_binding)) {
       throw std::logic_error(
           "Python-backed Bundle concrete schema has no Python-owned binding");
@@ -705,6 +712,29 @@ PyValueFromSchemaFn &py_value_from_schema_slot() {
 PyBundleSourceSchemaFn &py_bundle_source_schema_slot() {
   static PyBundleSourceSchemaFn slot = nullptr;
   return slot;
+}
+
+PyAskDslAboutFn &py_ask_dsl_about_slot() {
+  static PyAskDslAboutFn slot = nullptr;
+  return slot;
+}
+
+namespace {
+thread_local std::optional<std::uint64_t> scalar_conversion_generation_slot{};
+} // namespace
+
+ScalarConversionGenerationScope::ScalarConversionGenerationScope(
+    std::uint64_t generation) noexcept
+    : previous_(scalar_conversion_generation_slot) {
+  scalar_conversion_generation_slot = generation;
+}
+
+ScalarConversionGenerationScope::~ScalarConversionGenerationScope() noexcept {
+  scalar_conversion_generation_slot = previous_;
+}
+
+std::optional<std::uint64_t> active_scalar_conversion_generation() noexcept {
+  return scalar_conversion_generation_slot;
 }
 
 PyJsonToPythonFn &py_json_to_python_slot() {

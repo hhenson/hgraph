@@ -790,3 +790,59 @@ TEST_CASE("json: text nested past the limit is a parse error, not a stack overfl
     refuses(chain, linked(limit + 1));
     refuses(chain, linked(1'000'000));
 }
+
+TEST_CASE("json: open-Bundle scalar layout writes type tags only for polymorphic classes (hgraph#2665)")
+{
+    auto &registry     = TypeRegistry::instance();
+    auto &factory      = ValuePlanFactory::instance();
+    const auto *integer = registry.register_scalar<Int>("int");
+
+    // Monomorphic named Bundle in scalar_type_for (OpenBundle): no __type__ tag.
+    const auto *plain = registry.bundle("tests.json_open", "PlainRate", {{"n", integer}});
+    BundleBuilder plain_exact{factory.exact_scalar_type_for(plain)};
+    plain_exact.set("n", Value{Int{7}});
+    const Value plain_built = plain_exact.build();
+    const auto  open_plain  = factory.scalar_type_for(plain);
+    Value       plain_open{open_plain};
+    open_plain.ops_ref().copy_assign_from(
+        open_plain, const_cast<void *>(plain_open.view().data()),
+        plain_built.binding(), plain_built.view().data());
+    CHECK(to_json_string(plain_open.view()) == R"({"n": 7})");
+    CHECK(to_json_string(plain_open.view()) == to_json_string(plain_built.view()));
+
+    // Polymorphic hierarchy: __type__ tag on Base and Sub, no __type__ on monomorphic Holder.
+    const auto *base = registry.bundle("tests.json_open", "PolyBase", {{"n", integer}});
+    const auto *sub  = registry.bundle("tests.json_open", "PolySub", {{"n", integer}, {"m", integer}}, {base});
+    const auto *holder = registry.bundle("tests.json_open", "PolyHolder", {{"item", base}});
+
+    BundleBuilder base_exact{factory.exact_scalar_type_for(base)};
+    base_exact.set("n", Value{Int{3}});
+    const Value base_built = base_exact.build();
+    const auto  open_base  = factory.scalar_type_for(base);
+    Value       base_open{open_base};
+    open_base.ops_ref().copy_assign_from(
+        open_base, const_cast<void *>(base_open.view().data()),
+        base_built.binding(), base_built.view().data());
+    CHECK(to_json_string(base_open.view()) == R"({"__type__": "tests.json_open::PolyBase", "n": 3})");
+
+    BundleBuilder sub_exact{factory.exact_scalar_type_for(sub)};
+    sub_exact.set("n", Value{Int{3}});
+    sub_exact.set("m", Value{Int{4}});
+    const Value sub_built = sub_exact.build();
+    Value       sub_open{open_base};
+    open_base.ops_ref().copy_assign_from(
+        open_base, const_cast<void *>(sub_open.view().data()),
+        sub_built.binding(), sub_built.view().data());
+    CHECK(to_json_string(sub_open.view()) == R"({"__type__": "tests.json_open::PolySub", "n": 3, "m": 4})");
+
+    BundleBuilder holder_exact{factory.exact_scalar_type_for(holder)};
+    holder_exact.set("item", sub_open.view());
+    const Value holder_built = holder_exact.build();
+    const auto  open_holder  = factory.scalar_type_for(holder);
+    Value       holder_open{open_holder};
+    open_holder.ops_ref().copy_assign_from(
+        open_holder, const_cast<void *>(holder_open.view().data()),
+        holder_built.binding(), holder_built.view().data());
+    CHECK(to_json_string(holder_open.view()) ==
+          R"({"item": {"__type__": "tests.json_open::PolySub", "n": 3, "m": 4}})");
+}

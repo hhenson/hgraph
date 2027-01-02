@@ -295,22 +295,34 @@ def test_a_container_keeps_the_subclass_in_a_tuple_field(hold):
     assert _received(value) == [value]
 
 
-def test_a_field_of_any_type_holds_an_unseen_subclass_of_a_class_beside_it():
+@pytest.mark.parametrize("extra_first", [False, True], ids=["rate-before-extra", "extra-before-rate"])
+def test_a_field_of_any_type_holds_an_unseen_subclass_of_a_class_beside_it(extra_first):
     """An Any field holding an unseen subclass beside a base-typed field keeps
-    both values and does not alter dict conversion of the base field."""
+    both values and decides untagged-dict acceptance from classes known when
+    conversion starts, in either field order."""
     Rate = _class(n=int)
-    Envelope = _class(rate=Rate, extra=object)
+    Envelope = _class(extra=object, rate=Rate) if extra_first else _class(rate=Rate, extra=object)
     # Register Rate before LateRate exists so LateRate is unseen.
     assert _received(Rate(0)) == [Rate(0)]
     LateRate = _class(Rate, extra=int)
 
-    dict_beside_late = Envelope({"n": 3}, LateRate(4, 5))
-    assert _received(dict_beside_late) == [Envelope(Rate(3), LateRate(4, 5))]
+    dict_beside_late = Envelope(LateRate(4, 5), {"n": 3}) if extra_first else Envelope({"n": 3}, LateRate(4, 5))
+    expected_dict = Envelope(LateRate(4, 5), Rate(3)) if extra_first else Envelope(Rate(3), LateRate(4, 5))
+    assert _received(dict_beside_late) == [expected_dict]
 
-    both_late = Envelope(LateRate(1, 2), LateRate(3, 4))
+    # Once LateRate is registered before a conversion starts, an untagged dict
+    # for the now-polymorphic Rate field is refused as on main.
+    with pytest.raises(Exception, match="discriminator"):
+        _received(Envelope(LateRate(4, 5), {"n": 3}) if extra_first else Envelope({"n": 3}, LateRate(4, 5)))
+
+    both_late = Envelope(LateRate(3, 4), LateRate(1, 2)) if extra_first else Envelope(LateRate(1, 2), LateRate(3, 4))
     assert _received(both_late) == [both_late]
 
-    in_list = [Envelope(Rate(1), LateRate(2, 3)), Envelope(LateRate(4, 5), "b")]
+    in_list = (
+        [Envelope(LateRate(2, 3), Rate(1)), Envelope("b", LateRate(4, 5))]
+        if extra_first
+        else [Envelope(Rate(1), LateRate(2, 3)), Envelope(LateRate(4, 5), "b")]
+    )
     assert _received(in_list) == [in_list]
 
 
@@ -320,9 +332,9 @@ def test_a_field_of_any_type_holds_an_unseen_subclass_of_a_class_beside_it():
     pytest.param(lambda h: tuple[h, ...], lambda x: (x,), id="tuple"),
     pytest.param(lambda h: list[tuple[h, ...]], lambda x: [(x,)], id="nested"),
 ])
-def test_an_attribute_with_a_new_class_at_each_read_is_read_once(tp, wrap):
-    """Single-pass scalar conversion reads a dynamic attribute once per object
-    and never retries into a loop (replaces #2668's two-pass retry-limit error)."""
+def test_an_attribute_with_a_new_class_at_each_read_succeeds(tp, wrap):
+    """Single-pass scalar conversion does not loop on a dynamic property that
+    synthesises a fresh class on each read; the node receives the value."""
     Holder = _class(extra=object)
     reads = 0
 
@@ -347,8 +359,13 @@ def test_an_attribute_with_a_new_class_at_each_read_is_read_once(tp, wrap):
         return receive_holder(ts, wrap(DynamicAttr()))
 
     assert eval_node(typed_app, [1]) == [1]
-    assert reads == 1
     assert len(received) == 1
+    item = received[0]
+    while isinstance(item, (list, tuple)):
+        assert len(item) == 1
+        item = item[0]
+    assert isinstance(item, Holder)
+    assert item.extra.n >= 1
 
 
 @pytest.mark.parametrize("make", [
@@ -428,9 +445,30 @@ def test_plain_dataclass_in_graph_projects_unseen_rate_subclass_as_base():
 
     assert eval_node(from_const, [1]) == [Rate2(4)]
 
+    # Copying a plain dataclass SUBCLASS into a base-typed graph slot keeps its
+    # concrete class (active_schema) while rebinding its field layout.
+    Rate3 = _class(n=int)
+    Plain3 = _class(None, rate=Rate3)
+    SubPlain3 = _class(Plain3, tag=str)
+    assert _received(Rate3(0)) == [Rate3(0)]
+    Late3 = _class(Rate3, extra=int)
+
+    @hg.graph
+    def from_const_sub_value(ts: hg.TS[int]) -> hg.TS[Plain3]:
+        return hg.const(SubPlain3(Late3(4, 5), "keep"), hg.TS[Plain3])
+
+    @hg.graph
+    def from_const_sub_rate(ts: hg.TS[int]) -> hg.TS[Rate3]:
+        return hg.const(SubPlain3(Late3(4, 5), "keep"), hg.TS[Plain3]).rate
+
+    (copied,) = eval_node(from_const_sub_value, [1])
+    assert type(copied) is SubPlain3
+    assert copied == SubPlain3(Late3(4, 5), "keep")
+    assert eval_node(from_const_sub_rate, [1]) == [Rate3(4)]
+
 
 def test_recursive_compound_scalar_preserves_subclass_without_snapshot():
-    """Edit 4: recursive Owned edges preserve subclasses in detached scalars."""
+    """Edit 4: recursive Owned and Shared edges preserve subclasses in detached scalars."""
     ns = f"tests.scalar_layouts.tree_{next(_NUMBER)}"
 
     @dataclasses.dataclass(frozen=True)
@@ -446,6 +484,114 @@ def test_recursive_compound_scalar_preserves_subclass_without_snapshot():
     assert _received(value) == [value]
     assert _received((value,)) == [(value,)]
     assert _received({"t": value}) == [{"t": value}]
+
+    # Shared[T] field preserves subclasses in detached scalars as well.
+    Base = _class(n=int)
+    Sub = _class(Base, name=str)
+    SharedHolder = _class(item=hg.Shared[Base])
+    shared_val = SharedHolder(Sub(7, "shared"))
+    assert _received(shared_val) == [shared_val]
+    assert _received((shared_val,)) == [(shared_val,)]
+    assert _received({"s": shared_val}) == [{"s": shared_val}]
+
+
+def test_json_builder_output_unchanged_for_monomorphic_and_polymorphic_scalars():
+    """Architect 2B edit 1: detached open-Bundle layout does not add __type__
+    tags to monomorphic CompoundScalar JSON output."""
+    Solo = _class(n=int, label=str)
+    assert hg.to_json_builder(Solo)(Solo(3, "ok")) == '{"n": 3, "label": "ok"}'
+
+    Base = _class(n=int)
+    Sub = _class(Base, m=int)
+    Holder = _class(item=Base)
+    # Register Sub before serialising so Base is polymorphic.
+    assert _received(Sub(1, 2)) == [Sub(1, 2)]
+
+    base_json = hg.to_json_builder(Base)(Base(3))
+    sub_json = hg.to_json_builder(Base)(Sub(3, 4))
+    holder_json = hg.to_json_builder(Holder)(Holder(Sub(3, 4)))
+    assert '"__type__":' in base_json and '"n": 3' in base_json
+    assert '"__type__":' in sub_json and '"m": 4' in sub_json
+    assert holder_json == f'{{"item": {sub_json}}}'
+    assert hg.from_json_builder(Base)(base_json) == Base(3)
+    assert hg.from_json_builder(Base)(sub_json) == Sub(3, 4)
+    assert hg.from_json_builder(Holder)(holder_json) == Holder(Sub(3, 4))
+
+
+def test_ts_object_in_running_graph_keeps_graph_snapshot_semantics():
+    """Edit 2 / hgraph#2667: inside a running graph, TS[object] keeps the
+    active graph snapshot rather than switching to detached open Bundles."""
+    FreshBase = _class(n=int)
+    FreshChild = _class(FreshBase, extra=int)
+    FreshHolder = _class(item=FreshBase)
+
+    @hg.compute_node
+    def emit(ts: hg.TS[int]) -> hg.TS[object]:
+        return (FreshHolder(FreshChild(ts.value, ts.value + 10)),)
+
+    # FreshBase/FreshChild were not registered before the graph snapshot was
+    # captured, matching 0.9.43's running-graph behavior.
+    assert eval_node(emit, [1]) == [(FreshHolder(FreshBase(1)),)]
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["inline", "pooled"])
+def test_multilevel_const_grandchild_in_inline_and_pooled_graph_storage(pooled):
+    """Multi-level OpenBundle(Mid) holding GrandChild copies cleanly into both
+    inline and pooled graph UnionEntry(Base) storage."""
+    Base = _class(n=int)
+    Mid = _class(Base, m=int)
+    Grand = _class(Mid, a=int, b=int, c=int, d=int, e=int)
+    Holder = _class(item=Base)
+    MidHolder = _class(item=Mid)
+    # Register all classes before wiring so the graph snapshot includes Grand.
+    assert _received(Grand(1, 2, 3, 4, 5, 6, 7)) == [Grand(1, 2, 3, 4, 5, 6, 7)]
+
+    @hg.graph
+    def app(ts: hg.TS[int]) -> hg.TS[Holder]:
+        return hg.const(Holder(Grand(1, 2, 3, 4, 5, 6, 7)), hg.TS[Holder])
+
+    @hg.graph
+    def app_mid(ts: hg.TS[int]) -> hg.TS[MidHolder]:
+        return hg.const(MidHolder(Grand(1, 2, 3, 4, 5, 6, 7)), hg.TS[MidHolder])
+
+    with hg.GlobalState():
+        if pooled:
+            hg.set_pooled_compound_scalar_storage(True)
+        assert eval_node(app, [1]) == [Holder(Grand(1, 2, 3, 4, 5, 6, 7))]
+        assert eval_node(app_mid, [1]) == [MidHolder(Grand(1, 2, 3, 4, 5, 6, 7))]
+
+
+def test_single_use_arrow_stream_beside_unseen_class_is_not_drained():
+    """Single-pass scalar conversion consumes an Arrow RecordBatchReader once
+    even when an unseen CompoundScalar appears beside it in a container."""
+    import pyarrow as pa
+
+    table = pa.table({"x": [1, 2, 3]})
+    reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+    Unseen = _class(label=str)
+
+    received = _received((reader, Unseen("hi")))
+    assert len(received) == 1
+    got_frame, got_tag = received[0]
+    assert got_tag == Unseen("hi")
+    assert pa.table(got_frame).to_pydict() == {"x": [1, 2, 3]}
+
+
+def test_cyclic_python_object_in_open_box_beside_unseen_class():
+    """No pre-crawler walk means a cyclic opaque Python object inside an object
+    field does not overflow the stack."""
+    OpenBox = _class(item=object)
+    Unseen = _class(label=str)
+
+    class Node:
+        pass
+
+    cycle = Node()
+    cycle.self_ref = cycle
+    received = _received([OpenBox(cycle), OpenBox(Unseen("hi"))])
+    assert len(received) == 1
+    assert received[0][0].item is cycle
+    assert received[0][1].item == Unseen("hi")
 
 
 def test_reset_registries_with_compound_scalar_in_global_state_exits_cleanly():

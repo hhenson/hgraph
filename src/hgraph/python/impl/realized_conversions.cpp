@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -475,17 +477,18 @@ namespace hgraph::python_bridge
             realized_detail::shared_entry_assign(context, memory, &fill_payload_from_handle, &source);
         }
 
-        // -- closed Bundle: which alternative a Python source is -------------------
-        [[nodiscard]] ValueTypeRef python_source_type(const PolymorphicAlternatives &view, nb::handle source)
+        // -- closed / open Bundle: which alternative a Python source is -----------
+        [[nodiscard]] const ValueTypeMetaData *match_bundle_schema_by_class(
+            std::span<const ValueTypeMetaData *const> candidates, nb::handle source)
         {
-            nb::object                object       = nb::borrow<nb::object>(source);
-            const nb::object          source_class = nb::getattr(object, "__class__");
-            std::vector<ValueTypeRef> class_matches;
-            std::size_t               best_distance = std::numeric_limits<std::size_t>::max();
-            auto                     &registry      = bundle_class_info_registry();
-            for (const auto alternative : view.alternatives)
+            nb::object                             object       = nb::borrow<nb::object>(source);
+            const nb::object                       source_class = nb::getattr(object, "__class__");
+            std::vector<const ValueTypeMetaData *> class_matches;
+            std::size_t                            best_distance = std::numeric_limits<std::size_t>::max();
+            auto                                  &registry      = bundle_class_info_registry();
+            for (const auto *candidate : candidates)
             {
-                const auto found = registry.find(alternative.schema());
+                const auto found = registry.find(candidate);
                 if (found == registry.end() || !found->second.type.is_valid() ||
                     !nb::isinstance(object, found->second.type))
                 {
@@ -506,64 +509,80 @@ namespace hgraph::python_bridge
                     best_distance = distance;
                     class_matches.clear();
                 }
-                if (distance == best_distance) { class_matches.push_back(alternative); }
+                if (distance == best_distance) { class_matches.push_back(candidate); }
             }
+            if (class_matches.empty()) { return nullptr; }
             if (class_matches.size() == 1) { return class_matches.front(); }
-            if (!class_matches.empty() && nb::hasattr(object, "__orig_class__"))
+            if (nb::hasattr(object, "__orig_class__"))
             {
-                const auto   alias = nb::getattr(object, "__orig_class__");
-                ValueTypeRef matched{};
-                for (const auto candidate : class_matches)
+                const auto               alias   = nb::getattr(object, "__orig_class__");
+                const ValueTypeMetaData *matched = nullptr;
+                for (const auto *candidate : class_matches)
                 {
-                    const auto &info = registry.at(candidate.schema());
+                    const auto &info = registry.at(candidate);
                     if (!info.specialization.is_valid()) { continue; }
                     const int equal = PyObject_RichCompareBool(alias.ptr(), info.specialization.ptr(), Py_EQ);
                     if (equal < 0) { nb::raise_python_error(); }
                     if (equal == 0) { continue; }
-                    if (matched) { throw std::invalid_argument("Python structured scalar specialization is ambiguous"); }
+                    if (matched != nullptr)
+                    {
+                        throw std::invalid_argument("Python structured scalar specialization is ambiguous");
+                    }
                     matched = candidate;
                 }
-                if (matched) { return matched; }
+                if (matched != nullptr) { return matched; }
             }
-            if (class_matches.size() > 1)
+            using InferValueFn = Value (*)(nb::handle);
+            const auto infer   = reinterpret_cast<InferValueFn>(py_infer_value_slot());
+            if (infer == nullptr) { throw std::logic_error("Python Bundle inference hook is not installed"); }
+            const ValueTypeMetaData *best       = nullptr;
+            std::size_t              best_score = 0;
+            bool                     ambiguous  = false;
+            for (const auto *candidate : class_matches)
             {
-                using InferValueFn = Value (*)(nb::handle);
-                const auto infer   = reinterpret_cast<InferValueFn>(py_infer_value_slot());
-                if (infer == nullptr) { throw std::logic_error("Python Bundle inference hook is not installed"); }
-                ValueTypeRef best{};
-                std::size_t  best_score = 0;
-                bool         ambiguous  = false;
-                for (const auto candidate : class_matches)
+                std::size_t score = 0;
+                for (std::size_t index = 0; index < candidate->field_count; ++index)
                 {
-                    std::size_t score = 0;
-                    for (std::size_t index = 0; index < candidate.schema()->field_count; ++index)
+                    const auto &field = candidate->fields[index];
+                    if (field.name == nullptr || !nb::hasattr(object, field.name)) { continue; }
+                    const auto field_value = nb::getattr(object, field.name);
+                    if (field_value.is_none() || field_value.ptr() == object.ptr()) { continue; }
+                    const Value inferred = infer(field_value);
+                    if (inferred.schema() == field.type) { score += 2; }
+                    else if (inferred.schema() != nullptr && field.type != nullptr &&
+                             inferred.schema()->value_kind() == ValueTypeKind::Bundle &&
+                             field.type->value_kind() == ValueTypeKind::Bundle &&
+                             TypeRegistry::instance().value_is_a(inferred.schema(), field.type))
                     {
-                        const auto &field = candidate.schema()->fields[index];
-                        if (field.name == nullptr || !nb::hasattr(object, field.name)) { continue; }
-                        const auto field_value = nb::getattr(object, field.name);
-                        if (field_value.is_none() || field_value.ptr() == object.ptr()) { continue; }
-                        const Value inferred = infer(field_value);
-                        if (inferred.schema() == field.type) { score += 2; }
-                        else if (inferred.schema() != nullptr && field.type != nullptr &&
-                                 inferred.schema()->value_kind() == ValueTypeKind::Bundle &&
-                                 field.type->value_kind() == ValueTypeKind::Bundle &&
-                                 TypeRegistry::instance().value_is_a(inferred.schema(), field.type))
-                        {
-                            ++score;
-                        }
+                        ++score;
                     }
-                    if (!best || score > best_score)
-                    {
-                        best       = candidate;
-                        best_score = score;
-                        ambiguous  = false;
-                    }
-                    else if (score == best_score) { ambiguous = true; }
                 }
-                if (!ambiguous) { return best; }
-                throw std::invalid_argument("Python structured scalar schema inference is ambiguous");
+                if (best == nullptr || score > best_score)
+                {
+                    best       = candidate;
+                    best_score = score;
+                    ambiguous  = false;
+                }
+                else if (score == best_score) { ambiguous = true; }
+            }
+            if (!ambiguous && best != nullptr) { return best; }
+            throw std::invalid_argument("Python structured scalar schema inference is ambiguous");
+        }
+
+        [[nodiscard]] ValueTypeRef python_source_type(const PolymorphicAlternatives &view, nb::handle source)
+        {
+            std::vector<const ValueTypeMetaData *> schemas;
+            schemas.reserve(view.alternatives.size());
+            for (const auto alternative : view.alternatives) { schemas.push_back(alternative.schema()); }
+            if (const auto *matched = match_bundle_schema_by_class(schemas, source))
+            {
+                for (const auto alternative : view.alternatives)
+                {
+                    if (alternative.schema() == matched) { return alternative; }
+                }
             }
 
+            nb::object object = nb::borrow<nb::object>(source);
             if (nb::isinstance<nb::dict>(object))
             {
                 const auto discriminator = view.declared->bundle_discriminator();
@@ -586,6 +605,7 @@ namespace hgraph::python_bridge
                 if (match) { return match; }
                 throw std::invalid_argument("polymorphic Bundle discriminator names no valid alternative");
             }
+            const nb::object  source_class    = nb::getattr(object, "__class__");
             const nb::object  source_module   = nb::getattr(source_class, "__module__");
             const nb::object  source_qualname = nb::getattr(source_class, "__qualname__");
             const std::string source_name =
@@ -610,6 +630,93 @@ namespace hgraph::python_bridge
         {
             const auto requested = python_source_type(realized_detail::union_entry_alternatives(context), source);
             realized_detail::union_entry_assign(context, memory, requested, &fill_payload_from_handle, &source);
+        }
+
+        [[nodiscard]] nb::object open_bundle_to_python(const void *context, const void *memory)
+        {
+            const auto active = realized_detail::open_bundle_active_type(context, memory);
+            if (!active) { throw std::logic_error("open Bundle has an invalid active type"); }
+            return to_python(active, realized_detail::open_bundle_payload(context, memory));
+        }
+
+        [[nodiscard]] const ValueTypeMetaData *resolve_open_bundle_schema(const ValueTypeMetaData *declared,
+                                                                          nb::handle source)
+        {
+            nb::object object = nb::borrow<nb::object>(source);
+            const bool is_dict = nb::isinstance<nb::dict>(object);
+            if (!is_dict && !is_python_sequence(source) && !is_python_text_or_bytes(source))
+            {
+                if (const auto ask = py_ask_dsl_about_slot(); ask != nullptr)
+                {
+                    ask(Py_TYPE(source.ptr()));
+                }
+            }
+
+            auto &registry = TypeRegistry::instance();
+            const auto descendants = registry.bundle_descendants(declared);
+            if (const auto *matched = match_bundle_schema_by_class(descendants, source))
+            {
+                return matched;
+            }
+
+            // Whether a discriminator-free dict / sequence / attribute proxy is
+            // accepted depends on the classes known when the outermost
+            // conversion STARTED, never on field evaluation order (hgraph#2665).
+            const bool monomorphic_at_start = !declared->is_abstract_bundle() && [&]() {
+                const std::uint64_t first_child = registry.bundle_first_child_generation(declared);
+                if (first_child == 0) { return true; }
+                const auto start_gen = active_scalar_conversion_generation();
+                return start_gen.has_value() && first_child > *start_gen;
+            }();
+
+            if (is_dict)
+            {
+                const auto discriminator = declared->bundle_discriminator();
+                nb::dict   map           = nb::cast<nb::dict>(object);
+                nb::str    key{std::string{discriminator}.c_str()};
+                if (!map.contains(key))
+                {
+                    if (monomorphic_at_start) { return declared; }
+                    throw std::invalid_argument("polymorphic Bundle dictionaries require the configured type discriminator");
+                }
+                if (nb::isinstance<nb::str>(map[key]))
+                {
+                    const auto               requested = nb::cast<std::string>(map[key]);
+                    const ValueTypeMetaData *match     = nullptr;
+                    for (const auto *candidate : descendants)
+                    {
+                        if (candidate->matches_bundle_discriminator(requested))
+                        {
+                            if (match != nullptr)
+                            {
+                                throw std::invalid_argument("polymorphic Bundle discriminator is ambiguous");
+                            }
+                            match = candidate;
+                        }
+                    }
+                    if (match != nullptr) { return match; }
+                }
+                if (monomorphic_at_start) { return declared; }
+                throw std::invalid_argument("polymorphic Bundle discriminator names no valid alternative");
+            }
+
+            if (monomorphic_at_start) { return declared; }
+
+            const nb::object  source_class    = nb::getattr(object, "__class__");
+            const nb::object  source_module   = nb::getattr(source_class, "__module__");
+            const nb::object  source_qualname = nb::getattr(source_class, "__qualname__");
+            const std::string source_name =
+                nb::cast<std::string>(source_module) + "." + nb::cast<std::string>(source_qualname);
+            throw std::invalid_argument("value of Python type '" + source_name + "' is not an instance of closed Bundle '" +
+                                        std::string{declared->name()} + "'");
+        }
+
+        void open_bundle_from_python(const void *context, const ValueTypeRef &, void *memory, nb::handle source)
+        {
+            require_python_source(source, "Bundle value");
+            const auto *declared = realized_detail::open_bundle_declared_schema(context);
+            const auto *concrete = resolve_open_bundle_schema(declared, source);
+            realized_detail::open_bundle_assign(context, memory, concrete, &fill_payload_from_handle, &source);
         }
 
         [[nodiscard]] nb::object pooled_to_python(const void *context, const void *memory)
@@ -641,6 +748,8 @@ namespace hgraph::python_bridge
         section.shared_from_python        = &from_python_slot<&shared_entry_from_python>;
         section.closed_bundle_to_python   = &to_python_slot<&closed_bundle_to_python>;
         section.closed_bundle_from_python = &from_python_slot<&closed_bundle_from_python>;
+        section.open_bundle_to_python     = &to_python_slot<&open_bundle_to_python>;
+        section.open_bundle_from_python   = &from_python_slot<&open_bundle_from_python>;
         section.pooled_to_python          = &to_python_slot<&pooled_to_python>;
         section.pooled_from_python        = &from_python_slot<&pooled_from_python>;
         section.polymorphic_source_type   = &polymorphic_source_type;
